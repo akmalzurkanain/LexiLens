@@ -11,10 +11,10 @@
 
 ## Easiest Ways to Run on Your Windows PC
 
-### Option 1: One-Click Desktop App (`Start-LexiLens.bat`) — Recommended
-1. Unzip **`LexiLens-Windows.zip`** to a folder on your PC (e.g., `C:\Apps\LexiLens`).
-2. Double-click **`Start-LexiLens.bat`**.
-   - On the first run, it automatically creates a local `.venv` and installs all dependencies.
+### Option 1: One-Click Desktop App (`Start-LexiLens.bat`) — Zero-Install Recommended
+1. Download and extract the release ZIP (`v1.0.1.zip` or `LexiLens-Windows.zip`) to a folder on your PC (e.g., `C:\Apps\LexiLens`).
+2. Double-click **`Start-LexiLens.bat`** — **no Python installation needed**.
+   - On the first run, it automatically downloads a self-contained portable Python 3.12 into `.tools\` and sets up `.venv` inside the folder.
    - Every launch after that opens **LexiLens** directly inside a standalone desktop app window (using `pywebview` or Edge/Chrome chromeless `--app` mode)—no terminal commands needed.
 3. Drag the LexiLens window onto **Monitor 2** while playing your game on **Monitor 1**.
 

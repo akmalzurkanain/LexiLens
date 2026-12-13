@@ -5,8 +5,12 @@
 .android/
 .gradle/
 .cache/
+.gitconfig
+.local/
+.sudo_as_admin_successful
 upload/
 .venv/
+.tools/
 venv/
 
 # Python caches & build outputs
@@ -17,9 +21,10 @@ build/
 dist/
 *.spec
 
-# Runtime caches & release archives (uploaded as release asset instead)
+# Runtime caches & release archives
 data/tts_cache/
 data/app_window_profile/
 data/last_region.json
+data/saved_vocab.csv
 *.tmp
 LexiLens-Windows.zip

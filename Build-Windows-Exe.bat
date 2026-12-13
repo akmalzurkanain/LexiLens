@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal EnableExtensions
 cd /d "%~dp0"
 title LexiLens - Build Standalone Windows EXE
 
@@ -8,14 +8,23 @@ echo   Building Standalone LexiLens.exe for Windows
 echo ========================================================
 echo.
 
+set "TOOLS_DIR=%~dp0.tools"
+set "UV_EXE=%TOOLS_DIR%\uv.exe"
+set "UV_PYTHON_INSTALL_DIR=%TOOLS_DIR%\python"
+set "UV_CACHE_DIR=%TOOLS_DIR%\uv_cache"
+
 if not exist ".venv\Scripts\python.exe" (
-    echo Please run Start-LexiLens.bat once first to create .venv!
+    echo Please run Start-LexiLens.bat once first to create the portable environment!
     pause
     exit /b 1
 )
 
 echo [1/2] Installing PyInstaller and PyWebView...
-".venv\Scripts\pip.exe" install pyinstaller pywebview
+if exist "%UV_EXE%" (
+    "%UV_EXE%" pip install --python ".venv\Scripts\python.exe" pyinstaller pywebview
+) else (
+    ".venv\Scripts\python.exe" -m pip install pyinstaller pywebview
+)
 if errorlevel 1 (
     echo [ERROR] Failed to install PyInstaller.
     pause
