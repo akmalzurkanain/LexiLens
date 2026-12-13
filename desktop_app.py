@@ -1,8 +1,8 @@
 """Standalone Desktop Window Launcher for LexiLens.
 
-Starts the local LexiLens server in the background and opens the UI inside a
-standalone desktop window (Microsoft Edge / Chrome chromeless --app mode,
-pywebview if available, or default browser).
+Starts the local LexiLens server in the background and keeps it running while
+opening the UI inside a standalone desktop window (Microsoft Edge / Chrome
+chromeless --app mode, pywebview if available, or default browser).
 """
 
 from __future__ import annotations
@@ -10,10 +10,12 @@ from __future__ import annotations
 import ctypes
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -28,13 +30,23 @@ if sys.platform == "win32":
 import uvicorn
 
 HOST = "127.0.0.1"
-PORT = int(os.environ.get("LEXILENS_PORT", "8000"))
-APP_URL = f"http://{HOST}:{PORT}"
+DEFAULT_PORT = int(os.environ.get("LEXILENS_PORT", "8000"))
 
 
-def _wait_for_server(url: str, timeout_sec: float = 20.0) -> bool:
+def _find_available_port(preferred: int = DEFAULT_PORT) -> int:
+    for candidate in [preferred, *range(8001, 8015)]:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.3)
+            if sock.connect_ex((HOST, candidate)) != 0:
+                return candidate
+    return preferred
+
+
+def _wait_for_server(url: str, server_thread: threading.Thread, timeout_sec: float = 30.0) -> bool:
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
+        if not server_thread.is_alive():
+            return False
         try:
             with urllib.request.urlopen(f"{url}/api/status", timeout=1.5) as resp:
                 if resp.status == 200:
@@ -67,17 +79,29 @@ def main() -> None:
 
     import main as lexilens_server
 
+    port = _find_available_port(DEFAULT_PORT)
+    app_url = f"http://{HOST}:{port}"
+
     config = uvicorn.Config(
         lexilens_server.app,
         host=HOST,
-        port=PORT,
+        port=port,
         log_level="warning",
     )
     server = uvicorn.Server(config)
-    server_thread = threading.Thread(target=server.run, daemon=True, name="lexilens-uvicorn")
+
+    def _run_server() -> None:
+        try:
+            server.run()
+        except Exception:
+            traceback.print_exc()
+
+    server_thread = threading.Thread(target=_run_server, daemon=True, name="lexilens-uvicorn")
     server_thread.start()
 
-    _wait_for_server(APP_URL)
+    if not _wait_for_server(app_url, server_thread):
+        print(f"[ERROR] LexiLens server did not start cleanly on {app_url}.")
+        sys.exit(1)
 
     # 1. Native WebView2 window if pywebview is safely available
     try:
@@ -85,7 +109,7 @@ def main() -> None:
 
         webview.create_window(
             "LexiLens — Monitor 2 Companion",
-            APP_URL,
+            app_url,
             width=1140,
             height=820,
             min_size=(760, 560),
@@ -97,6 +121,8 @@ def main() -> None:
         pass
 
     # 2. Signed Microsoft Edge / Chrome chromeless --app window (Smart App Control safe)
+    # Note: On Windows 11, msedge.exe delegates to the existing browser broker and exits
+    # immediately, so we MUST keep the server alive in the main loop after launching!
     browser_bin = _find_chromium_app_binary()
     if browser_bin:
         profile_dir = (
@@ -109,23 +135,26 @@ def main() -> None:
             / "app_window_profile"
         )
         profile_dir.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.Popen(
+        subprocess.Popen(
             [
                 browser_bin,
-                f"--app={APP_URL}",
+                f"--app={app_url}",
                 "--window-size=1140,820",
                 f"--user-data-dir={profile_dir}",
             ]
         )
-        proc.wait()
-        server.should_exit = True
-        return
+    else:
+        webbrowser.open(app_url)
 
-    # 3. Default browser fallback
-    webbrowser.open(APP_URL)
+    print("========================================================")
+    print(f"  [READY] LexiLens Server is running at {app_url}")
+    print("  Keep this console window open (you can minimize it)")
+    print("  while using LexiLens. Press Ctrl+C or close when done.")
+    print("========================================================")
+
     try:
         while server_thread.is_alive():
-            time.sleep(0.5)
+            time.sleep(1.0)
     except KeyboardInterrupt:
         server.should_exit = True
 
