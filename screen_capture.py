@@ -18,7 +18,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from logger_utils import get_logger
 from ocr_engine import compute_dhash, hamming_distance, open_image_from_rgb
+
+_LOG = get_logger("capture")
 
 
 def enable_windows_dpi_awareness() -> str:
@@ -91,6 +94,7 @@ class ScreenCaptureManager:
         self._auto_watch_thread: Optional[threading.Thread] = None
         self._auto_watch_stop = threading.Event()
         self._last_dhash: Optional[int] = None
+        self._last_error: Optional[str] = None
 
     def has_display(self) -> bool:
         if sys.platform == "win32":
@@ -362,27 +366,36 @@ class ScreenCaptureManager:
             return self.get_status()
 
     def _auto_watch_loop(self) -> None:
+        _LOG.info("Auto-Watch started (interval=%.2fs).", self._auto_watch_interval)
         while not self._auto_watch_stop.is_set() and self._auto_watch_enabled:
             try:
                 region = self.load_last_region()
                 if region is None:
+                    _LOG.info("Auto-Watch capturing full Monitor 1 screen (no saved region).")
                     img, region = self.capture_full_monitor(monitor_index=1, source="auto_watch")
+                    self._last_dhash = compute_dhash(img)
+                    self._last_error = None
                 else:
                     img = self.capture_region(region)
                     current_hash = compute_dhash(img)
-                    if (
-                        self._last_dhash is None
-                        or hamming_distance(self._last_dhash, current_hash) > 3
-                    ):
+                    diff = 999 if self._last_dhash is None else hamming_distance(self._last_dhash, current_hash)
+                    if diff > 3:
+                        _LOG.info(
+                            "Auto-Watch detected screen change (hamming=%d, mode=%s, %dx%d).",
+                            diff,
+                            region.mode,
+                            region.width,
+                            region.height,
+                        )
                         self._last_dhash = current_hash
+                        self._last_error = None
                         if self._on_capture_callback is not None:
                             self._on_capture_callback(img, region, "auto_watch")
-                    self._auto_watch_stop.wait(self._auto_watch_interval)
-                    continue
-                self._last_dhash = compute_dhash(img)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_error = str(exc)
+                _LOG.exception("Auto-Watch capture failed: %s", exc)
             self._auto_watch_stop.wait(self._auto_watch_interval)
+        _LOG.info("Auto-Watch stopped.")
 
     def get_status(self) -> Dict[str, Any]:
         region = self.load_last_region()
@@ -395,6 +408,7 @@ class ScreenCaptureManager:
             "hotkey_error": self._hotkey_error,
             "auto_watch_enabled": self._auto_watch_enabled,
             "auto_watch_interval": self._auto_watch_interval,
+            "last_error": self._last_error,
             "last_region": region.to_dict() if region else None,
             "monitors": self.get_monitors(),
         }

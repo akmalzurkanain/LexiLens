@@ -944,6 +944,42 @@ function bindEvents() {
     const btn = e.target.closest("[data-quality]");
     if (btn) submitQuizRating(Number(btn.dataset.quality));
   });
+
+  // Logs modal
+  async function loadLogsModal() {
+    try {
+      const data = await apiJson("/api/logs?lines=200");
+      $("runtimeLogPath").textContent = data.runtime_log_path || "logs/runtime.log";
+      $("installLogPath").textContent = data.install_log_path || "logs/install.log";
+      $("runtimeLogContent").textContent = data.runtime_log || "(empty)";
+      $("installLogContent").textContent = data.install_log || "(empty)";
+      $("runtimeLogContent").scrollTop = $("runtimeLogContent").scrollHeight;
+      $("installLogContent").scrollTop = $("installLogContent").scrollHeight;
+    } catch (err) {
+      showToast(`Failed to read logs: ${err.message}`);
+    }
+  }
+
+  $("logsBtn").addEventListener("click", async () => {
+    $("logsModal").classList.remove("hidden");
+    await loadLogsModal();
+  });
+
+  $("refreshLogsBtn").addEventListener("click", loadLogsModal);
+
+  $("copyLogsBtn").addEventListener("click", async () => {
+    const text =
+      `=== RUNTIME LOG (${$("runtimeLogPath").textContent}) ===\n` +
+      `${$("runtimeLogContent").textContent}\n\n` +
+      `=== INSTALL LOG (${$("installLogPath").textContent}) ===\n` +
+      `${$("installLogContent").textContent}\n`;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Copied logs to clipboard");
+    } catch (_) {
+      showToast("Could not access clipboard");
+    }
+  });
 }
 
 document.addEventListener("DOMContentLoaded", initApp);

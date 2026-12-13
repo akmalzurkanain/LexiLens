@@ -41,6 +41,7 @@
       </button>
 
       <button id="revealAllBtn" class="btn btn-secondary btn-sm">Reveal All</button>
+      <button id="logsBtn" class="btn btn-ghost btn-sm" title="View Installation & Live Monitoring Logs">📋 Logs</button>
     </div>
   </header>
 
@@ -333,6 +334,34 @@
         <button class="icon-close" data-close="manageTermsModal">✕</button>
       </div>
       <div id="manageTermsList" class="terms-list"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: Install & Runtime Logs -->
+  <div id="logsModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>Install &amp; Runtime Logs</h3>
+        <div class="topbar-right">
+          <button id="refreshLogsBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          <button id="copyLogsBtn" class="btn btn-ghost btn-sm" type="button">Copy All</button>
+          <button class="icon-close" data-close="logsModal">✕</button>
+        </div>
+      </div>
+      <div class="log-section">
+        <div class="log-section-head">
+          <strong>Runtime / Live Monitoring Log</strong>
+          <span id="runtimeLogPath" class="log-path"></span>
+        </div>
+        <pre id="runtimeLogContent" class="log-box"></pre>
+      </div>
+      <div class="log-section">
+        <div class="log-section-head">
+          <strong>Installer / Pip Log</strong>
+          <span id="installLogPath" class="log-path"></span>
+        </div>
+        <pre id="installLogContent" class="log-box"></pre>
+      </div>
     </div>
   </div>
 

@@ -42,9 +42,12 @@ except (ImportError, OSError):
     ImageOps = None  # type: ignore
     PngImagePlugin = None  # type: ignore
 
+from logger_utils import get_logger
+
 DEFAULT_LANGUAGE = "ja"
 SUPPORTED_LANGUAGES: Tuple[str, ...] = ("ja",)
 
+_LOG = get_logger("ocr")
 _JP_CHAR_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]")
 
 
@@ -119,6 +122,14 @@ class SimpleRGBImage:
             if self.raw_bytes:
                 return self.raw_bytes
             return b""
+        merged_meta = {**self.info, **(text_meta or {})}
+        if not merged_meta:
+            try:
+                import mss.tools  # type: ignore
+
+                return mss.tools.to_png(self.rgb_bytes, (w, h))
+            except Exception:
+                pass
         stride = w * 3
         raw_rows = bytearray()
         for y in range(h):
@@ -127,7 +138,6 @@ class SimpleRGBImage:
             raw_rows.extend(self.rgb_bytes[start : start + stride])
         ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
         chunks = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr)]
-        merged_meta = {**self.info, **(text_meta or {})}
         for key, val in merged_meta.items():
             key_b = str(key).encode("latin-1", errors="ignore")[:79]
             val_b = str(val).encode("utf-8")
@@ -608,66 +618,81 @@ class JapaneseMangaOCREngine(BaseOCREngine):
 
             ps_script = r"""
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
-$null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+    $null = [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime]
+    $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
 
-function Await($WinRtTask, $ResultType) {
-    $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-    })[0].MakeGenericMethod($ResultType)
-    $netTask = $asTask.Invoke($null, @($WinRtTask))
-    $netTask.Wait(-1) | Out-Null
-    return $netTask.Result
-}
-
-$path = $env:LEXILENS_OCR_IMAGE
-$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
-$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-
-$jaLang = [Windows.Globalization.Language]::new('ja')
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($jaLang)
-$usedLang = 'ja'
-if ($null -eq $engine) {
-    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-    $usedLang = 'profile'
-}
-if ($null -eq $engine) {
-    @{ ok = $false; error = 'Windows OCR engine unavailable.' } | ConvertTo-Json -Compress
-    exit 0
-}
-$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-$lines = @()
-foreach ($line in $result.Lines) {
-    $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
-    foreach ($w in $line.Words) {
-        $r = $w.BoundingRect
-        if ($r.X -lt $minX) { $minX = $r.X }
-        if ($r.Y -lt $minY) { $minY = $r.Y }
-        if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
-        if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+    function Await($WinRtTask, $ResultType) {
+        $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+            $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+        })[0].MakeGenericMethod($ResultType)
+        $netTask = $asTask.Invoke($null, @($WinRtTask))
+        $netTask.Wait(-1) | Out-Null
+        return $netTask.Result
     }
-    $lines += @{
-        text = $line.Text
-        x = [int]$minX
-        y = [int]$minY
-        w = [int]([Math]::Max(1, $maxX - $minX))
-        h = [int]([Math]::Max(1, $maxY - $minY))
+
+    $path = $env:LEXILENS_OCR_IMAGE
+    $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
+    $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    if ($bitmap.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8) {
+        $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8)
     }
+
+    $jaLang = [Windows.Globalization.Language]::new('ja')
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($jaLang)
+    $usedLang = 'ja'
+    if ($null -eq $engine) {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+        $usedLang = 'profile'
+    }
+    if ($null -eq $engine) {
+        @{ ok = $false; error = 'Windows OCR engine unavailable.' } | ConvertTo-Json -Compress
+        exit 0
+    }
+    $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    $lines = @()
+    foreach ($line in $result.Lines) {
+        $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
+        foreach ($w in $line.Words) {
+            $r = $w.BoundingRect
+            if ($r.X -lt $minX) { $minX = $r.X }
+            if ($r.Y -lt $minY) { $minY = $r.Y }
+            if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+            if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+        }
+        $lines += @{
+            text = $line.Text
+            x = [int]$minX
+            y = [int]$minY
+            w = [int]([Math]::Max(1, $maxX - $minX))
+            h = [int]([Math]::Max(1, $maxY - $minY))
+        }
+    }
+    $stream.Dispose()
+    @{
+        ok = $true
+        lang = $usedLang
+        width = [int]$bitmap.PixelWidth
+        height = [int]$bitmap.PixelHeight
+        lines = @($lines)
+    } | ConvertTo-Json -Depth 4 -Compress
+} catch {
+    @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
 }
-@{
-    ok = $true
-    lang = $usedLang
-    width = [int]$bitmap.PixelWidth
-    height = [int]$bitmap.PixelHeight
-    lines = $lines
-} | ConvertTo-Json -Depth 4 -Compress
 """
             env = {**os.environ, "LEXILENS_OCR_IMAGE": str(tmp_path)}
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.run(
                 [
                     "powershell.exe",
@@ -681,15 +706,24 @@ foreach ($line in $result.Lines) {
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 timeout=20,
                 env=env,
+                creationflags=creation_flags,
             )
             raw_out = (proc.stdout or "").strip()
+            raw_err = (proc.stderr or "").strip()
+            if raw_err:
+                _LOG.warning("Windows OCR stderr: %s", raw_err)
             if not raw_out:
-                return [], "Windows OCR returned no output."
+                err_msg = raw_err or "Windows OCR returned no output."
+                _LOG.error("Windows OCR empty stdout: %s", err_msg)
+                return [], f"Windows OCR error: {err_msg}"
             parsed = json.loads(raw_out.splitlines()[-1])
             if not parsed.get("ok"):
-                return [], str(parsed.get("error") or "Windows OCR unavailable.")
+                err_detail = str(parsed.get("error") or "Windows OCR unavailable.")
+                _LOG.error("Windows OCR reported failure: %s", err_detail)
+                return [], f"Windows OCR error: {err_detail}"
 
             img_w = max(1, int(parsed.get("width", 1)))
             img_h = max(1, int(parsed.get("height", 1)))
@@ -720,6 +754,13 @@ foreach ($line in $result.Lines) {
                         },
                     }
                 )
+            _LOG.info(
+                "Windows OCR (%s, %dx%d) detected %d Japanese text region(s).",
+                parsed.get("lang"),
+                img_w,
+                img_h,
+                len(regions),
+            )
             warn = None
             if parsed.get("lang") != "ja" and not regions:
                 warn = (
@@ -729,6 +770,7 @@ foreach ($line in $result.Lines) {
                 )
             return regions, warn
         except Exception as exc:
+            _LOG.exception("Windows OCR exception: %s", exc)
             return [], f"Windows OCR error: {exc}"
         finally:
             if tmp_path is not None:

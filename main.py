@@ -40,6 +40,7 @@ except (ImportError, OSError):
     HAS_FASTAPI = False
 
 from glossary_manager import GlossaryManager
+from logger_utils import get_logger, read_logs
 from nlp_analyzer import (
     DEFAULT_LANGUAGE,
     SUPPORTED_LANGUAGES,
@@ -56,6 +57,8 @@ from ocr_engine import (
 from quiz_manager import QuizManager
 from screen_capture import CaptureRegion, ScreenCaptureManager
 from tts_engine import TTSEngineRegistry
+
+_LOG = get_logger("server")
 
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 APP_DATA_ROOT = (
@@ -215,6 +218,16 @@ class CompanionRuntime:
 
         ocr_result = self.ocr_engine.extract_regions(image)
         regions = ocr_result.get("regions") or []
+        if ocr_result.get("warning"):
+            _LOG.warning("OCR (%s) warning: %s", source, ocr_result["warning"])
+        else:
+            _LOG.info(
+                "Processed %s via %s -> %d region(s) in %sms.",
+                source,
+                ocr_result.get("engine"),
+                len(regions),
+                ocr_result.get("processing_ms"),
+            )
         blocks_result = self.nlp_analyzer.analyze_blocks(
             regions=regions,
             profile_name=active_profile,
@@ -802,6 +815,15 @@ def _create_starlette_app() -> Starlette:
         except ApiError as exc:
             return _err(exc)
 
+    async def logs_endpoint(req: Request) -> JSONResponse:
+        raw_lines = req.query_params.get("lines", "200")
+        try:
+            tail_lines = int(raw_lines)
+        except ValueError:
+            tail_lines = 200
+        tail_lines = max(1, min(tail_lines, 2000))
+        return JSONResponse(read_logs(tail_lines=tail_lines))
+
     routes: List[Any] = [
         Route("/", index, methods=["GET"]),
         Route("/api/status", status, methods=["GET"]),
@@ -827,6 +849,7 @@ def _create_starlette_app() -> Starlette:
         Route("/api/vocab/{vocab_id}", vocab_del, methods=["DELETE"]),
         Route("/api/quiz/cards", quiz_cards, methods=["GET"]),
         Route("/api/quiz/review", quiz_review, methods=["POST"]),
+        Route("/api/logs", logs_endpoint, methods=["GET"]),
     ]
     if UI_DIR.exists():
         routes.append(Mount("/static", app=StaticFiles(directory=str(UI_DIR)), name="static"))
@@ -1091,6 +1114,11 @@ def _create_fastapi_app() -> Any:
             return runtime.handle_review_quiz(req.vocab_id, req.quality)
         except ApiError as exc:
             _raise_http(exc)
+
+    @fast.get("/api/logs")
+    def get_logs(lines: int = 200) -> Dict[str, Any]:
+        tail_lines = max(1, min(int(lines), 2000))
+        return read_logs(tail_lines=tail_lines)
 
     return fast
 

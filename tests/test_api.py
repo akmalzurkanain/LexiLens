@@ -172,4 +172,28 @@ def test_pure_python_png_and_starlette_fallback(tmp_path: Path, monkeypatch: pyt
     analyzed = starlette_client.post("/api/analyze", json={"text": "キボに乗る", "profile": "general"})
     assert analyzed.status_code == 200
     assert "kibo" in analyzed.json()["sentence_romaji"].lower()
+    starlette_logs = starlette_client.get("/api/logs?lines=50")
+    assert starlette_logs.status_code == 200
+    assert "runtime_log_path" in starlette_logs.json()
+    assert "install_log_path" in starlette_logs.json()
+
+
+def test_logs_endpoint_and_ui_modal(client: TestClient) -> None:
+    from logger_utils import get_logger
+
+    marker = "lexilens-log-smoke-marker"
+    get_logger("test_suite").info(marker)
+
+    res = client.get("/api/logs?lines=50")
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["install_log_path"].endswith("install.log")
+    assert payload["runtime_log_path"].endswith("runtime.log")
+    assert marker in payload["runtime_log"]
+
+    home = client.get("/")
+    assert home.status_code == 200
+    assert 'id="logsBtn"' in home.text
+    assert 'id="logsModal"' in home.text
+
 
