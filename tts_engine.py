@@ -1,8 +1,9 @@
 """Scalable Japanese TTS audio pronunciation engine for LexiLens.
 
 Scoped strictly to Japanese (``ja``) for v1 behind ``BaseTTSEngine`` and
-``TTSEngineRegistry``. Synthesizes audio via ``edge-tts`` (cached locally
-for offline replay) with offline ``pyttsx3`` and silent WAV fallbacks.
+``TTSEngineRegistry``. Synthesizes audio via ``edge-tts`` (when installed),
+``pyttsx3``, Windows built-in SAPI5 PowerShell speech (zero unsigned binaries),
+or a lightweight WAV chime fallback.
 """
 
 from __future__ import annotations
@@ -11,7 +12,10 @@ import asyncio
 import hashlib
 import io
 import math
+import os
 import struct
+import subprocess
+import sys
 import threading
 import wave
 from abc import ABC, abstractmethod
@@ -36,7 +40,7 @@ class BaseTTSEngine(ABC):
 
 
 class JapaneseTTSEngine(BaseTTSEngine):
-    """Japanese TTS engine using edge-tts primary + pyttsx3 offline fallback."""
+    """Japanese TTS engine using edge-tts, pyttsx3, and Windows native SAPI5."""
 
     def __init__(
         self,
@@ -89,6 +93,49 @@ class JapaneseTTSEngine(BaseTTSEngine):
             return False
 
     @staticmethod
+    def _synthesize_windows_sapi(text: str, target_path: Path) -> bool:
+        if sys.platform != "win32":
+            return False
+        ps_script = r"""
+Add-Type -AssemblyName System.Speech
+$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+foreach ($v in $synth.GetInstalledVoices()) {
+    if ($v.VoiceInfo.Culture.Name -like 'ja*') {
+        $synth.SelectVoice($v.VoiceInfo.Name)
+        break
+    }
+}
+$synth.SetOutputToWaveFile($env:LEXILENS_TTS_OUT)
+$synth.Speak($env:LEXILENS_TTS_TEXT)
+$synth.Dispose()
+"""
+        try:
+            env = {
+                **os.environ,
+                "LEXILENS_TTS_TEXT": text,
+                "LEXILENS_TTS_OUT": str(target_path),
+            }
+            subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    ps_script,
+                ],
+                capture_output=True,
+                timeout=10,
+                env=env,
+            )
+            return target_path.exists() and target_path.stat().st_size > 100
+        except Exception:
+            if target_path.exists():
+                target_path.unlink(missing_ok=True)
+            return False
+
+    @staticmethod
     def _fallback_chime_wav() -> bytes:
         """Generate a subtle soft chime WAV when neither network nor OS TTS is available."""
         sample_rate = 16000
@@ -120,9 +167,8 @@ class JapaneseTTSEngine(BaseTTSEngine):
         if mp3_path.exists() and mp3_path.stat().st_size > 0:
             return mp3_path.read_bytes(), "audio/mpeg", "edge-tts-cache"
         if wav_path.exists() and wav_path.stat().st_size > 100:
-            return wav_path.read_bytes(), "audio/wav", "pyttsx3-cache"
+            return wav_path.read_bytes(), "audio/wav", "local-tts-cache"
 
-        # 1. Try edge-tts (works in background/async thread cleanly)
         try:
             loop = asyncio.new_event_loop()
             try:
@@ -136,11 +182,12 @@ class JapaneseTTSEngine(BaseTTSEngine):
         except Exception:
             pass
 
-        # 2. Offline local OS TTS fallback via pyttsx3
         if self._synthesize_pyttsx3(cleaned, wav_path):
             return wav_path.read_bytes(), "audio/wav", "pyttsx3"
 
-        # 3. Deterministic audio fallback for headless driverless environments
+        if self._synthesize_windows_sapi(cleaned, wav_path):
+            return wav_path.read_bytes(), "audio/wav", "windows-sapi"
+
         return self._fallback_chime_wav(), "audio/wav", "offline-fallback"
 
 

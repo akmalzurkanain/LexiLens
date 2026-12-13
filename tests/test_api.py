@@ -145,3 +145,31 @@ def test_simplified_ui_assets_served(client: TestClient) -> None:
     js = client.get("/static/app.js")
     assert js.status_code == 200
     assert "renderScreenMap" in js.text
+
+
+def test_pure_python_png_and_starlette_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ocr_engine import SimpleRGBImage, compute_dhash
+
+    raw_rgb = bytes([30, 60, 90] * (16 * 12))
+    img = SimpleRGBImage((16, 12), raw_rgb, info={"lexilens_text": "編成"})
+    png_bytes = img.to_png_bytes()
+    decoded = SimpleRGBImage.from_bytes(png_bytes)
+    assert decoded.size == (16, 12)
+    assert decoded.info.get("lexilens_text") == "編成"
+    assert isinstance(compute_dhash(decoded), int)
+
+    gm = GlossaryManager(tmp_path / "glossaries")
+    monkeypatch.setattr(main.runtime, "glossary_manager", gm)
+    monkeypatch.setattr(main.runtime, "nlp_analyzer", LanguageAnalyzerRegistry.get_analyzer("ja", glossary_manager=gm))
+    monkeypatch.setattr(main.runtime, "quiz_manager", QuizManager(tmp_path / "saved_vocab.csv"))
+    monkeypatch.setattr(main.runtime, "capture_manager", ScreenCaptureManager(region_file=tmp_path / "last_region.json"))
+
+    starlette_client = TestClient(main._create_starlette_app())
+    assert starlette_client.get("/api/status").status_code == 200
+    sim = starlette_client.post("/api/capture/simulate", json={"preset": "fullscreen_game"})
+    assert sim.status_code == 200
+    assert sim.json()["block_count"] == 8
+    analyzed = starlette_client.post("/api/analyze", json={"text": "キボに乗る", "profile": "general"})
+    assert analyzed.status_code == 200
+    assert "kibo" in analyzed.json()["sentence_romaji"].lower()
+

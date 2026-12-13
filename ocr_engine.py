@@ -1,30 +1,46 @@
 """Scalable Japanese OCR engine and full-screen multi-region scene text detector for LexiLens.
 
 Scoped strictly to Japanese (``ja``) for v1 behind ``BaseOCREngine`` and
-``OCREngineRegistry`` so additional languages can be registered cleanly later.
-
-Supports both:
-- Cropped dialogue box recognition (``manga-ocr`` primary + ``pytesseract`` Japanese fallback)
-- Full-screen multi-region HUD/quest/dialogue detection via ``RapidOCR`` DBNet +
-  per-region Japanese OCR so an entire Monitor 1 game screen can be captured and
-  translated at once.
+``OCREngineRegistry``. Designed to work both:
+- With full ML OCR stacks (``RapidOCR`` + ``manga-ocr`` / ``pytesseract``)
+- In zero-unsigned-binary Smart App Control Windows environments via pure-Python
+  PNG handling (``SimpleRGBImage``) + Microsoft's built-in ``Windows.Media.Ocr``
+  WinRT OCR engine.
 """
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
 import re
+import struct
+import subprocess
+import sys
+import tempfile
 import threading
 import time
+import zlib
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import cv2
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps, PngImagePlugin
+try:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+except (ImportError, OSError):
+    cv2 = None  # type: ignore
+    np = None  # type: ignore
+
+try:
+    from PIL import Image, ImageDraw, ImageFont, ImageOps, PngImagePlugin  # type: ignore
+except (ImportError, OSError):
+    Image = None  # type: ignore
+    ImageDraw = None  # type: ignore
+    ImageFont = None  # type: ignore
+    ImageOps = None  # type: ignore
+    PngImagePlugin = None  # type: ignore
 
 DEFAULT_LANGUAGE = "ja"
 SUPPORTED_LANGUAGES: Tuple[str, ...] = ("ja",)
@@ -32,10 +48,234 @@ SUPPORTED_LANGUAGES: Tuple[str, ...] = ("ja",)
 _JP_CHAR_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]")
 
 
-def compute_dhash(image: Image.Image, hash_size: int = 8) -> int:
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+class SimpleRGBImage:
+    """Pure-Python RGB image container (fallback when Pillow C extensions are absent)."""
+
+    def __init__(
+        self,
+        size: Tuple[int, int],
+        rgb_bytes: bytes,
+        info: Optional[Dict[str, str]] = None,
+        raw_bytes: Optional[bytes] = None,
+    ) -> None:
+        self.size = (int(size[0]), int(size[1]))
+        self.rgb_bytes = rgb_bytes
+        self.mode = "RGB"
+        self.info: Dict[str, str] = dict(info or {})
+        self.raw_bytes = raw_bytes
+
+    def copy(self) -> "SimpleRGBImage":
+        return SimpleRGBImage(self.size, self.rgb_bytes, self.info, self.raw_bytes)
+
+    def convert(self, mode: str) -> "SimpleRGBImage":
+        return self
+
+    def load(self) -> None:
+        return None
+
+    def thumbnail(self, max_size: Tuple[int, int]) -> None:
+        w, h = self.size
+        mw, mh = max_size
+        if w <= 0 or h <= 0 or (w <= mw and h <= mh):
+            return
+        scale = min(mw / w, mh / h)
+        nw = max(1, int(w * scale))
+        nh = max(1, int(h * scale))
+        # Nearest-neighbor pure-Python downscale for crisp preview thumbnails
+        src = self.rgb_bytes
+        out = bytearray(nw * nh * 3)
+        for dy in range(nh):
+            sy = min(h - 1, int(dy * h / nh))
+            row_off = sy * w * 3
+            dst_row = dy * nw * 3
+            for dx in range(nw):
+                sx = min(w - 1, int(dx * w / nw))
+                s_idx = row_off + sx * 3
+                d_idx = dst_row + dx * 3
+                out[d_idx : d_idx + 3] = src[s_idx : s_idx + 3]
+        self.size = (nw, nh)
+        self.rgb_bytes = bytes(out)
+        self.raw_bytes = None
+
+    def to_png_bytes(self, text_meta: Optional[Dict[str, str]] = None) -> bytes:
+        w, h = self.size
+        if w <= 0 or h <= 0 or not self.rgb_bytes:
+            if self.raw_bytes:
+                return self.raw_bytes
+            return b""
+        stride = w * 3
+        raw_rows = bytearray()
+        for y in range(h):
+            raw_rows.append(0)
+            start = y * stride
+            raw_rows.extend(self.rgb_bytes[start : start + stride])
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        chunks = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr)]
+        merged_meta = {**self.info, **(text_meta or {})}
+        for key, val in merged_meta.items():
+            key_b = str(key).encode("latin-1", errors="ignore")[:79]
+            val_b = str(val).encode("utf-8")
+            chunks.append(_png_chunk(b"iTXt", key_b + b"\x00\x00\x00\x00\x00" + val_b))
+        chunks.append(_png_chunk(b"IDAT", zlib.compress(bytes(raw_rows), level=6)))
+        chunks.append(_png_chunk(b"IEND", b""))
+        return b"".join(chunks)
+
+    def save(self, fp: Any, format: str = "PNG", **_kwargs: Any) -> None:
+        data = self.to_png_bytes()
+        fp.write(data)
+
+    @classmethod
+    def from_rgb_bytes(cls, size: Tuple[int, int], rgb_bytes: bytes) -> "SimpleRGBImage":
+        return cls(size=size, rgb_bytes=rgb_bytes)
+
+    @classmethod
+    def from_bytes(cls, raw_bytes: bytes) -> "SimpleRGBImage":
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            return cls._from_png_bytes(raw_bytes)
+        # Non-PNG fallback (e.g. JPEG passed straight to WinRT BitmapDecoder)
+        return cls(size=(0, 0), rgb_bytes=b"", raw_bytes=raw_bytes)
+
+    @classmethod
+    def _from_png_bytes(cls, data: bytes) -> "SimpleRGBImage":
+        pos = 8
+        width = height = 0
+        color_type = 2
+        bit_depth = 8
+        idat_parts: List[bytes] = []
+        info: Dict[str, str] = {}
+
+        while pos + 8 <= len(data):
+            length = struct.unpack(">I", data[pos : pos + 4])[0]
+            ctype = data[pos + 4 : pos + 8]
+            chunk_data = data[pos + 8 : pos + 8 + length]
+            pos += 12 + length
+            if ctype == b"IHDR" and len(chunk_data) >= 13:
+                width, height, bit_depth, color_type = struct.unpack(">IIBB", chunk_data[:10])
+            elif ctype == b"IDAT":
+                idat_parts.append(chunk_data)
+            elif ctype == b"tEXt" and b"\x00" in chunk_data:
+                k, v = chunk_data.split(b"\x00", 1)
+                info[k.decode("latin-1", errors="ignore")] = v.decode("latin-1", errors="ignore")
+            elif ctype == b"iTXt" and b"\x00" in chunk_data:
+                k, rest = chunk_data.split(b"\x00", 1)
+                # Skip compression flag (1), method (1), language tag (null), translated keyword (null)
+                parts = rest[2:].split(b"\x00", 2)
+                val_b = parts[-1] if parts else rest
+                info[k.decode("latin-1", errors="ignore")] = val_b.decode("utf-8", errors="ignore")
+            elif ctype == b"IEND":
+                break
+
+        if bit_depth != 8 or color_type not in (2, 6) or width <= 0 or height <= 0:
+            return cls(size=(width, height), rgb_bytes=b"", info=info, raw_bytes=data)
+
+        bpp = 3 if color_type == 2 else 4
+        stride = width * bpp
+        raw = zlib.decompress(b"".join(idat_parts))
+        rgb_out = bytearray(width * height * 3)
+        prev_row = bytearray(stride)
+        in_pos = 0
+
+        for y in range(height):
+            if in_pos >= len(raw):
+                break
+            ftype = raw[in_pos]
+            in_pos += 1
+            row = bytearray(raw[in_pos : in_pos + stride])
+            in_pos += stride
+            for x in range(len(row)):
+                left = row[x - bpp] if x >= bpp else 0
+                up = prev_row[x]
+                up_left = prev_row[x - bpp] if x >= bpp else 0
+                if ftype == 1:
+                    row[x] = (row[x] + left) & 0xFF
+                elif ftype == 2:
+                    row[x] = (row[x] + up) & 0xFF
+                elif ftype == 3:
+                    row[x] = (row[x] + ((left + up) >> 1)) & 0xFF
+                elif ftype == 4:
+                    row[x] = (row[x] + _paeth_predictor(left, up, up_left)) & 0xFF
+            prev_row = row
+            out_row_off = y * width * 3
+            if bpp == 3:
+                rgb_out[out_row_off : out_row_off + width * 3] = row
+            else:
+                for px in range(width):
+                    s_off = px * 4
+                    d_off = out_row_off + px * 3
+                    rgb_out[d_off : d_off + 3] = row[s_off : s_off + 3]
+
+        return cls(size=(width, height), rgb_bytes=bytes(rgb_out), info=info, raw_bytes=data)
+
+
+def open_image_bytes(raw_bytes: bytes) -> Any:
+    """Open image bytes using Pillow when available, or SimpleRGBImage fallback."""
+    if Image is not None:
+        img = Image.open(io.BytesIO(raw_bytes))
+        img.load()
+        return img
+    return SimpleRGBImage.from_bytes(raw_bytes)
+
+
+def open_image_from_rgb(size: Tuple[int, int], rgb_bytes: bytes) -> Any:
+    """Construct image from raw RGB pixel buffer (Pillow or pure-Python fallback)."""
+    if Image is not None:
+        return Image.frombytes("RGB", size, rgb_bytes)
+    return SimpleRGBImage.from_rgb_bytes(size, rgb_bytes)
+
+
+def encode_image_data_url(image: Any, max_size: Tuple[int, int] = (1280, 720)) -> str:
+    """Encode an image (PIL or SimpleRGBImage) to a PNG data URL."""
+    if isinstance(image, SimpleRGBImage) and image.raw_bytes and not image.rgb_bytes:
+        b64 = base64.b64encode(image.raw_bytes).decode("ascii")
+        mime = "image/jpeg" if image.raw_bytes[:2] == b"\xff\xd8" else "image/png"
+        return f"data:{mime};base64,{b64}"
+
+    buf = io.BytesIO()
+    preview = image.copy()
+    preview.thumbnail(max_size)
+    if getattr(preview, "mode", "RGB") not in ("RGB", "RGBA"):
+        preview = preview.convert("RGB")
+    preview.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def compute_dhash(image: Any, hash_size: int = 8) -> int:
     """Compute a 64-bit perceptual difference hash for Auto-Watch frame diffing."""
-    gray = image.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
-    pixels = list(gray.get_flattened_data() if hasattr(gray, "get_flattened_data") else gray.getdata())
+    if Image is not None and not isinstance(image, SimpleRGBImage):
+        gray = image.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
+        pixels = list(gray.get_flattened_data() if hasattr(gray, "get_flattened_data") else gray.getdata())
+    else:
+        w, h = getattr(image, "size", (0, 0))
+        rgb = getattr(image, "rgb_bytes", b"")
+        if w <= 0 or h <= 0 or not rgb:
+            return zlib.crc32(getattr(image, "raw_bytes", b"") or b"0")
+        pixels = []
+        stride = hash_size + 1
+        for row in range(hash_size):
+            sy = min(h - 1, int(row * h / hash_size))
+            for col in range(stride):
+                sx = min(w - 1, int(col * w / stride))
+                off = (sy * w + sx) * 3
+                lum = (rgb[off] * 77 + rgb[off + 1] * 150 + rgb[off + 2] * 29) >> 8
+                pixels.append(lum)
+
     diff_bits = 0
     bit_index = 0
     stride = hash_size + 1
@@ -53,7 +293,9 @@ def hamming_distance(hash_a: int, hash_b: int) -> int:
     return (hash_a ^ hash_b).bit_count()
 
 
-def _find_japanese_font(size: int = 24) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+def _find_japanese_font(size: int = 24) -> Any:
+    if ImageFont is None:
+        return None
     candidate_paths = [
         "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
@@ -79,9 +321,16 @@ def generate_sample_dialogue_image(
     text: str,
     style: str = "jrpg",
     speaker: str = "",
-) -> Tuple[Image.Image, bytes]:
+) -> Tuple[Any, bytes]:
     """Render a realistic Japanese game dialogue crop with embedded OCR metadata."""
     width, height = 920, 230
+    if Image is None or ImageDraw is None or PngImagePlugin is None:
+        # Pure-Python fallback card when Pillow is not installed (e.g. Smart App Control mode)
+        raw_rgb = bytearray([15, 19, 32] * (width * height))
+        simple = SimpleRGBImage((width, height), bytes(raw_rgb), info={"lexilens_text": text, "lexilens_lang": DEFAULT_LANGUAGE})
+        png_bytes = simple.to_png_bytes()
+        return SimpleRGBImage.from_bytes(png_bytes), png_bytes
+
     palettes = {
         "jrpg": ((15, 19, 32), (56, 189, 248), (244, 63, 94)),
         "visual_novel": ((20, 16, 30), (192, 132, 252), (248, 250, 252)),
@@ -119,8 +368,21 @@ def generate_sample_dialogue_image(
     return loaded, png_bytes
 
 
-def generate_sample_fullscreen_hud_image() -> Tuple[Image.Image, bytes]:
+def generate_sample_fullscreen_hud_image() -> Tuple[Any, bytes]:
     """Render a crisp 1280x720 open-world RPG HUD screenshot for real OCR verification."""
+    if Image is None or ImageDraw is None:
+        hud_regions = [
+            {"id": 0, "text": "はじめての芽吹の谷", "zone": "Top-Left HUD / Quest", "box": [40, 165, 220, 30], "norm_box": {"x": 0.031, "y": 0.229, "w": 0.172, "h": 0.042}},
+            {"id": 1, "text": "ピーチィ1体とスターリンクする", "zone": "Top-Left HUD / Quest", "box": [40, 208, 340, 30], "norm_box": {"x": 0.031, "y": 0.289, "w": 0.266, "h": 0.042}},
+            {"id": 2, "text": "編成", "zone": "Top-Right HUD", "box": [1065, 119, 60, 30], "norm_box": {"x": 0.832, "y": 0.165, "w": 0.047, "h": 0.042}},
+            {"id": 3, "text": "キボに乗る", "zone": "Bottom-Right Prompt", "box": [996, 532, 120, 30], "norm_box": {"x": 0.778, "y": 0.739, "w": 0.094, "h": 0.042}},
+            {"id": 4, "text": "キボを呼び戻す", "zone": "Bottom-Right Prompt", "box": [996, 575, 165, 30], "norm_box": {"x": 0.778, "y": 0.799, "w": 0.129, "h": 0.042}},
+        ]
+        raw_rgb = bytearray([32, 42, 54] * (640 * 360))
+        simple = SimpleRGBImage((640, 360), bytes(raw_rgb), info={"lexilens_regions_json": json.dumps(hud_regions, ensure_ascii=False)})
+        png_bytes = simple.to_png_bytes()
+        return SimpleRGBImage.from_bytes(png_bytes), png_bytes
+
     img = Image.new("RGB", (1280, 720), (32, 42, 54))
     draw = ImageDraw.Draw(img)
     font = _find_japanese_font(size=22)
@@ -165,11 +427,11 @@ class BaseOCREngine(ABC):
         """Return ISO language code handled by this OCR engine."""
 
     @abstractmethod
-    def extract_text(self, image: Image.Image) -> Dict[str, Any]:
-        """Extract text and diagnostic metadata from a PIL image."""
+    def extract_text(self, image: Any) -> Dict[str, Any]:
+        """Extract text and diagnostic metadata from an image."""
 
     @abstractmethod
-    def extract_regions(self, image: Image.Image, include_ascii: bool = False) -> Dict[str, Any]:
+    def extract_regions(self, image: Any, include_ascii: bool = False) -> Dict[str, Any]:
         """Detect all text boxes on a full screen and extract per-region text."""
 
     @abstractmethod
@@ -178,7 +440,7 @@ class BaseOCREngine(ABC):
 
 
 class JapaneseMangaOCREngine(BaseOCREngine):
-    """Japanese OCR engine combining RapidOCR scene detection with manga-ocr / Tesseract."""
+    """Japanese OCR engine supporting RapidOCR/Tesseract, manga-ocr, and Windows WinRT OCR."""
 
     def __init__(self, lazy_load: bool = True) -> None:
         self._lock = threading.Lock()
@@ -238,7 +500,7 @@ class JapaneseMangaOCREngine(BaseOCREngine):
             return self._rapid_detector
 
     @staticmethod
-    def preprocess_image(image: Image.Image) -> Tuple[Image.Image, Dict[str, Any]]:
+    def preprocess_image(image: Any) -> Tuple[Any, Dict[str, Any]]:
         """Normalize alpha channels, pad tight crops, and inspect orientation."""
         embedded_text = ""
         embedded_regions_raw = ""
@@ -248,8 +510,18 @@ class JapaneseMangaOCREngine(BaseOCREngine):
             ).strip()
             embedded_regions_raw = str(image.info.get("lexilens_regions_json") or "").strip()
 
-        orig_width, orig_height = image.size
-        orientation = "vertical" if orig_height > orig_width * 1.4 else "horizontal"
+        orig_width, orig_height = getattr(image, "size", (0, 0))
+        orientation = "vertical" if orig_height > orig_width * 1.4 and orig_width > 0 else "horizontal"
+
+        if isinstance(image, SimpleRGBImage) or Image is None or ImageOps is None:
+            meta = {
+                "original_size": [orig_width, orig_height],
+                "padded_size": [orig_width, orig_height],
+                "orientation": orientation,
+                "embedded_text": embedded_text,
+                "embedded_regions_raw": embedded_regions_raw,
+            }
+            return image, meta
 
         if image.mode in ("RGBA", "LA", "P"):
             rgba = image.convert("RGBA")
@@ -270,7 +542,9 @@ class JapaneseMangaOCREngine(BaseOCREngine):
         return padded, meta
 
     @staticmethod
-    def _recognize_crop_tesseract(crop_bgr: np.ndarray) -> str:
+    def _recognize_crop_tesseract(crop_bgr: Any) -> str:
+        if cv2 is None:
+            return ""
         try:
             import pytesseract  # type: ignore
 
@@ -288,9 +562,9 @@ class JapaneseMangaOCREngine(BaseOCREngine):
         except Exception:
             return ""
 
-    def _recognize_crop(self, crop_bgr: np.ndarray, rapid_fallback: str = "") -> Tuple[str, str]:
+    def _recognize_crop(self, crop_bgr: Any, rapid_fallback: str = "") -> Tuple[str, str]:
         model = self._ensure_model()
-        if model is not None:
+        if model is not None and cv2 is not None and Image is not None:
             try:
                 pil_crop = Image.fromarray(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))
                 txt = str(model(pil_crop)).strip()
@@ -306,9 +580,163 @@ class JapaneseMangaOCREngine(BaseOCREngine):
             return rapid_fallback, "rapidocr"
         return tess_txt or rapid_fallback, "rapidocr+tesseract"
 
+    @staticmethod
+    def _image_to_bytes(image: Any) -> bytes:
+        if isinstance(image, SimpleRGBImage):
+            if image.raw_bytes:
+                return image.raw_bytes
+            return image.to_png_bytes()
+        buf = io.BytesIO()
+        rgb = image.convert("RGB") if getattr(image, "mode", "RGB") != "RGB" else image
+        rgb.save(buf, format="PNG")
+        return buf.getvalue()
+
+    @staticmethod
+    def _extract_regions_windows_winrt(
+        image_bytes: bytes,
+        include_ascii: bool = False,
+    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        """Run built-in Microsoft-signed Windows.Media.Ocr via PowerShell (zero unsigned binaries)."""
+        if sys.platform != "win32" or not image_bytes:
+            return [], None
+
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tf.write(image_bytes)
+                tmp_path = Path(tf.name)
+
+            ps_script = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+
+function Await($WinRtTask, $ResultType) {
+    $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0].MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    return $netTask.Result
+}
+
+$path = $env:LEXILENS_OCR_IMAGE
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+
+$jaLang = [Windows.Globalization.Language]::new('ja')
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($jaLang)
+$usedLang = 'ja'
+if ($null -eq $engine) {
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    $usedLang = 'profile'
+}
+if ($null -eq $engine) {
+    @{ ok = $false; error = 'Windows OCR engine unavailable.' } | ConvertTo-Json -Compress
+    exit 0
+}
+$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+$lines = @()
+foreach ($line in $result.Lines) {
+    $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
+    foreach ($w in $line.Words) {
+        $r = $w.BoundingRect
+        if ($r.X -lt $minX) { $minX = $r.X }
+        if ($r.Y -lt $minY) { $minY = $r.Y }
+        if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+        if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+    }
+    $lines += @{
+        text = $line.Text
+        x = [int]$minX
+        y = [int]$minY
+        w = [int]([Math]::Max(1, $maxX - $minX))
+        h = [int]([Math]::Max(1, $maxY - $minY))
+    }
+}
+@{
+    ok = $true
+    lang = $usedLang
+    width = [int]$bitmap.PixelWidth
+    height = [int]$bitmap.PixelHeight
+    lines = $lines
+} | ConvertTo-Json -Depth 4 -Compress
+"""
+            env = {**os.environ, "LEXILENS_OCR_IMAGE": str(tmp_path)}
+            proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    ps_script,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=20,
+                env=env,
+            )
+            raw_out = (proc.stdout or "").strip()
+            if not raw_out:
+                return [], "Windows OCR returned no output."
+            parsed = json.loads(raw_out.splitlines()[-1])
+            if not parsed.get("ok"):
+                return [], str(parsed.get("error") or "Windows OCR unavailable.")
+
+            img_w = max(1, int(parsed.get("width", 1)))
+            img_h = max(1, int(parsed.get("height", 1)))
+            regions: List[Dict[str, Any]] = []
+            for item in parsed.get("lines") or []:
+                text = re.sub(r"\s+", "", str(item.get("text") or "").strip())
+                if not text:
+                    continue
+                if not include_ascii and not _JP_CHAR_RE.search(text):
+                    continue
+                x = int(item.get("x", 0))
+                y = int(item.get("y", 0))
+                bw = int(item.get("w", 10))
+                bh = int(item.get("h", 10))
+                cx = (x + bw / 2.0) / img_w
+                cy = (y + bh / 2.0) / img_h
+                regions.append(
+                    {
+                        "id": len(regions),
+                        "text": text,
+                        "zone": _classify_screen_zone(cx, cy),
+                        "box": [x, y, bw, bh],
+                        "norm_box": {
+                            "x": round(x / img_w, 4),
+                            "y": round(y / img_h, 4),
+                            "w": round(bw / img_w, 4),
+                            "h": round(bh / img_h, 4),
+                        },
+                    }
+                )
+            warn = None
+            if parsed.get("lang") != "ja" and not regions:
+                warn = (
+                    "Windows Japanese OCR language pack is not installed yet. "
+                    "Add Japanese in Windows Settings -> Time & Language -> Language & Region, "
+                    "or type/edit Japanese text directly above."
+                )
+            return regions, warn
+        except Exception as exc:
+            return [], f"Windows OCR error: {exc}"
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
     def extract_regions(
         self,
-        image: Image.Image,
+        image: Any,
         include_ascii: bool = False,
     ) -> Dict[str, Any]:
         """Detect all Japanese text boxes across a full screen or image."""
@@ -359,20 +787,21 @@ class JapaneseMangaOCREngine(BaseOCREngine):
                 "warning": None,
             }
 
-        rgb = image.convert("RGB")
-        bgr = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
-        scale = 2.0 if orig_w < 1200 else 1.0
-        detect_img = (
-            cv2.resize(bgr, (int(orig_w * scale), int(orig_h * scale)), interpolation=cv2.INTER_CUBIC)
-            if scale > 1.0
-            else bgr
-        )
-
-        detector = self._ensure_rapid_detector()
         regions: List[Dict[str, Any]] = []
         engine_used = "rapidocr+tesseract"
+        warning: Optional[str] = None
 
-        if detector is not None:
+        detector = self._ensure_rapid_detector()
+        if detector is not None and cv2 is not None and np is not None and Image is not None:
+            rgb = image.convert("RGB")
+            bgr = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
+            scale = 2.0 if orig_w < 1200 else 1.0
+            detect_img = (
+                cv2.resize(bgr, (int(orig_w * scale), int(orig_h * scale)), interpolation=cv2.INTER_CUBIC)
+                if scale > 1.0
+                else bgr
+            )
+
             raw_results, _ = detector(detect_img)
             for box, raw_text, _score in raw_results or []:
                 xs = [float(p[0]) / scale for p in box]
@@ -417,20 +846,24 @@ class JapaneseMangaOCREngine(BaseOCREngine):
                     }
                 )
 
-        # Fallback to single whole-image pass if detector found no boxes
-        if not regions:
-            fallback_text, fallback_engine = self._recognize_crop(detect_img)
-            if fallback_text and (include_ascii or _JP_CHAR_RE.search(fallback_text)):
-                engine_used = fallback_engine
-                regions.append(
-                    {
-                        "id": 0,
-                        "text": fallback_text,
-                        "zone": "Screen Text",
-                        "box": [0, 0, orig_w, orig_h],
-                        "norm_box": {"x": 0.05, "y": 0.05, "w": 0.9, "h": 0.9},
-                    }
-                )
+            if not regions:
+                fallback_text, fallback_engine = self._recognize_crop(detect_img)
+                if fallback_text and (include_ascii or _JP_CHAR_RE.search(fallback_text)):
+                    engine_used = fallback_engine
+                    regions.append(
+                        {
+                            "id": 0,
+                            "text": fallback_text,
+                            "zone": "Screen Text",
+                            "box": [0, 0, orig_w, orig_h],
+                            "norm_box": {"x": 0.05, "y": 0.05, "w": 0.9, "h": 0.9},
+                        }
+                    )
+        elif sys.platform == "win32":
+            # Pure-Python / Windows Smart App Control mode -> Microsoft signed WinRT OCR
+            img_bytes = self._image_to_bytes(image)
+            regions, warning = self._extract_regions_windows_winrt(img_bytes, include_ascii=include_ascii)
+            engine_used = "windows-ocr"
 
         regions.sort(key=lambda r: (r["box"][1] // 24, r["box"][0]))
         for idx, r in enumerate(regions):
@@ -438,8 +871,7 @@ class JapaneseMangaOCREngine(BaseOCREngine):
 
         combined_text = "\n".join(r["text"] for r in regions)
         elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
-        warning = None
-        if not regions:
+        if not regions and not warning:
             warning = (
                 "No Japanese text detected automatically. "
                 "You can type or edit Japanese text directly above."
@@ -457,14 +889,14 @@ class JapaneseMangaOCREngine(BaseOCREngine):
             "warning": warning,
         }
 
-    def extract_text(self, image: Image.Image) -> Dict[str, Any]:
+    def extract_text(self, image: Any) -> Dict[str, Any]:
         """Extract Japanese text (single box or multi-region screen)."""
         return self.extract_regions(image, include_ascii=False)
 
     def get_engine_status(self) -> Dict[str, Any]:
         return {
             "language": DEFAULT_LANGUAGE,
-            "engine": "rapidocr+manga-ocr/tesseract",
+            "engine": "windows-ocr" if (sys.platform == "win32" and cv2 is None) else "rapidocr+manga-ocr/tesseract",
             "model_loaded": self._model is not None,
             "load_attempted": self._load_attempted,
             "load_error": self._load_error,

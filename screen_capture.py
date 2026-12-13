@@ -18,9 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PIL import Image
-
-from ocr_engine import compute_dhash, hamming_distance
+from ocr_engine import compute_dhash, hamming_distance, open_image_from_rgb
 
 
 def enable_windows_dpi_awareness() -> str:
@@ -84,7 +82,7 @@ class ScreenCaptureManager:
         self.recapture_hotkey = recapture_hotkey
         self._lock = threading.RLock()
 
-        self._on_capture_callback: Optional[Callable[[Image.Image, CaptureRegion, str], None]] = None
+        self._on_capture_callback: Optional[Callable[[Any, CaptureRegion, str], None]] = None
         self._hotkey_listener: Any = None
         self._hotkey_error: Optional[str] = None
 
@@ -162,7 +160,7 @@ class ScreenCaptureManager:
             except Exception:
                 return None
 
-    def capture_region(self, region: CaptureRegion) -> Image.Image:
+    def capture_region(self, region: CaptureRegion) -> Any:
         """Capture pixels from ``region`` via mss without stealing focus from Monitor 1."""
         if not self.has_display():
             raise RuntimeError(
@@ -173,13 +171,13 @@ class ScreenCaptureManager:
 
         with mss.mss() as sct:
             shot = sct.grab(region.to_mss_dict())
-            return Image.frombytes("RGB", shot.size, shot.rgb)
+            return open_image_from_rgb(shot.size, shot.rgb)
 
     def capture_full_monitor(
         self,
         monitor_index: int = 1,
         source: str = "fullscreen_capture",
-    ) -> Tuple[Image.Image, CaptureRegion]:
+    ) -> Tuple[Any, CaptureRegion]:
         """Capture an entire Monitor (default Monitor 1) without stealing game focus."""
         monitors = self.get_monitors()
         mon = next((m for m in monitors if m["index"] == monitor_index), monitors[0])
@@ -197,7 +195,7 @@ class ScreenCaptureManager:
             self._on_capture_callback(img, region, source)
         return img, region
 
-    def recapture_last_region(self, source: str = "hotkey_recapture") -> Image.Image:
+    def recapture_last_region(self, source: str = "hotkey_recapture") -> Any:
         """Grab the persisted Monitor 1 capture (full screen or snipped region)."""
         region = self.load_last_region()
         if region is None:
@@ -287,7 +285,7 @@ class ScreenCaptureManager:
             return None
 
     def set_capture_callback(
-        self, callback: Callable[[Image.Image, CaptureRegion, str], None]
+        self, callback: Callable[[Any, CaptureRegion, str], None]
     ) -> None:
         self._on_capture_callback = callback
 

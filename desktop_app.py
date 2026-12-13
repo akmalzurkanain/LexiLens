@@ -1,12 +1,13 @@
 """Standalone Desktop Window Launcher for LexiLens.
 
-Starts the local LexiLens FastAPI server in the background and opens the
-UI as a clean desktop app window (using pywebview if installed, or Microsoft
-Edge / Chrome in chromeless --app mode) ready to move onto Monitor 2.
+Starts the local LexiLens server in the background and opens the UI inside a
+standalone desktop window (Microsoft Edge / Chrome chromeless --app mode,
+pywebview if available, or default browser).
 """
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import subprocess
@@ -17,6 +18,12 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Optional
+
+if sys.platform == "win32":
+    try:
+        ctypes.windll.kernel32.SetErrorMode(0x8003)
+    except Exception:
+        pass
 
 import uvicorn
 
@@ -54,7 +61,6 @@ def _find_chromium_app_binary() -> Optional[str]:
 
 
 def main() -> None:
-    # Ensure main imports resolve from current directory or PyInstaller bundle
     base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     if str(base_dir) not in sys.path:
         sys.path.insert(0, str(base_dir))
@@ -73,7 +79,7 @@ def main() -> None:
 
     _wait_for_server(APP_URL)
 
-    # 1. Preferred: Native desktop window via pywebview (Edge WebView2 on Windows)
+    # 1. Native WebView2 window if pywebview is safely available
     try:
         import webview  # type: ignore
 
@@ -90,14 +96,18 @@ def main() -> None:
     except Exception:
         pass
 
-    # 2. Zero-dependency fallback: Edge/Chrome chromeless --app window
+    # 2. Signed Microsoft Edge / Chrome chromeless --app window (Smart App Control safe)
     browser_bin = _find_chromium_app_binary()
     if browser_bin:
-        profile_dir = Path(
-            Path(sys.executable).resolve().parent
-            if getattr(sys, "frozen", False)
-            else Path(__file__).resolve().parent
-        ) / "data" / "app_window_profile"
+        profile_dir = (
+            Path(
+                Path(sys.executable).resolve().parent
+                if getattr(sys, "frozen", False)
+                else Path(__file__).resolve().parent
+            )
+            / "data"
+            / "app_window_profile"
+        )
         profile_dir.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(
             [
@@ -111,7 +121,7 @@ def main() -> None:
         server.should_exit = True
         return
 
-    # 3. Standard default browser fallback
+    # 3. Default browser fallback
     webbrowser.open(APP_URL)
     try:
         while server_thread.is_alive():

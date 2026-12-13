@@ -100,3 +100,22 @@ def test_particle_grammar_hints_complete(tmp_path: Path) -> None:
     e_tok = next(t for t in res["tokens"] if t["surface"] == "へ")
     assert e_tok["romaji"] == "e"
     assert e_tok["grammar_hint"]["role"] == "Direction Marker"
+
+
+def test_pure_python_fallback_tokenizer(tmp_path: Path) -> None:
+    gm = GlossaryManager(tmp_path / "glossaries")
+    analyzer = JapaneseNLPAnalyzer(glossary_manager=gm, use_fugashi=False)
+    assert analyzer._tagger is None
+
+    res = analyzer.analyze_sentence("ピーチィ1体とスターリンクする", profile_name="general")
+    surfaces = [t["surface"] for t in res["tokens"]]
+    assert "ピーチィ" in surfaces
+    assert "1" in surfaces
+    assert "体" in surfaces
+    assert "と" in surfaces
+    assert "スターリンク" in surfaces
+    assert "する" in surfaces
+    to_tok = next(t for t in res["tokens"] if t["surface"] == "と")
+    assert to_tok["pos"] == "particle"
+    assert to_tok["grammar_hint"] is not None
+

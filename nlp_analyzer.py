@@ -7,12 +7,26 @@ without modifying the FastAPI routes, glossary engine, or UI.
 
 from __future__ import annotations
 
+import ctypes
 import re
+import sys
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import fugashi
+if sys.platform == "win32":
+    try:
+        # Suppress blocking OS 'Bad Image' modal dialogs if an optional C extension is blocked
+        ctypes.windll.kernel32.SetErrorMode(0x8003)
+    except Exception:
+        pass
+
+try:
+    import fugashi  # type: ignore
+except (ImportError, OSError):
+    fugashi = None  # type: ignore
+
 import pykakasi
 
 from glossary_manager import GlossaryEntry, GlossaryManager
@@ -22,6 +36,22 @@ SUPPORTED_LANGUAGES: Tuple[str, ...] = ("ja",)
 
 _KATAKANA_ONLY_RE = re.compile(r"^[\u30A0-\u30FFー]{2,}$")
 _PUNCTUATION_POS = {"補助記号", "記号", "空白"}
+_PUNCT_CHARS = set("。、！？・「」『』()（）[]【】…—―～〜.,!?/\\:;\"'")
+
+
+@dataclass
+class _FallbackFeature:
+    pos1: str = "名詞"
+    pos2: str = ""
+    lemma: Optional[str] = None
+    kana: Optional[str] = None
+    pron: Optional[str] = None
+
+
+@dataclass
+class _FallbackWord:
+    surface: str
+    feature: _FallbackFeature
 
 POS_COLORS: Dict[str, str] = {
     "noun": "#38bdf8",
@@ -524,11 +554,142 @@ class BaseLanguageAnalyzer(ABC):
 class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
     """Japanese-only (``ja``) morphological analyzer, reading aid, and hint engine."""
 
-    def __init__(self, glossary_manager: Optional[GlossaryManager] = None) -> None:
+    def __init__(
+        self,
+        glossary_manager: Optional[GlossaryManager] = None,
+        use_fugashi: bool = True,
+    ) -> None:
         self.glossary_manager = glossary_manager or GlossaryManager()
-        self._tagger = fugashi.Tagger()
+        self._tagger: Any = None
+        if use_fugashi and fugashi is not None:
+            try:
+                self._tagger = fugashi.Tagger()
+            except Exception:
+                self._tagger = None
         self._kakasi = pykakasi.kakasi()
         self._jamdict = self._init_jamdict()
+        self._fallback_lexicon: Tuple[str, ...] = tuple(
+            sorted(
+                set(CORE_JP_DICTIONARY.keys())
+                | set(PARTICLE_GRAMMAR_HINTS.keys())
+                | set(KATAKANA_ORIGINS.keys()),
+                key=lambda s: (-len(s), s),
+            )
+        )
+
+    @staticmethod
+    def _classify_fallback_pos(term: str) -> str:
+        if term in PARTICLE_GRAMMAR_HINTS:
+            return "助詞"
+        if term in {"た", "ない", "ます", "ました", "だ", "です", "ぬ", "れる", "られる", "せる", "たい", "べき", "よう", "そう"}:
+            return "助動詞"
+        if term in {"する", "なる", "いる", "ある", "行く", "来る", "見る", "聞く", "言う", "話す", "倒す", "戦う", "使う", "守る", "乗る", "呼び戻す", "芽吹く"}:
+            return "動詞"
+        if len(term) >= 2 and term.endswith("い") and any("\u4e00" <= c <= "\u9fff" for c in term):
+            return "形容詞"
+        if term in _PUNCT_CHARS:
+            return "補助記号"
+        return "名詞"
+
+    def _pure_python_tokenize(self, text: str) -> List[_FallbackWord]:
+        """Pure-Python Japanese tokenizer used when fugashi C extensions are unavailable."""
+        words: List[_FallbackWord] = []
+        n = len(text)
+        i = 0
+
+        def _is_kanji(ch: str) -> bool:
+            return "\u4e00" <= ch <= "\u9fff"
+
+        def _is_katakana(ch: str) -> bool:
+            return "\u30A0" <= ch <= "\u30FF" or ch == "ー"
+
+        def _is_hiragana(ch: str) -> bool:
+            return "\u3040" <= ch <= "\u309F"
+
+        while i < n:
+            ch = text[i]
+            if ch.isspace():
+                i += 1
+                continue
+
+            if ch in _PUNCT_CHARS:
+                words.append(_FallbackWord(surface=ch, feature=_FallbackFeature(pos1="補助記号", lemma=ch, kana=ch)))
+                i += 1
+                continue
+
+            if ch.isdigit():
+                j = i
+                while j < n and text[j].isdigit():
+                    j += 1
+                tok = text[i:j]
+                words.append(_FallbackWord(surface=tok, feature=_FallbackFeature(pos1="名詞", lemma=tok)))
+                i = j
+                continue
+
+            if ch.isascii() and ch.isalpha():
+                j = i
+                while j < n and text[j].isascii() and text[j].isalpha():
+                    j += 1
+                tok = text[i:j]
+                words.append(_FallbackWord(surface=tok, feature=_FallbackFeature(pos1="名詞", lemma=tok, kana=tok)))
+                i = j
+                continue
+
+            # Greedy match against known Japanese vocabulary, particles, and loanwords
+            matched: Optional[str] = None
+            for cand in self._fallback_lexicon:
+                if text.startswith(cand, i):
+                    matched = cand
+                    break
+
+            if matched is not None:
+                pos1 = self._classify_fallback_pos(matched)
+                words.append(
+                    _FallbackWord(
+                        surface=matched,
+                        feature=_FallbackFeature(pos1=pos1, lemma=matched, kana=matched),
+                    )
+                )
+                i += len(matched)
+                continue
+
+            # Group contiguous Katakana
+            if _is_katakana(ch):
+                j = i
+                while j < n and _is_katakana(text[j]):
+                    j += 1
+                tok = text[i:j]
+                words.append(_FallbackWord(surface=tok, feature=_FallbackFeature(pos1="名詞", lemma=tok, kana=tok)))
+                i = j
+                continue
+
+            # Group contiguous Kanji (plus optional trailing verb/adj inflection)
+            if _is_kanji(ch):
+                j = i
+                while j < n and _is_kanji(text[j]):
+                    j += 1
+                tok = text[i:j]
+                words.append(_FallbackWord(surface=tok, feature=_FallbackFeature(pos1="名詞", lemma=tok, kana=tok)))
+                i = j
+                continue
+
+            # Group contiguous Hiragana stopping before known particles or multi-char matches
+            if _is_hiragana(ch):
+                j = i + 1
+                while j < n and _is_hiragana(text[j]):
+                    if any(text.startswith(cand, j) for cand in self._fallback_lexicon):
+                        break
+                    j += 1
+                tok = text[i:j]
+                pos1 = self._classify_fallback_pos(tok)
+                words.append(_FallbackWord(surface=tok, feature=_FallbackFeature(pos1=pos1, lemma=tok, kana=tok)))
+                i = j
+                continue
+
+            words.append(_FallbackWord(surface=ch, feature=_FallbackFeature(pos1="名詞", lemma=ch, kana=ch)))
+            i += 1
+
+        return words
 
     @staticmethod
     def _init_jamdict() -> Any:
@@ -776,7 +937,12 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
                 continue
 
             grouped_words: List[Tuple[str, Any]] = []
-            for word in self._tagger(seg.text):
+            raw_tokens = (
+                self._tagger(seg.text)
+                if self._tagger is not None
+                else self._pure_python_tokenize(seg.text)
+            )
+            for word in raw_tokens:
                 surface = word.surface
                 if not surface or surface.isspace():
                     continue
