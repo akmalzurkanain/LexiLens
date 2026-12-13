@@ -1,0 +1,949 @@
+/* LexiLens Monitor 2 Companion Frontend */
+
+const state = {
+  activeProfile: "general",
+  profiles: [],
+  revealAll: false,
+  handsFreeAutoReveal: false,
+  autoTts: false,
+  autoWatch: false,
+  currentAnalysis: null,
+  screenBlocks: [],
+  selectedBlockIdx: 0,
+  vocabItems: [],
+  savedKeys: new Set(),
+  quizCards: [],
+  quizIndex: 0,
+  ws: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg, durationMs = 2600) {
+  const container = $("toastContainer");
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.textContent = msg;
+  container.appendChild(el);
+  setTimeout(() => el.remove(), durationMs);
+}
+
+async function apiJson(url, options = {}) {
+  const res = await fetch(url, {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errData = await res.json();
+      detail = errData.detail || detail;
+    } catch (_) {}
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+function escapeHtml(text) {
+  const div = document.createElement("div");
+  div.textContent = text ?? "";
+  return div.innerHTML;
+}
+
+function vocabKey(surface, profile) {
+  return `${surface}::${profile}`;
+}
+
+// ---------------------------------------------------------------------------
+// Initialization & Live Monitor 1 -> Monitor 2 WebSocket
+// ---------------------------------------------------------------------------
+
+async function initApp() {
+  bindEvents();
+  await loadStatus();
+  connectWebSocket();
+  await refreshVocab();
+  await analyzeCurrentText();
+}
+
+async function loadStatus() {
+  try {
+    const status = await apiJson("/api/status");
+    state.activeProfile = status.active_profile || "general";
+    state.profiles = status.profiles || [];
+    renderProfileDropdowns();
+
+    const cap = status.capture || {};
+    state.autoWatch = Boolean(cap.auto_watch_enabled);
+    updateAutoWatchButton();
+
+    if (cap.last_region) {
+      $("regLeft").value = cap.last_region.left;
+      $("regTop").value = cap.last_region.top;
+      $("regWidth").value = cap.last_region.width;
+      $("regHeight").value = cap.last_region.height;
+      $("regMonitor").value = cap.last_region.monitor_index || 1;
+    }
+
+    const monitors = cap.monitors || [];
+    $("monitorTopologyInfo").textContent =
+      `DPI: ${cap.dpi_mode || "auto"} · ` +
+      monitors.map((m) => `#${m.index} (${m.width}x${m.height})`).join("  ");
+  } catch (err) {
+    showToast(`Status error: ${err.message}`);
+  }
+}
+
+function renderProfileDropdowns() {
+  const profileOpts = state.profiles
+    .map(
+      (p) =>
+        `<option value="${escapeHtml(p.profile_name)}" ${
+          p.profile_name === state.activeProfile ? "selected" : ""
+        }>${escapeHtml(p.display_name)}</option>`
+    )
+    .join("");
+
+  $("profileSelect").innerHTML = profileOpts;
+  $("glossaryTargetProfile").innerHTML = profileOpts;
+
+  const filterOpts =
+    `<option value="all">All Profiles</option>` +
+    state.profiles
+      .map(
+        (p) =>
+          `<option value="${escapeHtml(p.profile_name)}">${escapeHtml(p.display_name)}</option>`
+      )
+      .join("");
+  $("vocabProfileFilter").innerHTML = filterOpts;
+  $("quizProfileFilter").innerHTML = filterOpts;
+}
+
+function connectWebSocket() {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${window.location.host}/ws/live`);
+  state.ws = ws;
+
+  ws.onopen = () => {
+    $("liveStatusText").textContent = "Live";
+  };
+  ws.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.type === "capture_update" && msg.payload) {
+        applyCapturePayload(msg.payload);
+      }
+    } catch (_) {}
+  };
+  ws.onclose = () => {
+    $("liveStatusText").textContent = "Offline";
+    setTimeout(connectWebSocket, 2500);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Capture, Full-Screen Multi-Region Map & Word Rendering
+// ---------------------------------------------------------------------------
+
+function applyCapturePayload(payload) {
+  if (!payload) return;
+  const ocr = payload.ocr || {};
+  const blocks = payload.blocks || [];
+  const primary = payload.analysis || {};
+
+  state.screenBlocks = blocks;
+  state.selectedBlockIdx = 0;
+
+  if (state.handsFreeAutoReveal) {
+    blocks.forEach((b) => {
+      b.sentence_masked = false;
+      (b.tokens || []).forEach((t) => (t.masked = false));
+    });
+    primary.sentence_masked = false;
+    (primary.tokens || []).forEach((t) => (t.masked = false));
+  }
+
+  if (payload.image_data_url) {
+    $("screenPreviewImg").src = payload.image_data_url;
+    $("toggleScreenMapBtn").classList.remove("hidden");
+    $("screenMapPanel").classList.remove("hidden");
+    renderScreenMap();
+  }
+
+  $("captureSourceBadge").textContent = payload.source || "captured";
+  $("blockCountBadge").textContent = blocks.length
+    ? `${blocks.length} screen text region${blocks.length === 1 ? "" : "s"}`
+    : "";
+  $("ocrEngineBadge").textContent = ocr.engine ? `OCR: ${ocr.engine}` : "Analyzed";
+
+  const warnEl = $("ocrWarningBanner");
+  if (ocr.warning) {
+    warnEl.textContent = ocr.warning;
+    warnEl.classList.remove("hidden");
+  } else {
+    warnEl.classList.add("hidden");
+  }
+
+  const chosen = blocks.length ? blocks[0] : primary;
+  if (chosen.sentence) {
+    $("sentenceInput").value = chosen.sentence;
+  }
+  renderAnalysis(chosen);
+
+  if (state.autoTts && chosen.sentence) {
+    playTTS(chosen.sentence);
+  }
+}
+
+function renderScreenMap() {
+  const overlay = $("screenBoxOverlay");
+  const listEl = $("screenBlocksList");
+  overlay.innerHTML = "";
+  listEl.innerHTML = "";
+
+  const blocks = state.screenBlocks;
+  if (!blocks.length) {
+    listEl.innerHTML = `<div class="empty-state">No text boxes detected in this image.</div>`;
+    return;
+  }
+
+  blocks.forEach((block, idx) => {
+    const isActive = idx === state.selectedBlockIdx;
+    const nb = block.norm_box;
+    if (nb) {
+      const boxEl = document.createElement("div");
+      boxEl.className = `ocr-box-marker ${isActive ? "active" : ""}`;
+      boxEl.style.left = `${nb.x * 100}%`;
+      boxEl.style.top = `${nb.y * 100}%`;
+      boxEl.style.width = `${nb.w * 100}%`;
+      boxEl.style.height = `${nb.h * 100}%`;
+      boxEl.title = `${block.sentence}`;
+      boxEl.dataset.blockIdx = String(idx);
+      overlay.appendChild(boxEl);
+    }
+
+    const row = document.createElement("div");
+    row.className = `screen-block-item ${isActive ? "active" : ""}`;
+    row.dataset.blockIdx = String(idx);
+    const maskedClass = block.sentence_masked ? "masked" : "";
+    row.innerHTML = `
+      <div class="block-item-top">
+        <span class="block-jp">${escapeHtml(block.sentence)}</span>
+        <span class="block-zone">${escapeHtml(block.zone || "Screen")}</span>
+      </div>
+      <div class="block-romaji">${escapeHtml(block.sentence_romaji)}</div>
+      <div class="block-translation ${maskedClass}">
+        <span class="blur-target">${escapeHtml(block.sentence_translation)}</span>
+      </div>
+    `;
+    listEl.appendChild(row);
+  });
+}
+
+function selectScreenBlock(idx) {
+  const block = state.screenBlocks[idx];
+  if (!block) return;
+  state.selectedBlockIdx = idx;
+  $("sentenceInput").value = block.sentence;
+  renderScreenMap();
+  renderAnalysis(block);
+}
+
+async function analyzeCurrentText() {
+  const text = $("sentenceInput").value.trim();
+  const revealFlag = state.revealAll || state.handsFreeAutoReveal;
+  try {
+    const data = await apiJson("/api/analyze", {
+      method: "POST",
+      body: JSON.stringify({
+        text,
+        profile: state.activeProfile,
+        reveal_all: revealFlag,
+        language: "ja",
+      }),
+    });
+    renderAnalysis(data);
+  } catch (err) {
+    showToast(`Analysis error: ${err.message}`);
+  }
+}
+
+function renderAnalysis(analysis) {
+  state.currentAnalysis = analysis;
+  $("sentenceHiragana").textContent = analysis.sentence_hiragana || "—";
+  $("sentenceRomaji").textContent = analysis.sentence_romaji || "—";
+  $("sentenceTranslationText").textContent = analysis.sentence_translation || "—";
+
+  const transBox = $("sentenceTranslationBox");
+  const isMasked = Boolean(analysis.sentence_masked);
+  transBox.classList.toggle("masked", isMasked);
+  $("translationMaskBadge").textContent = isMasked ? "Click to reveal" : "Click to hide";
+
+  const tokens = analysis.tokens || [];
+  $("tokenCountText").textContent = `(${analysis.token_count || 0})`;
+
+  const grid = $("tokensGrid");
+  grid.innerHTML = "";
+
+  tokens.forEach((tok, idx) => {
+    if (tok.pos === "punctuation") return;
+
+    const card = document.createElement("article");
+    card.className = "token-card";
+    card.style.setProperty("--pos-color", tok.pos_color || "#94a3b8");
+
+    const showRuby = tok.reading && tok.reading !== tok.surface;
+    const rubyHtml = showRuby
+      ? `<ruby class="token-ruby">${escapeHtml(tok.surface)}<rt>${escapeHtml(tok.reading)}</rt></ruby>`
+      : `<span class="token-ruby">${escapeHtml(tok.surface)}</span>`;
+
+    let helperTip = "";
+    if (tok.grammar_hint) {
+      helperTip = `${tok.grammar_hint.role}: ${tok.grammar_hint.summary}`;
+    } else if (tok.is_katakana_loanword && tok.katakana_origin) {
+      helperTip = `Loanword origin: ${tok.katakana_origin}`;
+    } else if (tok.base_form && tok.base_form !== tok.surface) {
+      helperTip = `Dictionary form: ${tok.base_form}`;
+    }
+
+    const isSaved = state.savedKeys.has(vocabKey(tok.surface, state.activeProfile));
+    const maskedClass = tok.masked ? "masked" : "";
+
+    card.innerHTML = `
+      <div class="token-body" data-card-idx="${idx}" title="Click card to reveal or hide meaning">
+        <div class="token-top">
+          ${rubyHtml}
+          <span class="pos-tag">${escapeHtml(tok.pos)}</span>
+        </div>
+        <div class="token-romaji">${escapeHtml(tok.romaji)}</div>
+        <div class="token-meaning-area ${maskedClass}">
+          <span class="meaning-prompt">${tok.masked ? "Tap card to reveal" : "Meaning"}</span>
+          <div class="meaning-text blur-target">${escapeHtml(tok.meaning)}</div>
+          ${
+            helperTip
+              ? `<div class="token-tip ${tok.masked ? "hidden" : ""}">${escapeHtml(helperTip)}</div>`
+              : ""
+          }
+        </div>
+      </div>
+      <div class="token-footer">
+        <button class="btn btn-ghost btn-xs" data-tts-text="${escapeHtml(tok.surface)}" title="Pronounce">🔊</button>
+        <button class="btn btn-ghost btn-xs ${isSaved ? "save-done" : ""}" data-vocab-idx="${idx}">
+          ${isSaved ? "✓ Saved" : "★ Save"}
+        </button>
+        <button class="btn btn-ghost btn-xs" data-glossary-idx="${idx}" title="Customize in glossary">✎ Glossary</button>
+      </div>
+    `;
+    grid.appendChild(card);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// TTS, Upload, Clipboard Paste & Full-Screen Capture
+// ---------------------------------------------------------------------------
+
+function playTTS(text) {
+  const cleaned = (text || "").trim();
+  if (!cleaned) return;
+  const audio = $("ttsAudioPlayer");
+  audio.src = `/api/tts?text=${encodeURIComponent(cleaned)}&lang=ja`;
+  audio.play().catch(() => {
+    showToast("Click 🔊 again to allow audio playback.");
+  });
+}
+
+async function uploadImageFile(file, source = "upload") {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("profile", state.activeProfile);
+  form.append("reveal_all", String(state.revealAll || state.handsFreeAutoReveal));
+  form.append("source", source);
+
+  try {
+    showToast("Detecting and reading screen text...");
+    const res = await fetch("/api/ocr/upload", { method: "POST", body: form });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const payload = await res.json();
+    applyCapturePayload(payload);
+  } catch (err) {
+    showToast(`OCR failed: ${err.message}`);
+  }
+}
+
+async function runSimulatorPreset(preset) {
+  try {
+    showToast("Capturing full-screen sample...");
+    const payload = await apiJson("/api/capture/simulate", {
+      method: "POST",
+      body: JSON.stringify({
+        preset,
+        profile: state.activeProfile,
+        reveal_all: state.revealAll || state.handsFreeAutoReveal,
+      }),
+    });
+    applyCapturePayload(payload);
+  } catch (err) {
+    showToast(`Simulation error: ${err.message}`);
+  }
+}
+
+function updateAutoWatchButton() {
+  const btn = $("autoWatchBtn");
+  btn.setAttribute("aria-pressed", String(state.autoWatch));
+  $("autoWatchLabel").textContent = state.autoWatch ? "ON" : "OFF";
+}
+
+// ---------------------------------------------------------------------------
+// Glossary & Saved Words
+// ---------------------------------------------------------------------------
+
+function openAddGlossaryModal(prefill = {}) {
+  $("glossaryTargetProfile").value = state.activeProfile;
+  $("glossarySurface").value = prefill.surface || "";
+  $("glossaryReading").value = prefill.reading || "";
+  $("glossaryRomaji").value = prefill.romaji || "";
+  $("glossaryMeaning").value =
+    prefill.meaning && prefill.meaning !== "No dictionary definition found"
+      ? prefill.meaning
+      : "";
+  $("glossaryNotes").value = "";
+  $("addGlossaryModal").classList.remove("hidden");
+}
+
+async function openManageTermsModal() {
+  try {
+    const data = await apiJson(`/api/glossaries/${encodeURIComponent(state.activeProfile)}`);
+    $("manageTermsTitle").textContent = `${data.display_name} Terms`;
+    const listEl = $("manageTermsList");
+    const entries = Object.entries(data.terms || {});
+    if (!entries.length) {
+      listEl.innerHTML = `<div class="empty-state">No custom terms in this profile yet.</div>`;
+    } else {
+      listEl.innerHTML = entries
+        .map(
+          ([surface, meta]) => `
+          <div class="term-row">
+            <div>
+              <strong>${escapeHtml(surface)}</strong>
+              <span class="muted">(${escapeHtml(meta.reading)})</span>
+              <div>${escapeHtml(meta.meaning)}</div>
+            </div>
+            <button class="btn btn-ghost btn-xs delete-term-btn" data-surface="${escapeHtml(surface)}">Delete</button>
+          </div>`
+        )
+        .join("");
+    }
+    $("manageTermsModal").classList.remove("hidden");
+  } catch (err) {
+    showToast(`Failed to load terms: ${err.message}`);
+  }
+}
+
+async function saveTokenToVocab(tok, btnEl) {
+  const sentence = state.currentAnalysis?.sentence || $("sentenceInput").value.trim();
+  try {
+    await apiJson("/api/vocab", {
+      method: "POST",
+      body: JSON.stringify({
+        surface: tok.surface,
+        base_form: tok.base_form,
+        reading: tok.reading,
+        romaji: tok.romaji,
+        meaning: tok.meaning,
+        pos: tok.pos,
+        source_sentence: sentence,
+        game_profile: state.activeProfile,
+      }),
+    });
+    state.savedKeys.add(vocabKey(tok.surface, state.activeProfile));
+    if (btnEl) {
+      btnEl.textContent = "✓ Saved";
+      btnEl.classList.add("save-done");
+    }
+    showToast(`Saved "${tok.surface}"`);
+    await refreshVocab();
+  } catch (err) {
+    showToast(`Save failed: ${err.message}`);
+  }
+}
+
+async function refreshVocab() {
+  const profile = $("vocabProfileFilter").value || "all";
+  const search = $("vocabSearchInput").value.trim();
+  try {
+    const data = await apiJson(
+      `/api/vocab?profile=${encodeURIComponent(profile)}&search=${encodeURIComponent(search)}`
+    );
+    state.vocabItems = data.items || [];
+    if (profile === "all" && !search) {
+      state.savedKeys = new Set(
+        state.vocabItems.map((item) => vocabKey(item.surface, item.game_profile))
+      );
+      $("vocabCountBadge").textContent = String(state.vocabItems.length);
+    }
+    renderVocabTable();
+  } catch (err) {
+    showToast(`Vocab load error: ${err.message}`);
+  }
+}
+
+function renderVocabTable() {
+  const tbody = $("vocabTableBody");
+  const empty = $("vocabEmptyState");
+  if (!state.vocabItems.length) {
+    tbody.innerHTML = "";
+    empty.classList.remove("hidden");
+    return;
+  }
+  empty.classList.add("hidden");
+  tbody.innerHTML = state.vocabItems
+    .map(
+      (item) => `
+      <tr>
+        <td>
+          <strong>${escapeHtml(item.surface)}</strong>
+          <div class="muted">${escapeHtml(item.reading)} · ${escapeHtml(item.romaji)}</div>
+        </td>
+        <td>${escapeHtml(item.meaning)}</td>
+        <td><span class="muted-tag">${escapeHtml(item.game_profile)}</span></td>
+        <td class="muted">${escapeHtml(item.source_sentence || "—")}</td>
+        <td>
+          <button class="btn btn-ghost btn-xs" data-tts-text="${escapeHtml(item.surface)}">🔊</button>
+          <button class="btn btn-ghost btn-xs delete-vocab-btn" data-vocab-id="${escapeHtml(item.id)}">✕</button>
+        </td>
+      </tr>`
+    )
+    .join("");
+}
+
+// ---------------------------------------------------------------------------
+// SM-2 Quiz
+// ---------------------------------------------------------------------------
+
+async function loadQuizDeck() {
+  const profile = $("quizProfileFilter").value || "all";
+  const dueOnly = $("quizDueOnlyToggle").checked;
+  try {
+    const data = await apiJson(
+      `/api/quiz/cards?profile=${encodeURIComponent(profile)}&due_only=${dueOnly}`
+    );
+    state.quizCards = data.cards || [];
+    state.quizIndex = 0;
+    renderQuizCard();
+  } catch (err) {
+    showToast(`Quiz load error: ${err.message}`);
+  }
+}
+
+function renderQuizCard() {
+  const total = state.quizCards.length;
+  $("quizStatsText").textContent = `${total} card${total === 1 ? "" : "s"}`;
+
+  if (!total) {
+    $("quizEmptyState").classList.remove("hidden");
+    $("quizCardContainer").classList.add("hidden");
+    return;
+  }
+
+  if (state.quizIndex >= total) state.quizIndex = 0;
+  const card = state.quizCards[state.quizIndex];
+
+  $("quizEmptyState").classList.add("hidden");
+  $("quizCardContainer").classList.remove("hidden");
+
+  $("quizCardProfile").textContent = card.game_profile;
+  $("quizCardProgress").textContent = `${state.quizIndex + 1} / ${total}`;
+  $("quizWordSurface").textContent = card.surface;
+  $("quizContextFront").textContent = card.source_sentence || "No source sentence recorded.";
+  $("quizContextFront").classList.add("hidden");
+
+  $("quizReading").textContent = card.reading;
+  $("quizRomaji").textContent = card.romaji;
+  $("quizMeaning").textContent = card.meaning;
+  $("quizSentenceBack").textContent = card.source_sentence || "";
+
+  const prev = card.preview_intervals || {};
+  $("rateIntAgain").textContent = `(${prev.again || "Now"})`;
+  $("rateIntHard").textContent = `(${prev.hard || "1d"})`;
+  $("rateIntGood").textContent = `(${prev.good || "1d"})`;
+  $("rateIntEasy").textContent = `(${prev.easy || "4d"})`;
+
+  $("quizAnswerArea").classList.add("hidden");
+  $("quizRateButtons").classList.add("hidden");
+  $("quizFlipBtn").classList.remove("hidden");
+}
+
+async function submitQuizRating(quality) {
+  const card = state.quizCards[state.quizIndex];
+  if (!card) return;
+  try {
+    const res = await apiJson("/api/quiz/review", {
+      method: "POST",
+      body: JSON.stringify({ vocab_id: card.id, quality }),
+    });
+    showToast(`Next review in ${res.card.interval} day(s)`);
+    state.quizIndex = (state.quizIndex + 1) % Math.max(1, state.quizCards.length);
+    await loadQuizDeck();
+    await refreshVocab();
+  } catch (err) {
+    showToast(`Quiz error: ${err.message}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event Wiring
+// ---------------------------------------------------------------------------
+
+function bindEvents() {
+  document.querySelectorAll(".nav-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $(`tab-${btn.dataset.tab}`).classList.add("active");
+      if (btn.dataset.tab === "vocab") refreshVocab();
+      if (btn.dataset.tab === "quiz") loadQuizDeck();
+    });
+  });
+
+  $("profileSelect").addEventListener("change", async (e) => {
+    state.activeProfile = e.target.value;
+    await apiJson("/api/profile/active", {
+      method: "POST",
+      body: JSON.stringify({ profile: state.activeProfile }),
+    });
+    await analyzeCurrentText();
+    showToast(`Profile: ${state.activeProfile}`);
+  });
+
+  $("revealAllBtn").addEventListener("click", () => {
+    state.revealAll = !state.revealAll;
+    $("revealAllBtn").textContent = state.revealAll ? "Hide All" : "Reveal All";
+    state.screenBlocks.forEach((b) => {
+      b.sentence_masked = !state.revealAll;
+      (b.tokens || []).forEach((t) => {
+        if (t.pos !== "punctuation") t.masked = !state.revealAll;
+      });
+    });
+    if (state.screenBlocks.length) renderScreenMap();
+    if (state.currentAnalysis) {
+      state.currentAnalysis.sentence_masked = !state.revealAll;
+      (state.currentAnalysis.tokens || []).forEach((t) => {
+        if (t.pos !== "punctuation") t.masked = !state.revealAll;
+      });
+      renderAnalysis(state.currentAnalysis);
+    }
+  });
+
+  $("handsFreeToggle").addEventListener("change", (e) => {
+    state.handsFreeAutoReveal = e.target.checked;
+    if (state.handsFreeAutoReveal) {
+      state.screenBlocks.forEach((b) => {
+        b.sentence_masked = false;
+        (b.tokens || []).forEach((t) => (t.masked = false));
+      });
+      if (state.screenBlocks.length) renderScreenMap();
+      if (state.currentAnalysis) {
+        state.currentAnalysis.sentence_masked = false;
+        (state.currentAnalysis.tokens || []).forEach((t) => (t.masked = false));
+        renderAnalysis(state.currentAnalysis);
+      }
+    }
+  });
+
+  $("autoTtsToggle").addEventListener("change", (e) => {
+    state.autoTts = e.target.checked;
+  });
+
+  $("sentenceTranslationBox").addEventListener("click", () => {
+    if (!state.currentAnalysis) return;
+    state.currentAnalysis.sentence_masked = !state.currentAnalysis.sentence_masked;
+    const isMasked = state.currentAnalysis.sentence_masked;
+    $("sentenceTranslationBox").classList.toggle("masked", isMasked);
+    $("translationMaskBadge").textContent = isMasked ? "Click to reveal" : "Click to hide";
+  });
+
+  $("reanalyzeBtn").addEventListener("click", analyzeCurrentText);
+  $("playSentenceTtsBtn").addEventListener("click", () => playTTS($("sentenceInput").value));
+
+  $("addSelectionGlossaryBtn").addEventListener("click", () => {
+    const ta = $("sentenceInput");
+    const selected = ta.value.substring(ta.selectionStart, ta.selectionEnd).trim();
+    openAddGlossaryModal({ surface: selected });
+  });
+
+  // Screen Map box & line selection
+  $("screenBoxOverlay").addEventListener("click", (e) => {
+    const marker = e.target.closest("[data-block-idx]");
+    if (marker) selectScreenBlock(Number(marker.dataset.blockIdx));
+  });
+  $("screenBlocksList").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-block-idx]");
+    if (row) selectScreenBlock(Number(row.dataset.blockIdx));
+  });
+
+  // Whole-card click reveals meaning + concise helper tip
+  $("tokensGrid").addEventListener("click", (e) => {
+    const ttsBtn = e.target.closest("[data-tts-text]");
+    if (ttsBtn) {
+      playTTS(ttsBtn.dataset.ttsText);
+      return;
+    }
+
+    const vocabBtn = e.target.closest("[data-vocab-idx]");
+    if (vocabBtn) {
+      const idx = Number(vocabBtn.dataset.vocabIdx);
+      const tok = state.currentAnalysis?.tokens?.[idx];
+      if (tok) saveTokenToVocab(tok, vocabBtn);
+      return;
+    }
+
+    const glossaryBtn = e.target.closest("[data-glossary-idx]");
+    if (glossaryBtn) {
+      const idx = Number(glossaryBtn.dataset.glossaryIdx);
+      const tok = state.currentAnalysis?.tokens?.[idx];
+      if (tok) openAddGlossaryModal(tok);
+      return;
+    }
+
+    const cardBody = e.target.closest("[data-card-idx]");
+    if (cardBody) {
+      const idx = Number(cardBody.dataset.cardIdx);
+      const tok = state.currentAnalysis?.tokens?.[idx];
+      if (tok) {
+        tok.masked = !tok.masked;
+        const area = cardBody.querySelector(".token-meaning-area");
+        area.classList.toggle("masked", tok.masked);
+        area.querySelector(".meaning-prompt").textContent = tok.masked
+          ? "Tap card to reveal"
+          : "Meaning";
+        const tip = area.querySelector(".token-tip");
+        if (tip) tip.classList.toggle("hidden", tok.masked);
+      }
+    }
+  });
+
+  // Capture Strip Controls
+  $("fullscreenBtn").addEventListener("click", async () => {
+    try {
+      const mon = Number($("regMonitor").value || 1);
+      const payload = await apiJson(
+        `/api/capture/fullscreen?monitor_index=${mon}&profile=${encodeURIComponent(state.activeProfile)}`,
+        { method: "POST" }
+      );
+      applyCapturePayload(payload);
+    } catch (err) {
+      showToast(err.message, 3800);
+    }
+  });
+
+  $("snipBtn").addEventListener("click", async () => {
+    try {
+      await apiJson("/api/capture/snip", { method: "POST" });
+      showToast("Snipping overlay opened on Monitor 1");
+    } catch (err) {
+      showToast(err.message, 3800);
+    }
+  });
+
+  $("recaptureBtn").addEventListener("click", async () => {
+    try {
+      const payload = await apiJson("/api/capture/recapture", { method: "POST" });
+      applyCapturePayload(payload);
+    } catch (err) {
+      showToast(err.message, 3800);
+    }
+  });
+
+  $("autoWatchBtn").addEventListener("click", async () => {
+    try {
+      const res = await apiJson("/api/capture/autowatch", {
+        method: "POST",
+        body: JSON.stringify({ enabled: !state.autoWatch, interval_sec: 1.5 }),
+      });
+      state.autoWatch = Boolean(res.auto_watch_enabled);
+      updateAutoWatchButton();
+      if (res.warning) showToast(res.warning, 3800);
+      else showToast(`Auto-Watch ${state.autoWatch ? "ON" : "OFF"}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("toggleScreenMapBtn").addEventListener("click", () => {
+    $("screenMapPanel").classList.toggle("hidden");
+  });
+
+  $("toggleRegionBtn").addEventListener("click", () => {
+    $("regionCalibrator").classList.toggle("hidden");
+  });
+
+  $("saveRegionBtn").addEventListener("click", async () => {
+    try {
+      await apiJson("/api/capture/region", {
+        method: "POST",
+        body: JSON.stringify({
+          left: Number($("regLeft").value),
+          top: Number($("regTop").value),
+          width: Number($("regWidth").value),
+          height: Number($("regHeight").value),
+          monitor_index: Number($("regMonitor").value || 1),
+        }),
+      });
+      showToast("Region saved");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.querySelectorAll(".sim-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => runSimulatorPreset(btn.dataset.preset));
+  });
+
+  // Upload, Global Drag-and-Drop & Global Ctrl+V Paste
+  $("browseFileBtn").addEventListener("click", () => $("imageFileInput").click());
+  $("imageFileInput").addEventListener("change", (e) => {
+    if (e.target.files?.[0]) uploadImageFile(e.target.files[0], "file_upload");
+  });
+
+  window.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    document.body.classList.add("drag-over");
+  });
+  window.addEventListener("dragleave", (e) => {
+    if (e.relatedTarget === null) document.body.classList.remove("drag-over");
+  });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    document.body.classList.remove("drag-over");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) uploadImageFile(file, "drag_drop");
+  });
+
+  window.addEventListener("paste", (e) => {
+    const items = e.clipboardData?.items || [];
+    for (const item of items) {
+      if (item.type.startsWith("image/")) {
+        const blob = item.getAsFile();
+        if (blob) {
+          e.preventDefault();
+          uploadImageFile(blob, "clipboard_paste");
+          return;
+        }
+      }
+    }
+  });
+
+  // Modals
+  document.querySelectorAll("[data-close]").forEach((btn) => {
+    btn.addEventListener("click", () => $(btn.dataset.close).classList.add("hidden"));
+  });
+
+  $("newProfileBtn").addEventListener("click", () => {
+    $("newProfileForm").reset();
+    $("newProfileModal").classList.remove("hidden");
+  });
+
+  $("newProfileForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const created = await apiJson("/api/glossaries", {
+        method: "POST",
+        body: JSON.stringify({
+          profile_name: $("newProfileSlug").value.trim(),
+          display_name: $("newProfileDisplay").value.trim(),
+          description: $("newProfileDesc").value.trim(),
+        }),
+      });
+      $("newProfileModal").classList.add("hidden");
+      state.activeProfile = created.profile_name;
+      await loadStatus();
+      await analyzeCurrentText();
+      showToast(`Created profile "${created.display_name}"`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("addGlossaryForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const target = $("glossaryTargetProfile").value || state.activeProfile;
+    try {
+      await apiJson(`/api/glossaries/${encodeURIComponent(target)}/terms`, {
+        method: "POST",
+        body: JSON.stringify({
+          surface: $("glossarySurface").value.trim(),
+          reading: $("glossaryReading").value.trim(),
+          romaji: $("glossaryRomaji").value.trim(),
+          meaning: $("glossaryMeaning").value.trim(),
+          notes: $("glossaryNotes").value.trim(),
+        }),
+      });
+      $("addGlossaryModal").classList.add("hidden");
+      await loadStatus();
+      await analyzeCurrentText();
+      showToast(`Saved "${$("glossarySurface").value.trim()}" to glossary`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("manageGlossaryBtn").addEventListener("click", openManageTermsModal);
+  $("manageTermsList").addEventListener("click", async (e) => {
+    const delBtn = e.target.closest(".delete-term-btn");
+    if (!delBtn) return;
+    await apiJson(
+      `/api/glossaries/${encodeURIComponent(state.activeProfile)}/terms/${encodeURIComponent(delBtn.dataset.surface)}`,
+      { method: "DELETE" }
+    );
+    await openManageTermsModal();
+    await loadStatus();
+    await analyzeCurrentText();
+  });
+
+  // Vocab Bank
+  $("vocabProfileFilter").addEventListener("change", refreshVocab);
+  $("vocabSearchInput").addEventListener("input", refreshVocab);
+  $("exportAnkiBtn").addEventListener("click", () => {
+    const profile = $("vocabProfileFilter").value || "all";
+    window.location.href = `/api/vocab/export-anki?profile=${encodeURIComponent(profile)}`;
+  });
+
+  $("vocabTableBody").addEventListener("click", async (e) => {
+    const ttsBtn = e.target.closest("[data-tts-text]");
+    if (ttsBtn) {
+      playTTS(ttsBtn.dataset.ttsText);
+      return;
+    }
+    const delBtn = e.target.closest(".delete-vocab-btn");
+    if (delBtn) {
+      await apiJson(`/api/vocab/${encodeURIComponent(delBtn.dataset.vocabId)}`, {
+        method: "DELETE",
+      });
+      await refreshVocab();
+      await analyzeCurrentText();
+    }
+  });
+
+  // Quiz
+  $("quizProfileFilter").addEventListener("change", loadQuizDeck);
+  $("quizDueOnlyToggle").addEventListener("change", loadQuizDeck);
+  $("quizAudioBtn").addEventListener("click", () => {
+    const card = state.quizCards[state.quizIndex];
+    if (card) playTTS(card.surface);
+  });
+  $("quizToggleContextBtn").addEventListener("click", () => {
+    $("quizContextFront").classList.toggle("hidden");
+  });
+  $("quizFlipBtn").addEventListener("click", () => {
+    $("quizAnswerArea").classList.remove("hidden");
+    $("quizRateButtons").classList.remove("hidden");
+    $("quizFlipBtn").classList.add("hidden");
+  });
+  $("quizRateButtons").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-quality]");
+    if (btn) submitQuizRating(Number(btn.dataset.quality));
+  });
+}
+
+document.addEventListener("DOMContentLoaded", initApp);

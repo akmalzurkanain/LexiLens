@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LexiLens — Game &amp; Media Companion</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Single Clean Header -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-mark">L</span>
+        <span class="brand-title">LexiLens</span>
+        <span id="liveStatusPill" class="status-dot-pill" title="Monitor 1 → Monitor 2 Live Sync">
+          <span class="dot"></span>
+          <span id="liveStatusText">Live</span>
+        </span>
+      </div>
+
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-tab="capture" role="tab">Read</button>
+        <button class="nav-tab" data-tab="vocab" role="tab">
+          Saved Words <span id="vocabCountBadge" class="pill-count">0</span>
+        </button>
+        <button class="nav-tab" data-tab="quiz" role="tab">Quiz</button>
+      </nav>
+    </div>
+
+    <div class="topbar-right">
+      <div class="profile-picker">
+        <select id="profileSelect" class="select-input" title="Active Glossary Profile"></select>
+        <button id="newProfileBtn" class="btn btn-ghost btn-sm" title="Create New Game Profile">+ New</button>
+        <button id="manageGlossaryBtn" class="btn btn-ghost btn-sm" title="Manage Profile Glossary Terms">Terms</button>
+      </div>
+
+      <button id="autoWatchBtn" class="btn btn-toggle btn-sm" aria-pressed="false" title="Automatically watch Monitor 1 screen">
+        <span class="watch-indicator"></span>
+        <span>Auto-Watch: <strong id="autoWatchLabel">OFF</strong></span>
+      </button>
+
+      <button id="revealAllBtn" class="btn btn-secondary btn-sm">Reveal All</button>
+    </div>
+  </header>
+
+  <main class="workspace" id="dropzone">
+    <input type="file" id="imageFileInput" accept="image/*" hidden />
+
+    <!-- TAB 1: READ (MONITOR 2 GLANCE & READ) -->
+    <section id="tab-capture" class="tab-panel active">
+      <!-- Compact 1-Line Capture Strip -->
+      <div class="capture-strip">
+        <div class="strip-actions">
+          <button id="fullscreenBtn" class="btn btn-primary btn-sm" title="Capture entire Monitor 1 game screen and translate all visible text">
+            🖥 Capture Full Screen
+          </button>
+          <button id="snipBtn" class="btn btn-secondary btn-sm" title="Snip a specific region on Monitor 1 (Alt + Q)">
+            ✂ Snip <kbd>Alt+Q</kbd>
+          </button>
+          <button id="recaptureBtn" class="btn btn-secondary btn-sm" title="Re-capture last screen or region (Alt + R)">
+            ⟳ Re-Capture <kbd>Alt+R</kbd>
+          </button>
+          <button id="browseFileBtn" class="btn btn-secondary btn-sm" title="Upload an image or press Ctrl + V anywhere to paste">
+            📁 Upload / Ctrl+V
+          </button>
+        </div>
+
+        <div class="strip-samples">
+          <span class="strip-label">Quick Try:</span>
+          <button class="chip sim-preset-btn" data-preset="fullscreen_game">Full-Screen Game</button>
+          <button class="chip sim-preset-btn" data-preset="hud_live_ocr">Live HUD OCR</button>
+          <button class="chip sim-preset-btn" data-preset="dialogue_rpg">Dialogue</button>
+          <button id="toggleScreenMapBtn" class="btn btn-ghost btn-xs hidden">🖼 Screen Map</button>
+          <button id="toggleRegionBtn" class="btn btn-ghost btn-xs" title="Adjust Monitor 1 bounding box">⚙ Region</button>
+        </div>
+      </div>
+
+      <!-- Optional Collapsible Monitor 1 Region Calibrator -->
+      <div id="regionCalibrator" class="panel region-calibrator hidden">
+        <div class="calibrator-grid">
+          <label>Left X <input type="number" id="regLeft" value="0" class="num-input" /></label>
+          <label>Top Y <input type="number" id="regTop" value="0" class="num-input" /></label>
+          <label>Width <input type="number" id="regWidth" value="1920" class="num-input" /></label>
+          <label>Height <input type="number" id="regHeight" value="1080" class="num-input" /></label>
+          <label>Monitor # <input type="number" id="regMonitor" value="1" min="1" class="num-input" /></label>
+          <button id="saveRegionBtn" class="btn btn-primary btn-sm">Save Region</button>
+        </div>
+        <div id="monitorTopologyInfo" class="topology-info"></div>
+      </div>
+
+      <!-- Full-Screen Multi-Region Capture & Translations Panel -->
+      <section id="screenMapPanel" class="panel screen-map-panel hidden">
+        <div class="screen-map-head">
+          <div>
+            <strong>Detected Screen Text</strong>
+            <span id="captureSourceBadge" class="muted-tag">Ready</span>
+            <span id="blockCountBadge" class="muted"></span>
+          </div>
+          <span class="muted">Click any highlighted box or line to inspect word breakdown</span>
+        </div>
+
+        <div class="screen-map-grid">
+          <div class="screen-canvas-wrap">
+            <img id="screenPreviewImg" src="" alt="Captured Game Screen" />
+            <div id="screenBoxOverlay" class="screen-box-overlay"></div>
+          </div>
+
+          <div id="screenBlocksList" class="screen-blocks-list"></div>
+        </div>
+      </section>
+
+      <!-- Hero Sentence Card -->
+      <section class="panel hero-card">
+        <div class="hero-top">
+          <div class="hero-sentence-wrap">
+            <textarea
+              id="sentenceInput"
+              class="hero-textarea"
+              rows="2"
+              placeholder="Paste a screenshot (Ctrl+V), capture full screen, or type text..."
+            >はじめての芽吹の谷</textarea>
+          </div>
+          <div class="hero-actions">
+            <button id="playSentenceTtsBtn" class="btn btn-secondary" title="Listen to full line">🔊 Listen</button>
+            <button id="reanalyzeBtn" class="btn btn-primary" title="Analyze updated text">Update</button>
+          </div>
+        </div>
+
+        <div class="hero-sub-tools">
+          <span id="ocrEngineBadge" class="muted-tag">Ready</span>
+          <button id="addSelectionGlossaryBtn" class="link-btn" type="button" title="Highlight text above and click to add to glossary">
+            + Add highlighted text to glossary
+          </button>
+        </div>
+
+        <div id="ocrWarningBanner" class="warning-banner hidden"></div>
+
+        <!-- Clean Reading Line -->
+        <div class="hero-readings">
+          <div class="reading-line">
+            <span class="line-label">Hiragana</span>
+            <span id="sentenceHiragana" class="kana-line">—</span>
+          </div>
+          <div class="reading-line">
+            <span class="line-label">Romaji</span>
+            <span id="sentenceRomaji" class="romaji-line">—</span>
+          </div>
+        </div>
+
+        <!-- Click-to-Reveal English Translation Bar -->
+        <div id="sentenceTranslationBox" class="translation-bar masked" title="Click to reveal or hide translation">
+          <div class="translation-bar-head">
+            <span class="line-label">English Meaning</span>
+            <span id="translationMaskBadge" class="mask-pill">Click to reveal</span>
+          </div>
+          <div id="sentenceTranslationText" class="translation-text blur-target">—</div>
+        </div>
+
+        <div class="hero-options">
+          <label class="switch-label">
+            <input type="checkbox" id="handsFreeToggle" />
+            <span>Always reveal on new capture (hands-free)</span>
+          </label>
+          <label class="switch-label">
+            <input type="checkbox" id="autoTtsToggle" />
+            <span>Auto-read audio on new capture</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Clean Word-by-Word Cards -->
+      <section class="words-section">
+        <div class="words-header">
+          <h3>Words <span id="tokenCountText" class="muted"></span></h3>
+          <span class="muted">Click any card to reveal its meaning</span>
+        </div>
+        <div id="tokensGrid" class="tokens-grid"></div>
+      </section>
+    </section>
+
+    <!-- TAB 2: SAVED WORDS -->
+    <section id="tab-vocab" class="tab-panel">
+      <div class="panel toolbar-row">
+        <div class="toolbar-left">
+          <select id="vocabProfileFilter" class="select-input">
+            <option value="all">All Profiles</option>
+          </select>
+          <input type="text" id="vocabSearchInput" class="text-input" placeholder="Search saved words..." />
+        </div>
+        <button id="exportAnkiBtn" class="btn btn-primary btn-sm">⬇ Export Anki CSV</button>
+      </div>
+
+      <div class="panel table-panel">
+        <table class="vocab-table">
+          <thead>
+            <tr>
+              <th>Word</th>
+              <th>Meaning</th>
+              <th>Profile</th>
+              <th>Source Sentence</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="vocabTableBody"></tbody>
+        </table>
+        <div id="vocabEmptyState" class="empty-state hidden">
+          No saved words yet. Click <strong>★ Save</strong> on any word card while reading!
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: QUIZ -->
+    <section id="tab-quiz" class="tab-panel">
+      <div class="panel toolbar-row">
+        <div class="toolbar-left">
+          <select id="quizProfileFilter" class="select-input">
+            <option value="all">All Profiles</option>
+          </select>
+          <label class="switch-label">
+            <input type="checkbox" id="quizDueOnlyToggle" />
+            <span>Due cards only</span>
+          </label>
+        </div>
+        <div id="quizStatsText" class="muted">0 cards</div>
+      </div>
+
+      <div class="quiz-stage">
+        <div id="quizEmptyState" class="panel empty-state">
+          Save a few words first, then return here for spaced-repetition flashcards.
+        </div>
+
+        <div id="quizCardContainer" class="panel quiz-card hidden">
+          <div class="quiz-card-top">
+            <span id="quizCardProfile" class="muted-tag">general</span>
+            <span id="quizCardProgress" class="muted">1 / 1</span>
+          </div>
+
+          <div class="quiz-front">
+            <div id="quizWordSurface" class="quiz-word">—</div>
+            <div class="quiz-front-actions">
+              <button id="quizAudioBtn" class="btn btn-secondary btn-sm">🔊 Listen</button>
+              <button id="quizToggleContextBtn" class="btn btn-ghost btn-sm">Show Sentence</button>
+            </div>
+            <div id="quizContextFront" class="quiz-context hidden"></div>
+          </div>
+
+          <div id="quizAnswerArea" class="quiz-answer hidden">
+            <div class="quiz-reading-row">
+              <span id="quizReading" class="quiz-kana"></span>
+              <span id="quizRomaji" class="quiz-romaji"></span>
+            </div>
+            <div id="quizMeaning" class="quiz-meaning"></div>
+            <div id="quizSentenceBack" class="quiz-sentence-back"></div>
+          </div>
+
+          <div class="quiz-controls">
+            <button id="quizFlipBtn" class="btn btn-primary btn-lg">Show Answer</button>
+            <div id="quizRateButtons" class="quiz-rate-row hidden">
+              <button class="btn rate-btn rate-again" data-quality="0">Again <span id="rateIntAgain"></span></button>
+              <button class="btn rate-btn rate-hard" data-quality="2">Hard <span id="rateIntHard"></span></button>
+              <button class="btn rate-btn rate-good" data-quality="4">Good <span id="rateIntGood"></span></button>
+              <button class="btn rate-btn rate-easy" data-quality="5">Easy <span id="rateIntEasy"></span></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: New Profile -->
+  <div id="newProfileModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>New Glossary Profile</h3>
+        <button class="icon-close" data-close="newProfileModal">✕</button>
+      </div>
+      <form id="newProfileForm" class="modal-form">
+        <label>Profile ID (e.g. <code>elden_ring</code>)
+          <input type="text" id="newProfileSlug" required placeholder="elden_ring" class="text-input" />
+        </label>
+        <label>Game / Media Name
+          <input type="text" id="newProfileDisplay" placeholder="Elden Ring" class="text-input" />
+        </label>
+        <label>Notes (optional)
+          <input type="text" id="newProfileDesc" placeholder="Character names and custom lore" class="text-input" />
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="newProfileModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create Profile</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Add to Glossary -->
+  <div id="addGlossaryModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Add to Glossary</h3>
+        <button class="icon-close" data-close="addGlossaryModal">✕</button>
+      </div>
+      <form id="addGlossaryForm" class="modal-form">
+        <label>Profile
+          <select id="glossaryTargetProfile" class="select-input"></select>
+        </label>
+        <label>Word / Name
+          <input type="text" id="glossarySurface" required class="text-input" />
+        </label>
+        <label>Reading
+          <input type="text" id="glossaryReading" required class="text-input" />
+        </label>
+        <label>Romaji (optional)
+          <input type="text" id="glossaryRomaji" class="text-input" />
+        </label>
+        <label>English Meaning
+          <input type="text" id="glossaryMeaning" required class="text-input" />
+        </label>
+        <input type="hidden" id="glossaryNotes" value="" />
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="addGlossaryModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Term</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Manage Active Profile Terms -->
+  <div id="manageTermsModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3 id="manageTermsTitle">Profile Glossary</h3>
+        <button class="icon-close" data-close="manageTermsModal">✕</button>
+      </div>
+      <div id="manageTermsList" class="terms-list"></div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <audio id="ttsAudioPlayer" hidden></audio>
+  <script src="/static/app.js"></script>
+</body>
+</html>

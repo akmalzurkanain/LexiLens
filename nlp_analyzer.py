@@ -1,0 +1,983 @@
+"""Scalable NLP and linguistic enrichment pipeline for LexiLens.
+
+Scoped strictly to Japanese (``ja``) for v1, built behind ``BaseLanguageAnalyzer``
+and ``LanguageAnalyzerRegistry`` so future language pipelines can be added cleanly
+without modifying the FastAPI routes, glossary engine, or UI.
+"""
+
+from __future__ import annotations
+
+import re
+from abc import ABC, abstractmethod
+from functools import lru_cache
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import fugashi
+import pykakasi
+
+from glossary_manager import GlossaryEntry, GlossaryManager
+
+DEFAULT_LANGUAGE = "ja"
+SUPPORTED_LANGUAGES: Tuple[str, ...] = ("ja",)
+
+_KATAKANA_ONLY_RE = re.compile(r"^[\u30A0-\u30FFー]{2,}$")
+_PUNCTUATION_POS = {"補助記号", "記号", "空白"}
+
+POS_COLORS: Dict[str, str] = {
+    "noun": "#38bdf8",
+    "verb": "#34d399",
+    "adjective": "#fbbf24",
+    "particle": "#c084fc",
+    "glossary": "#f43f5e",
+    "other": "#94a3b8",
+}
+
+PARTICLE_GRAMMAR_HINTS: Dict[str, Dict[str, str]] = {
+    "は": {
+        "role": "Topic Marker",
+        "summary": "Marks the sentence topic ('as for...', 'speaking of...'). Pronounced 'wa'.",
+        "grammar_tip": (
+            "Sets the frame or theme of the sentence rather than strictly the grammatical subject. "
+            "Often contrasts two characters or states in RPG dialogue."
+        ),
+        "example": "勇者は魔王を倒した (As for the hero, [he] defeated the Demon King.)",
+    },
+    "が": {
+        "role": "Subject Marker",
+        "summary": "Identifies the grammatical subject or new information; emphasizes who/what acts.",
+        "grammar_tip": (
+            "Highlights the specific doer of an action or introduces new entities ('THIS person/monster...'). "
+            "Also used before adjectives of skill/desire (好き, できる)."
+        ),
+        "example": "敵が近づいている (An enemy is approaching!)",
+    },
+    "を": {
+        "role": "Direct Object Marker",
+        "summary": "Marks the direct object receiving the verb's action. Pronounced 'o'.",
+        "grammar_tip": (
+            "Points directly to what is being attacked, used, opened, or spoken in combat and exploration prompts."
+        ),
+        "example": "回復薬を使った ([I] used a healing potion.)",
+    },
+    "に": {
+        "role": "Target / Time / Location",
+        "summary": "Marks destination, specific time, indirect target ('to/at/in/for'), or existence location.",
+        "grammar_tip": (
+            "Used for moving toward a place, targeting an ally/enemy with a skill, or static existence with いる/ある."
+        ),
+        "example": "仲間に話しかける (Speak to an ally.)",
+    },
+    "で": {
+        "role": "Means / Location of Action",
+        "summary": "Marks where an active event takes place ('at/in') or the tool/method used ('with/by').",
+        "grammar_tip": (
+            "Distinguish from に: で marks the arena/stage of action or the weapon/spell used to act."
+        ),
+        "example": "必殺技で倒す (Defeat with a special move.)",
+    },
+    "も": {
+        "role": "Inclusive Marker",
+        "summary": "Means 'also', 'too', or 'even' (replaces は/が/を).",
+        "grammar_tip": (
+            "Adds another item to an existing statement, or emphasizes an extreme ('even a single HP')."
+        ),
+        "example": "私も行く (I'm going too.)",
+    },
+    "へ": {
+        "role": "Direction Marker",
+        "summary": "Indicates direction or orientation ('toward', 'to'). Pronounced 'e'.",
+        "grammar_tip": (
+            "Emphasizes the heading or journey toward a destination (often softer/more literary than に)."
+        ),
+        "example": "次の街へ進む (Head toward the next town.)",
+    },
+    "から": {
+        "role": "Origin / Reason",
+        "summary": "Means 'from' (place/time/source) or 'because/since' after a clause.",
+        "grammar_tip": (
+            "At the end of a clause, explains motivation or warning ('Because the boss is strong...')."
+        ),
+        "example": "ここからは危険だ (From here on, it's dangerous.)",
+    },
+    "まで": {
+        "role": "Limit / Endpoint",
+        "summary": "Means 'until', 'up to', or 'as far as' (spatial, temporal, or degree limit).",
+        "grammar_tip": (
+            "Often pairs with から ('from A to B') or marks a deadline/threshold."
+        ),
+        "example": "朝まで休む (Rest until morning.)",
+    },
+    "の": {
+        "role": "Possessive / Nominalizer",
+        "summary": "Links nouns ('of', ''s') or turns a clause/question into a noun phrase.",
+        "grammar_tip": (
+            "Works in reverse order from English 'of': A の B means 'B of A' or 'A's B'. "
+            "At sentence end, adds explanatory tone or soft question."
+        ),
+        "example": "心の怪盗団 (Phantom Thieves of Hearts)",
+    },
+    "と": {
+        "role": "Conjunctive / Quotative",
+        "summary": "Means 'and' (exhaustive list), 'with' (companion), 'if/when', or marks a quote.",
+        "grammar_tip": (
+            "Before 言う/思う/聞く, wraps spoken dialogue or thoughts. With people, means acting together."
+        ),
+        "example": "仲間と戦う (Fight together with allies.)",
+    },
+}
+
+KATAKANA_ORIGINS: Dict[str, str] = {
+    "ステータス": "status",
+    "クエスト": "quest",
+    "スキル": "skill",
+    "ダメージ": "damage",
+    "アイテム": "item",
+    "パーティー": "party",
+    "パーティ": "party",
+    "モンスター": "monster",
+    "マジック": "magic",
+    "レベル": "level",
+    "セーブ": "save",
+    "データ": "data",
+    "ボス": "boss",
+    "エネルギー": "energy",
+    "シールド": "shield",
+    "クリティカル": "critical",
+    "カウンター": "counter",
+    "コマンド": "command",
+    "キャラクター": "character",
+    "キャラ": "character",
+    "システム": "system",
+    "イベント": "event",
+    "バトル": "battle",
+    "ゲーム": "game",
+    "プレイヤー": "player",
+    "ポーション": "potion",
+    "アーマー": "armor",
+    "ソード": "sword",
+    "ダンジョン": "dungeon",
+    "マップ": "map",
+    "ミッション": "mission",
+    "ストーリー": "story",
+    "クリア": "clear",
+    "ロード": "load",
+    "メニュー": "menu",
+    "オプション": "option",
+    "チェック": "check",
+    "スタート": "start",
+    "セレクト": "select",
+    "ターゲット": "target",
+    "チャンス": "chance",
+    "ガード": "guard",
+    "アタック": "attack",
+    "ヒール": "heal",
+    "バフ": "buff",
+    "デバフ": "debuff",
+    "ペナルティ": "penalty",
+    "パレス": "palace",
+    "ペルソナ": "persona",
+    "ナビ": "navigator",
+    "メギドラオン": "Megidolaon (Megiddo + -on)",
+    "パワー": "power",
+    "スピード": "speed",
+    "ランク": "rank",
+    "ポイント": "point",
+    "ギルド": "guild",
+    "ドラゴン": "dragon",
+    "ナイト": "knight",
+    "タワー": "tower",
+    "ゲート": "gate",
+    "エリア": "area",
+    "フィールド": "field",
+    "ターン": "turn",
+    "アクション": "action",
+    "ゲージ": "gauge",
+    "コンボ": "combo",
+    "ボーナス": "bonus",
+    "レア": "rare",
+    "ショップ": "shop",
+    "コイン": "coin",
+    "ゴールド": "gold",
+    "アクセス": "access",
+    "モード": "mode",
+    "リンク": "link",
+    "スター": "star",
+    "スターリンク": "Star Link",
+    "ピーチィ": "Peachy",
+    "キボ": "Kibo",
+    "ログ": "log",
+    "ロック": "lock",
+}
+
+CORE_JP_DICTIONARY: Dict[str, str] = {
+    # Particles & auxiliaries
+    "は": "topic marker (as for)",
+    "が": "subject marker",
+    "を": "direct object marker",
+    "に": "to / at / in / target",
+    "で": "at / by / with (means)",
+    "も": "also / too / even",
+    "へ": "toward / to",
+    "から": "from / because",
+    "まで": "until / up to",
+    "の": "of / 's (possessive)",
+    "と": "and / with / quote",
+    "か": "question marker / or",
+    "よ": "emphasis particle (!)",
+    "ね": "confirmation particle (right?)",
+    "な": "prohibition / emphasis",
+    "だ": "is / am / are (plain copula)",
+    "です": "is / am / are (polite copula)",
+    "ます": "polite verb ending",
+    "た": "past tense marker",
+    "ない": "not / does not exist",
+    "ぬ": "archaic negative",
+    "ん": "explanatory / negative contraction",
+    "て": "conjunctive (-te form)",
+    "でる": "to come out",
+    "いる": "to exist (animate) / -ing",
+    "ある": "to exist (inanimate) / to have",
+    "する": "to do / make",
+    "なる": "to become",
+    "れる": "passive / potential auxiliary",
+    "られる": "passive / potential auxiliary",
+    "せる": "causative auxiliary",
+    "たい": "want to...",
+    "べき": "should / must",
+    "よう": "volitional / looks like",
+    "そう": "seems / appears",
+    # Pronouns & demonstratives
+    "私": "I / me",
+    "僕": "I / me (casual male)",
+    "俺": "I / me (rough male)",
+    "あなた": "you",
+    "君": "you",
+    "お前": "you (blunt)",
+    "彼": "he / him",
+    "彼女": "she / her",
+    "彼ら": "they",
+    "みんな": "everyone",
+    "誰": "who",
+    "何": "what",
+    "どこ": "where",
+    "いつ": "when",
+    "なぜ": "why",
+    "どう": "how",
+    "これ": "this",
+    "それ": "that",
+    "あれ": "that over there",
+    "ここ": "here",
+    "そこ": "there",
+    "あそこ": "over there",
+    "この": "this (noun)",
+    "その": "that (noun)",
+    "あの": "that (over there)",
+    # Common RPG / Visual Novel nouns
+    "心": "heart / mind / spirit",
+    "力": "power / strength",
+    "体": "body / health",
+    "魂": "soul",
+    "命": "life",
+    "死": "death",
+    "世界": "world",
+    "異世界": "another world / parallel world",
+    "人間": "human",
+    "仲間": "ally / companion / party member",
+    "敵": "enemy / foe",
+    "味方": "ally / friendly side",
+    "攻撃": "attack",
+    "防御": "defense",
+    "魔法": "magic",
+    "技": "technique / skill",
+    "剣": "sword",
+    "盾": "shield",
+    "鎧": "armor",
+    "武器": "weapon",
+    "道具": "item / tool",
+    "鍵": "key",
+    "扉": "door / gate",
+    "道": "road / path / way",
+    "街": "town / city",
+    "村": "village",
+    "城": "castle",
+    "森": "forest",
+    "山": "mountain",
+    "海": "sea / ocean",
+    "空": "sky / empty",
+    "光": "light",
+    "闇": "darkness",
+    "炎": "flame / fire",
+    "氷": "ice",
+    "雷": "lightning / thunder",
+    "風": "wind",
+    "水": "water",
+    "記憶": "memory",
+    "運命": "fate / destiny",
+    "約束": "promise",
+    "真実": "truth",
+    "秘密": "secret",
+    "希望": "hope",
+    "絶望": "despair",
+    "勝利": "victory",
+    "敗北": "defeat",
+    "名前": "name",
+    "言葉": "word / language",
+    "声": "voice",
+    "目": "eye",
+    "手": "hand",
+    "時間": "time",
+    "今日": "today",
+    "明日": "tomorrow",
+    "昨日": "yesterday",
+    "今": "now",
+    "次": "next",
+    "最後": "last / final",
+    "最初": "first / beginning",
+    "前": "before / front",
+    "後": "after / behind",
+    "中": "inside / during",
+    "上": "above / up",
+    "下": "below / down",
+    "場所": "place / location",
+    "危険": "danger / dangerous",
+    "探索": "exploration",
+    "確認": "confirmation / check",
+    "準備": "preparation",
+    "開始": "start / beginning",
+    "終了": "end / finish",
+    "状態": "state / condition",
+    "能力": "ability",
+    "効果": "effect",
+    "対象": "target",
+    "範囲": "range / area",
+    "消費": "consumption / cost",
+    "回復": "recovery / healing",
+    "強化": "enhancement / buff",
+    "弱体": "weakening / debuff",
+    "覚醒": "awakening",
+    "召喚": "summon / summoning",
+    "契約": "contract / pact",
+    "真": "true",
+    "偽": "fake",
+    # Common verbs
+    "行く": "to go",
+    "来る": "to come",
+    "帰る": "to return home",
+    "見る": "to see / look / watch",
+    "聞く": "to hear / listen / ask",
+    "言う": "to say",
+    "話す": "to speak / talk",
+    "話しかける": "to speak to / address",
+    "知る": "to know",
+    "分かる": "to understand",
+    "思う": "to think / feel",
+    "考える": "to think / consider",
+    "信じる": "to believe / trust",
+    "忘れる": "to forget",
+    "思い出す": "to remember / recall",
+    "戦う": "to fight / battle",
+    "倒す": "to defeat / knock down",
+    "勝つ": "to win",
+    "負ける": "to lose / be defeated",
+    "守る": "to protect / defend",
+    "逃げる": "to flee / escape",
+    "助ける": "to help / save",
+    "使う": "to use",
+    "開く": "to open",
+    "開ける": "to open (something)",
+    "閉める": "to close",
+    "入る": "to enter",
+    "出る": "to exit / appear",
+    "進む": "to advance / proceed",
+    "戻る": "to go back / return",
+    "止まる": "to stop",
+    "始める": "to begin",
+    "終わる": "to end",
+    "見つける": "to find / discover",
+    "探す": "to search / look for",
+    "取る": "to take / pick up",
+    "渡す": "to hand over",
+    "受ける": "to receive / take (damage)",
+    "放つ": "to unleash / fire",
+    "発動": "to activate",
+    "発動する": "to activate",
+    "休む": "to rest",
+    "寝る": "to sleep",
+    "起きる": "to wake up / happen",
+    "食べる": "to eat",
+    "飲む": "to drink",
+    "買う": "to buy",
+    "売る": "to sell",
+    "作る": "to make / craft",
+    "壊す": "to break / destroy",
+    "選ぶ": "to choose / select",
+    "決める": "to decide",
+    "急ぐ": "to hurry",
+    "待つ": "to wait",
+    "走る": "to run",
+    "歩く": "to walk",
+    "飛ぶ": "to fly / jump",
+    "落ちる": "to fall",
+    "消える": "to disappear",
+    "現れる": "to appear",
+    "変える": "to change",
+    "変わる": "to change (intransitive)",
+    "読む": "to read",
+    "書く": "to write",
+    "覚える": "to learn / memorize",
+    "試す": "to try / test",
+    # Adjectives & adverbs
+    "強い": "strong",
+    "弱い": "weak",
+    "新しい": "new",
+    "古い": "old",
+    "大きい": "big / large",
+    "小さい": "small",
+    "高い": "high / expensive",
+    "低い": "low",
+    "良い": "good",
+    "いい": "good",
+    "悪い": "bad",
+    "すごい": "amazing / intense",
+    "やばい": "dangerous / crazy",
+    "大丈夫": "all right / okay",
+    "必要": "necessary",
+    "可能": "possible",
+    "不可能": "impossible",
+    "特別": "special",
+    "重要": "important",
+    "同じ": "same",
+    "違う": "different / wrong",
+    "遠い": "far",
+    "近い": "near / close",
+    "早い": "fast / early",
+    "遅い": "slow / late",
+    "多い": "many",
+    "少ない": "few",
+    "暗い": "dark",
+    "明るい": "bright",
+    "美しい": "beautiful",
+    "楽しい": "fun",
+    "悲しい": "sad",
+    "怖い": "scary",
+    "もう": "already / anymore",
+    "まだ": "still / not yet",
+    "すぐ": "soon / immediately",
+    "とても": "very",
+    "少し": "a little",
+    "全部": "all / everything",
+    "必ず": "surely / without fail",
+    "絶対": "absolutely",
+    "本当": "real / true",
+    "本当に": "really / truly",
+    "やはり": "as expected",
+    "やっぱり": "as expected",
+    # Open-world RPG quests, counters & HUD prompts
+    "はじめて": "first time / for the first time",
+    "初めて": "first time / for the first time",
+    "芽": "bud / sprout",
+    "吹": "sprout / blow",
+    "吹き": "sprouting / blowing",
+    "芽吹": "budding / sprouting",
+    "芽吹く": "to bud / sprout",
+    "谷": "valley",
+    "星": "star",
+    "絆": "bond / connection",
+    "道のり": "journey / path",
+    "道程": "journey / path",
+    "序": "prologue / prelude",
+    "体": "creature counter (unit)",
+    "人": "person counter",
+    "為る": "to do / make",
+    "編成": "party formation / team setup",
+    "乗る": "to ride / mount",
+    "呼び戻す": "to call back / recall",
+    "キボ": "Kibo (companion)",
+    "ピーチィ": "Peachy",
+    "スター": "star",
+    "リンク": "link",
+    "スターリンク": "Star Link",
+}
+
+
+class UnsupportedLanguageError(ValueError):
+    """Raised when an unsupported language code is requested."""
+
+
+class BaseLanguageAnalyzer(ABC):
+    """Abstract base interface for language-specific NLP & active-recall analyzers."""
+
+    @abstractmethod
+    def get_language_code(self) -> str:
+        """Return ISO language code handled by this analyzer."""
+
+    @abstractmethod
+    def analyze_sentence(
+        self,
+        text: str,
+        profile_name: str = "general",
+        reveal_all: bool = False,
+    ) -> Dict[str, Any]:
+        """Analyze text and return tokens, readings, hints, and masked meanings."""
+
+
+class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
+    """Japanese-only (``ja``) morphological analyzer, reading aid, and hint engine."""
+
+    def __init__(self, glossary_manager: Optional[GlossaryManager] = None) -> None:
+        self.glossary_manager = glossary_manager or GlossaryManager()
+        self._tagger = fugashi.Tagger()
+        self._kakasi = pykakasi.kakasi()
+        self._jamdict = self._init_jamdict()
+
+    @staticmethod
+    def _init_jamdict() -> Any:
+        """Initialize jamdict if both jamdict and its SQLite data are available."""
+        try:
+            from jamdict import Jamdict  # type: ignore
+
+            jmd = Jamdict()
+            # Probe whether the SQLite dictionary DB actually exists
+            if jmd.jmdict is not None:
+                res = jmd.lookup("猫")
+                if res and getattr(res, "entries", None) is not None:
+                    return jmd
+        except Exception:
+            return None
+        return None
+
+    def get_language_code(self) -> str:
+        return DEFAULT_LANGUAGE
+
+    def _to_hiragana_and_romaji(self, text: str) -> Tuple[str, str]:
+        if not text:
+            return "", ""
+        chunks = self._kakasi.convert(text)
+        hira = "".join(c.get("hira", "") for c in chunks)
+        hepburn = " ".join(c.get("hepburn", "") for c in chunks if c.get("hepburn"))
+        # Normalize spaces around Japanese-style Hepburn output
+        hepburn_compact = "".join(c.get("hepburn", "") for c in chunks)
+        result_hira = hira or text
+        result_romaji = hepburn_compact or hepburn or text
+        if result_hira.endswith("っ") and result_romaji.endswith("tsu"):
+            result_romaji = result_romaji[:-3] + "t"
+        return result_hira, result_romaji
+
+    @staticmethod
+    def _classify_pos(pos1: str, pos2: str = "") -> str:
+        if pos1 in {"名詞", "代名詞"}:
+            return "noun"
+        if pos1 == "動詞":
+            return "verb"
+        if pos1 in {"形容詞", "形状詞", "連体詞"}:
+            return "adjective"
+        if pos1 == "助詞":
+            return "particle"
+        if pos1 in _PUNCTUATION_POS:
+            return "punctuation"
+        return "other"
+
+    @staticmethod
+    def _is_katakana_loanword(surface: str, pos_category: str) -> bool:
+        if pos_category == "punctuation":
+            return False
+        if not _KATAKANA_ONLY_RE.match(surface):
+            return False
+        return any("\u30A1" <= ch <= "\u30F6" for ch in surface)
+
+    def _katakana_origin_hint(self, surface: str, romaji: str, dict_meaning: str) -> Optional[str]:
+        if surface in KATAKANA_ORIGINS:
+            return KATAKANA_ORIGINS[surface]
+        # Strip trailing long vowel or common gaming suffixes for heuristic lookup
+        if dict_meaning and dict_meaning != "No dictionary definition found":
+            first_gloss = dict_meaning.split(";")[0].split(",")[0].strip()
+            if first_gloss and first_gloss.isascii():
+                return first_gloss
+        if romaji:
+            return f"Loanword phonetics: '{romaji}'"
+        return None
+
+    @lru_cache(maxsize=4096)
+    def _lookup_english(self, base_form: str, surface: str) -> str:
+        candidates = (
+            (surface, base_form)
+            if surface in PARTICLE_GRAMMAR_HINTS
+            else (base_form, surface)
+        )
+        for candidate in candidates:
+            if candidate in CORE_JP_DICTIONARY:
+                return CORE_JP_DICTIONARY[candidate]
+
+        if self._jamdict is not None:
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                try:
+                    result = self._jamdict.lookup(candidate)
+                    if result and result.entries:
+                        glosses: List[str] = []
+                        for sense in result.entries[0].senses[:3]:
+                            sense_text = ", ".join(str(g) for g in sense.gloss[:3])
+                            if sense_text:
+                                glosses.append(sense_text)
+                        if glosses:
+                            return "; ".join(glosses)
+                except Exception:
+                    pass
+
+        if surface in KATAKANA_ORIGINS:
+            return KATAKANA_ORIGINS[surface]
+
+        return "No dictionary definition found"
+
+    @staticmethod
+    def _normalize_particle_reading(surface: str, pos_cat: str, hira: str, romaji: str) -> Tuple[str, str]:
+        if pos_cat == "particle":
+            if surface == "は":
+                return "は", "wa"
+            if surface == "へ":
+                return "へ", "e"
+            if surface == "を":
+                return "を", "o"
+        return hira, romaji
+
+    @staticmethod
+    def _build_sentence_translation(tokens: List[Dict[str, Any]]) -> str:
+        """Build a readable contextual English gloss for Monitor 2 reading assistance."""
+        meaningful_parts: List[str] = []
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok["pos"] == "punctuation":
+                if tok["surface"] in {"・", "/"}:
+                    meaningful_parts.append(tok["surface"])
+                idx += 1
+                continue
+
+            surface = tok["surface"]
+            base = tok["base_form"]
+            meaning = tok["meaning"]
+            pos = tok["pos"]
+
+            short_meaning = meaning.split(";")[0].split("/")[0].strip()
+
+            if surface in {"ます", "ました"}:
+                idx += 1
+                continue
+            if surface == "た" and idx > 0:
+                meaningful_parts.append("(past)")
+                idx += 1
+                continue
+            if surface == "ない":
+                meaningful_parts.append("not")
+                idx += 1
+                continue
+            if surface == "か" and pos == "particle":
+                meaningful_parts.append("?")
+                idx += 1
+                continue
+            if pos == "particle":
+                particle_gloss = {
+                    "は": "—",
+                    "が": "",
+                    "を": "",
+                    "に": "to/on",
+                    "で": "with/at",
+                    "も": "also",
+                    "へ": "toward",
+                    "から": "from",
+                    "まで": "until",
+                    "の": "of",
+                    "と": "with",
+                }.get(surface, "")
+                if particle_gloss:
+                    meaningful_parts.append(particle_gloss)
+                idx += 1
+                continue
+
+            if tok["is_glossary"]:
+                meaningful_parts.append(short_meaning)
+            elif short_meaning and short_meaning != "No dictionary definition found":
+                meaningful_parts.append(short_meaning)
+            elif base:
+                meaningful_parts.append(surface)
+            idx += 1
+
+        if not meaningful_parts:
+            return "Translation unavailable for the current input."
+
+        joined = " ".join(part for part in meaningful_parts if part)
+        joined = re.sub(r"\s+([?/・])", r"\1", joined)
+        joined = re.sub(r"([・/])\s+", r"\1", joined)
+        joined = re.sub(r"\s+", " ", joined).strip()
+        return joined
+
+    def _entry_to_token(self, entry: GlossaryEntry, reveal_all: bool) -> Dict[str, Any]:
+        hira, auto_romaji = self._to_hiragana_and_romaji(entry.reading or entry.surface)
+        romaji = entry.romaji or auto_romaji
+        is_loanword = self._is_katakana_loanword(entry.surface, "glossary")
+        return {
+            "surface": entry.surface,
+            "base_form": entry.surface,
+            "reading": entry.reading or hira,
+            "romaji": romaji,
+            "meaning": entry.meaning,
+            "masked": not reveal_all,
+            "pos": "glossary",
+            "pos_raw": "glossary",
+            "pos_color": POS_COLORS["glossary"],
+            "is_glossary": True,
+            "glossary_profile": entry.source_profile,
+            "glossary_notes": entry.notes,
+            "grammar_hint": None,
+            "is_katakana_loanword": is_loanword,
+            "katakana_origin": (
+                self._katakana_origin_hint(entry.surface, romaji, entry.meaning)
+                if is_loanword
+                else None
+            ),
+            "lang": DEFAULT_LANGUAGE,
+        }
+
+    def analyze_sentence(
+        self,
+        text: str,
+        profile_name: str = "general",
+        reveal_all: bool = False,
+    ) -> Dict[str, Any]:
+        """Segment ``text`` using glossary pre-tokenization + fugashi + pykakasi + jamdict."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return {
+                "language": DEFAULT_LANGUAGE,
+                "profile": profile_name,
+                "sentence": "",
+                "sentence_hiragana": "",
+                "sentence_romaji": "",
+                "sentence_translation": "",
+                "sentence_masked": not reveal_all,
+                "tokens": [],
+                "token_count": 0,
+            }
+
+        segments = self.glossary_manager.pre_tokenize(cleaned, profile_name=profile_name)
+        tokens: List[Dict[str, Any]] = []
+        sentence_hira_parts: List[str] = []
+        sentence_romaji_parts: List[str] = []
+
+        _small_kana = {"ァ", "ィ", "ゥ", "ェ", "ォ", "ャ", "ュ", "ョ", "ッ", "ー"}
+
+        for seg in segments:
+            if seg.is_glossary and seg.entry is not None:
+                tok = self._entry_to_token(seg.entry, reveal_all=reveal_all)
+                tokens.append(tok)
+                sentence_hira_parts.append(tok["reading"])
+                sentence_romaji_parts.append(tok["romaji"])
+                continue
+
+            grouped_words: List[Tuple[str, Any]] = []
+            for word in self._tagger(seg.text):
+                surface = word.surface
+                if not surface or surface.isspace():
+                    continue
+                if (
+                    grouped_words
+                    and surface in _small_kana
+                    and any("\u30A1" <= ch <= "\u30F6" for ch in grouped_words[-1][0])
+                ):
+                    prev_surface, prev_word = grouped_words[-1]
+                    grouped_words[-1] = (prev_surface + surface, prev_word)
+                else:
+                    grouped_words.append((surface, word))
+
+            for surface, word in grouped_words:
+                feat = word.feature
+                pos1 = getattr(feat, "pos1", "") or ""
+                pos2 = getattr(feat, "pos2", "") or ""
+                pos_cat = self._classify_pos(pos1, pos2)
+
+                if surface.isdigit():
+                    tokens.append(
+                        {
+                            "surface": surface,
+                            "base_form": surface,
+                            "reading": surface,
+                            "romaji": surface,
+                            "meaning": surface,
+                            "masked": False,
+                            "pos": "other",
+                            "pos_raw": "数詞",
+                            "pos_color": POS_COLORS["other"],
+                            "is_glossary": False,
+                            "glossary_profile": None,
+                            "glossary_notes": "",
+                            "grammar_hint": None,
+                            "is_katakana_loanword": False,
+                            "katakana_origin": None,
+                            "lang": DEFAULT_LANGUAGE,
+                        }
+                    )
+                    sentence_hira_parts.append(surface)
+                    sentence_romaji_parts.append(surface)
+                    continue
+
+                if pos_cat == "punctuation":
+                    tokens.append(
+                        {
+                            "surface": surface,
+                            "base_form": surface,
+                            "reading": surface,
+                            "romaji": surface,
+                            "meaning": "punctuation",
+                            "masked": False,
+                            "pos": "punctuation",
+                            "pos_raw": pos1,
+                            "pos_color": POS_COLORS["other"],
+                            "is_glossary": False,
+                            "glossary_profile": None,
+                            "glossary_notes": "",
+                            "grammar_hint": None,
+                            "is_katakana_loanword": False,
+                            "katakana_origin": None,
+                            "lang": DEFAULT_LANGUAGE,
+                        }
+                    )
+                    sentence_hira_parts.append(surface)
+                    sentence_romaji_parts.append(surface)
+                    continue
+
+                lemma = getattr(feat, "lemma", None) or surface
+                if "-" in lemma and not surface.startswith("-"):
+                    lemma = lemma.split("-")[0]
+
+                if surface != word.surface:
+                    # Merged katakana token (e.g. ピーチ + ィ -> ピーチィ)
+                    lemma = surface
+                    kana = surface
+                else:
+                    kana = getattr(feat, "kana", None) or getattr(feat, "pron", None) or surface
+
+                hira, romaji = self._to_hiragana_and_romaji(kana)
+                if not hira or hira == surface and any("\u4e00" <= c <= "\u9fff" for c in surface):
+                    hira, romaji = self._to_hiragana_and_romaji(surface)
+
+                hira, romaji = self._normalize_particle_reading(surface, pos_cat, hira, romaji)
+                meaning = self._lookup_english(lemma, surface)
+                grammar_hint = PARTICLE_GRAMMAR_HINTS.get(surface) if pos_cat == "particle" else None
+                is_loanword = self._is_katakana_loanword(surface, pos_cat)
+                katakana_origin = (
+                    self._katakana_origin_hint(surface, romaji, meaning) if is_loanword else None
+                )
+
+                tokens.append(
+                    {
+                        "surface": surface,
+                        "base_form": lemma,
+                        "reading": hira,
+                        "romaji": romaji,
+                        "meaning": meaning,
+                        "masked": not reveal_all,
+                        "pos": pos_cat,
+                        "pos_raw": pos1,
+                        "pos_color": POS_COLORS.get(pos_cat, POS_COLORS["other"]),
+                        "is_glossary": False,
+                        "glossary_profile": None,
+                        "glossary_notes": "",
+                        "grammar_hint": grammar_hint,
+                        "is_katakana_loanword": is_loanword,
+                        "katakana_origin": katakana_origin,
+                        "lang": DEFAULT_LANGUAGE,
+                    }
+                )
+                sentence_hira_parts.append(hira)
+                sentence_romaji_parts.append(romaji)
+
+        sentence_translation = self._build_sentence_translation(tokens)
+
+        return {
+            "language": DEFAULT_LANGUAGE,
+            "profile": profile_name,
+            "sentence": cleaned,
+            "sentence_hiragana": "".join(sentence_hira_parts),
+            "sentence_romaji": " ".join(p for p in sentence_romaji_parts if p).strip(),
+            "sentence_translation": sentence_translation,
+            "sentence_masked": not reveal_all,
+            "tokens": tokens,
+            "token_count": sum(1 for t in tokens if t["pos"] != "punctuation"),
+        }
+
+    def analyze_blocks(
+        self,
+        regions: List[Dict[str, Any]],
+        profile_name: str = "general",
+        reveal_all: bool = False,
+    ) -> Dict[str, Any]:
+        """Analyze every detected text region from a full-screen game capture."""
+        analyzed_blocks: List[Dict[str, Any]] = []
+        for idx, region in enumerate(regions):
+            text = str(region.get("text") or "").strip()
+            if not text:
+                continue
+            analysis = self.analyze_sentence(
+                text=text,
+                profile_name=profile_name,
+                reveal_all=reveal_all,
+            )
+            analyzed_blocks.append(
+                {
+                    "id": region.get("id", idx),
+                    "zone": region.get("zone", "Screen"),
+                    "box": region.get("box"),
+                    "norm_box": region.get("norm_box"),
+                    **analysis,
+                }
+            )
+
+        combined_sentence = "\n".join(b["sentence"] for b in analyzed_blocks)
+        primary = (
+            analyzed_blocks[0]
+            if analyzed_blocks
+            else self.analyze_sentence("", profile_name=profile_name, reveal_all=reveal_all)
+        )
+        return {
+            "language": DEFAULT_LANGUAGE,
+            "profile": profile_name,
+            "block_count": len(analyzed_blocks),
+            "blocks": analyzed_blocks,
+            "combined_sentence": combined_sentence,
+            "primary_analysis": primary,
+        }
+
+
+class LanguageAnalyzerRegistry:
+    """Scalable registry of language analyzers (hardcoded to 'ja' in v1)."""
+
+    _factories: Dict[str, Callable[..., BaseLanguageAnalyzer]] = {
+        "ja": JapaneseNLPAnalyzer,
+    }
+
+    @classmethod
+    def supported_languages(cls) -> Tuple[str, ...]:
+        return tuple(cls._factories.keys())
+
+    @classmethod
+    def register(cls, lang_code: str, factory: Callable[..., BaseLanguageAnalyzer]) -> None:
+        normalized = lang_code.strip().lower()
+        if not normalized:
+            raise ValueError("Language code cannot be empty.")
+        cls._factories[normalized] = factory
+
+    @classmethod
+    def get_analyzer(
+        cls,
+        lang_code: str = DEFAULT_LANGUAGE,
+        **kwargs: Any,
+    ) -> BaseLanguageAnalyzer:
+        normalized = (lang_code or DEFAULT_LANGUAGE).strip().lower()
+        if normalized not in SUPPORTED_LANGUAGES or normalized not in cls._factories:
+            raise UnsupportedLanguageError(
+                f"Language '{lang_code}' is not enabled in LexiLens v1. "
+                f"Supported languages: {', '.join(SUPPORTED_LANGUAGES)}."
+            )
+        return cls._factories[normalized](**kwargs)
+

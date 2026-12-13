@@ -1,0 +1,25 @@
+# VM & environment files
+.bash*
+.profile
+.gemini/
+.android/
+.gradle/
+.cache/
+upload/
+.venv/
+venv/
+
+# Python caches & build outputs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.spec
+
+# Runtime caches & release archives (uploaded as release asset instead)
+data/tts_cache/
+data/app_window_profile/
+data/last_region.json
+*.tmp
+LexiLens-Windows.zip

@@ -1,0 +1,78 @@
+{
+  "profile_name": "general",
+  "display_name": "Default (General)",
+  "language": "ja",
+  "description": "Default shared gaming and media terminology. Create game-specific profiles anytime with + New.",
+  "terms": {
+    "冒険者": {
+      "reading": "ぼうけんしゃ",
+      "romaji": "boukensha",
+      "meaning": "adventurer",
+      "pos": "glossary",
+      "notes": "Standard RPG protagonist or guild member class"
+    },
+    "経験値": {
+      "reading": "けいけんち",
+      "romaji": "keikenchi",
+      "meaning": "experience points (EXP)",
+      "pos": "glossary",
+      "notes": "Points gained after defeating enemies or clearing quests"
+    },
+    "必殺技": {
+      "reading": "ひっさつわざ",
+      "romaji": "hissatsuwaza",
+      "meaning": "special finisher / ultimate move",
+      "pos": "glossary",
+      "notes": "Signature or limit-break combat ability"
+    },
+    "回復薬": {
+      "reading": "かいふくやく",
+      "romaji": "kaifukuyaku",
+      "meaning": "healing potion / recovery medicine",
+      "pos": "glossary",
+      "notes": "Consumable HP restoration item"
+    },
+    "魔王": {
+      "reading": "まおう",
+      "romaji": "maou",
+      "meaning": "Demon King / Dark Lord",
+      "pos": "glossary",
+      "notes": "Classic fantasy main antagonist"
+    },
+    "勇者": {
+      "reading": "ゆうしゃ",
+      "romaji": "yuusha",
+      "meaning": "hero / chosen champion",
+      "pos": "glossary",
+      "notes": "Classic JRPG hero archetype"
+    },
+    "ステータス": {
+      "reading": "すてーたす",
+      "romaji": "suteetasu",
+      "meaning": "status / character stats",
+      "pos": "glossary",
+      "notes": "Katakana loanword from English 'status'"
+    },
+    "クエスト": {
+      "reading": "くえすと",
+      "romaji": "kuesuto",
+      "meaning": "quest / mission",
+      "pos": "glossary",
+      "notes": "Katakana loanword from English 'quest'"
+    },
+    "セーブデータ": {
+      "reading": "せーぶでーた",
+      "romaji": "seebudeeta",
+      "meaning": "save data / save file",
+      "pos": "glossary",
+      "notes": "Compound katakana loanword from 'save data'"
+    },
+    "ボス戦": {
+      "reading": "ぼすせん",
+      "romaji": "bosusen",
+      "meaning": "boss battle / boss fight",
+      "pos": "glossary",
+      "notes": "Hybrid loanword + kanji compound"
+    }
+  }
+}
