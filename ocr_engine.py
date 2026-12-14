@@ -266,6 +266,31 @@ def encode_image_data_url(image: Any, max_size: Tuple[int, int] = (1280, 720)) -
     return f"data:image/png;base64,{b64}"
 
 
+_NOISE_SINGLE_CHARS = set("一二三丨｜ノ丶乙十口日トナニハヘメリルレロンー・")
+
+
+def _filter_noisy_ocr_regions(regions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop tiny <10px artifacts and isolated 1-char 3D texture noise when multi-char text exists."""
+    sized: List[Dict[str, Any]] = []
+    for reg in regions:
+        box = reg.get("box") or []
+        if len(box) >= 4 and (int(box[2]) < 10 or int(box[3]) < 10):
+            continue
+        sized.append(reg)
+
+    has_multi_char = any(len(str(r.get("text") or "").strip()) >= 2 for r in sized)
+    if not has_multi_char:
+        return sized
+
+    filtered: List[Dict[str, Any]] = []
+    for reg in sized:
+        txt = str(reg.get("text") or "").strip()
+        if len(txt) == 1 and txt in _NOISE_SINGLE_CHARS:
+            continue
+        filtered.append(reg)
+    return filtered
+
+
 def compute_dhash(image: Any, hash_size: int = 8) -> int:
     """Compute a 64-bit perceptual difference hash for Auto-Watch frame diffing."""
     if Image is not None and not isinstance(image, SimpleRGBImage):
@@ -278,13 +303,24 @@ def compute_dhash(image: Any, hash_size: int = 8) -> int:
             return zlib.crc32(getattr(image, "raw_bytes", b"") or b"0")
         pixels = []
         stride = hash_size + 1
+        sub = 4
         for row in range(hash_size):
-            sy = min(h - 1, int(row * h / hash_size))
+            y0 = (row * h) / hash_size
+            y1 = ((row + 1) * h) / hash_size
             for col in range(stride):
-                sx = min(w - 1, int(col * w / stride))
-                off = (sy * w + sx) * 3
-                lum = (rgb[off] * 77 + rgb[off + 1] * 150 + rgb[off + 2] * 29) >> 8
-                pixels.append(lum)
+                x0 = (col * w) / stride
+                x1 = ((col + 1) * w) / stride
+                lum_sum = 0
+                samples = 0
+                for sy_i in range(sub):
+                    sy = min(h - 1, int(y0 + ((sy_i + 0.5) / sub) * max(1.0, y1 - y0)))
+                    row_off = sy * w * 3
+                    for sx_i in range(sub):
+                        sx = min(w - 1, int(x0 + ((sx_i + 0.5) / sub) * max(1.0, x1 - x0)))
+                        off = row_off + sx * 3
+                        lum_sum += (rgb[off] * 77 + rgb[off + 1] * 150 + rgb[off + 2] * 29) >> 8
+                        samples += 1
+                pixels.append(lum_sum // max(1, samples))
 
     diff_bits = 0
     bit_index = 0
@@ -292,7 +328,7 @@ def compute_dhash(image: Any, hash_size: int = 8) -> int:
     for row in range(hash_size):
         row_offset = row * stride
         for col in range(hash_size):
-            if pixels[row_offset + col] > pixels[row_offset + col + 1]:
+            if pixels[row_offset + col] > pixels[row_offset + col + 1] + 3:
                 diff_bits |= 1 << bit_index
             bit_index += 1
     return diff_bits
@@ -907,7 +943,8 @@ try {
             regions, warning = self._extract_regions_windows_winrt(img_bytes, include_ascii=include_ascii)
             engine_used = "windows-ocr"
 
-        regions.sort(key=lambda r: (r["box"][1] // 24, r["box"][0]))
+        regions = _filter_noisy_ocr_regions(regions)
+        regions.sort(key=lambda r: (r["box"][1] // 32, r["box"][0]))
         for idx, r in enumerate(regions):
             r["id"] = idx
 

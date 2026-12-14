@@ -197,3 +197,101 @@ def test_logs_endpoint_and_ui_modal(client: TestClient) -> None:
     assert 'id="logsModal"' in home.text
 
 
+def test_dhash_noise_filtering_and_primary_ranking(tmp_path: Path) -> None:
+    from ocr_engine import (
+        SimpleRGBImage,
+        _filter_noisy_ocr_regions,
+        compute_dhash,
+        hamming_distance,
+    )
+
+    w, h = 90, 80
+    base = bytearray(w * h * 3)
+    jitter = bytearray(w * h * 3)
+    for y in range(h):
+        for x in range(w):
+            val = (x * 2 + y) % 240
+            idx = (y * w + x) * 3
+            base[idx : idx + 3] = bytes((val, val, val))
+            jval = min(255, max(0, val + (1 if (x + y) % 2 == 0 else -1)))
+            jitter[idx : idx + 3] = bytes((jval, jval, jval))
+
+    h1 = compute_dhash(SimpleRGBImage((w, h), bytes(base)))
+    h2 = compute_dhash(SimpleRGBImage((w, h), bytes(jitter)))
+    assert hamming_distance(h1, h2) <= 2
+
+    filtered = _filter_noisy_ocr_regions(
+        [
+            {"id": 0, "text": "あいう", "box": [5, 5, 6, 12]},
+            {"id": 1, "text": "一", "box": [20, 20, 18, 18]},
+            {"id": 2, "text": "はじめての芽吹の谷", "box": [400, 600, 220, 32]},
+        ]
+    )
+    assert [r["text"] for r in filtered] == ["はじめての芽吹の谷"]
+
+    gm = GlossaryManager(tmp_path / "glossaries")
+    analyzer = LanguageAnalyzerRegistry.get_analyzer("ja", glossary_manager=gm)
+    res = analyzer.analyze_blocks(
+        [
+            {"id": 0, "text": "東", "zone": "Top HUD", "box": [20, 20, 24, 24]},
+            {"id": 1, "text": "はじめての芽吹の谷", "zone": "Dialogue Box", "box": [300, 600, 320, 42]},
+        ]
+    )
+    assert res["primary_block_index"] == 1
+    assert res["primary_analysis"]["sentence"] == "はじめての芽吹の谷"
+
+
+def test_autowatch_deduplication_and_reading_controls(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    monkeypatch.setattr(main.runtime, "latest_capture", None)
+    monkeypatch.setattr(main.runtime, "_last_autowatch_signature", "")
+    monkeypatch.setattr(main.runtime, "_last_autowatch_sentences", set())
+
+    img1, _ = generate_sample_dialogue_image("キボに乗る")
+    p1 = main.runtime.process_image_pipeline(img1, source="auto_watch")
+    cid1 = p1["capture_id"]
+
+    # Same text on a static screen should NOT emit a new capture_id
+    img2, _ = generate_sample_dialogue_image("キボに乗る")
+    p2 = main.runtime.process_image_pipeline(img2, source="auto_watch")
+    assert p2["capture_id"] == cid1
+
+    # Subset of prior frame (1 dropped HUD line) should NOT wipe screen
+    img_multi, _ = generate_sample_dialogue_image("キボに乗る")
+    img_multi.info["lexilens_regions_json"] = json.dumps(
+        [
+            {"id": 0, "text": "キボに乗る", "zone": "Prompt", "box": [100, 500, 140, 30]},
+            {"id": 1, "text": "芽吹の谷", "zone": "Top HUD", "box": [30, 30, 120, 28]},
+        ],
+        ensure_ascii=False,
+    )
+    p3 = main.runtime.process_image_pipeline(img_multi, source="auto_watch")
+    cid3 = p3["capture_id"]
+    assert cid3 != cid1
+
+    img_subset, _ = generate_sample_dialogue_image("キボに乗る")
+    p4 = main.runtime.process_image_pipeline(img_subset, source="auto_watch")
+    assert p4["capture_id"] == cid3
+
+    # Empty frame (0 regions) must also keep current screen
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {"regions": [], "engine": "windows-ocr", "processing_ms": 1.0, "text": "", "warning": None},
+    )
+    p5 = main.runtime.process_image_pipeline(img_subset, source="auto_watch")
+    assert p5["capture_id"] == cid3
+
+    # UI assets expose speed selector, freeze toggle, and reading hold state
+    home = client.get("/").text
+    assert 'id="autoWatchIntervalSelect"' in home
+    assert 'id="pauseLiveBtn"' in home
+    app_js = client.get("/static/app.js").text
+    assert "revealedSurfaces" in app_js
+    assert "liveFrozen" in app_js
+
+
+

@@ -1072,6 +1072,28 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
             "token_count": sum(1 for t in tokens if t["pos"] != "punctuation"),
         }
 
+    @staticmethod
+    def _select_primary_block(analyzed_blocks: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], int]:
+        """Rank substantive dialogue/prompt blocks above tiny corner HUD artifacts."""
+        best_idx = 0
+        best_score = -1
+        for idx, block in enumerate(analyzed_blocks):
+            sentence = str(block.get("sentence") or "")
+            zone = str(block.get("zone") or "")
+            score = min(len(sentence), 40) * 3
+            if "Dialogue" in zone:
+                score += 30
+            elif "Prompt" in zone:
+                score += 20
+            elif "Quest" in zone:
+                score += 10
+            if int(block.get("token_count", 0)) >= 2:
+                score += 15
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        return analyzed_blocks[best_idx], best_idx
+
     def analyze_blocks(
         self,
         regions: List[Dict[str, Any]],
@@ -1100,11 +1122,11 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
             )
 
         combined_sentence = "\n".join(b["sentence"] for b in analyzed_blocks)
-        primary = (
-            analyzed_blocks[0]
-            if analyzed_blocks
-            else self.analyze_sentence("", profile_name=profile_name, reveal_all=reveal_all)
-        )
+        if analyzed_blocks:
+            primary, primary_idx = self._select_primary_block(analyzed_blocks)
+        else:
+            primary = self.analyze_sentence("", profile_name=profile_name, reveal_all=reveal_all)
+            primary_idx = 0
         return {
             "language": DEFAULT_LANGUAGE,
             "profile": profile_name,
@@ -1112,6 +1134,7 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
             "blocks": analyzed_blocks,
             "combined_sentence": combined_sentence,
             "primary_analysis": primary,
+            "primary_block_index": primary_idx,
         }
 
 

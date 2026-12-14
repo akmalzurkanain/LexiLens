@@ -40,6 +40,15 @@
         <span>Auto-Watch: <strong id="autoWatchLabel">OFF</strong></span>
       </button>
 
+      <select id="autoWatchIntervalSelect" class="select-input select-compact" title="Auto-Watch scan speed">
+        <option value="2.5">2.5s</option>
+        <option value="3.5" selected>3.5s</option>
+        <option value="5">5s</option>
+        <option value="8">8s</option>
+      </select>
+
+      <button id="pauseLiveBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Freeze or resume live updates while reading">⏸ Freeze</button>
+
       <button id="revealAllBtn" class="btn btn-secondary btn-sm">Reveal All</button>
       <button id="logsBtn" class="btn btn-ghost btn-sm" title="View Installation & Live Monitoring Logs">📋 Logs</button>
     </div>

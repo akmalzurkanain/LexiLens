@@ -270,6 +270,17 @@ kbd, code {
   box-shadow: 0 0 8px var(--emerald);
 }
 
+.select-compact {
+  padding: 5px 8px;
+  font-size: 0.78rem;
+}
+
+.btn.is-frozen {
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.14);
+}
+
 .link-btn {
   background: none;
   border: none;

@@ -7,6 +7,7 @@ import base64
 import ctypes
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -14,7 +15,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 if sys.platform == "win32":
     try:
@@ -194,6 +195,8 @@ class CompanionRuntime:
         self.active_profile = "general"
         self.reveal_all_default = False
         self.latest_capture: Optional[Dict[str, Any]] = None
+        self._last_autowatch_signature: str = ""
+        self._last_autowatch_sentences: Set[str] = set()
         self.ws_clients: Set[WebSocket] = set()
         self.event_loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -204,6 +207,16 @@ class CompanionRuntime:
             return ""
         chunks = self._kakasi.convert(text)
         return "".join(c.get("hepburn", "") for c in chunks)
+
+    @staticmethod
+    def _compute_blocks_signature(blocks: List[Dict[str, Any]]) -> Tuple[str, Set[str]]:
+        sentences = [
+            re.sub(r"\s+", "", str(b.get("sentence") or ""))
+            for b in blocks
+            if str(b.get("sentence") or "").strip()
+        ]
+        ordered_unique = sorted(set(sentences))
+        return "|".join(ordered_unique), set(sentences)
 
     def process_image_pipeline(
         self,
@@ -234,6 +247,28 @@ class CompanionRuntime:
             reveal_all=reveal_flag,
         )
 
+        blocks = blocks_result["blocks"]
+        sig, sentence_set = self._compute_blocks_signature(blocks)
+
+        if source == "auto_watch":
+            with self._lock:
+                if not blocks and self.latest_capture is not None:
+                    _LOG.info("Auto-Watch skipped frame with 0 Japanese regions (keeping current screen).")
+                    return self.latest_capture
+                if self.latest_capture is not None and (
+                    (sig and sig == self._last_autowatch_signature)
+                    or (
+                        self._last_autowatch_sentences
+                        and sentence_set
+                        and sentence_set.issubset(self._last_autowatch_sentences)
+                    )
+                ):
+                    _LOG.info(
+                        "Auto-Watch frame text unchanged (%d region(s)); skipping UI refresh.",
+                        len(blocks),
+                    )
+                    return self.latest_capture
+
         payload = {
             "capture_id": uuid.uuid4().hex[:10],
             "timestamp": time.time(),
@@ -241,11 +276,15 @@ class CompanionRuntime:
             "image_data_url": image_data_url or encode_image_data_url(image),
             "ocr": ocr_result,
             "analysis": blocks_result["primary_analysis"],
-            "blocks": blocks_result["blocks"],
+            "primary_block_index": blocks_result.get("primary_block_index", 0),
+            "blocks": blocks,
             "block_count": blocks_result["block_count"],
         }
         with self._lock:
             self.latest_capture = payload
+            if sig:
+                self._last_autowatch_signature = sig
+                self._last_autowatch_sentences = sentence_set
         self.schedule_broadcast({"type": "capture_update", "payload": payload})
         return payload
 
@@ -364,6 +403,7 @@ class CompanionRuntime:
             img, _ = self.capture_manager.capture_full_monitor(
                 monitor_index=monitor_index,
                 source="fullscreen_capture",
+                invoke_callback=False,
             )
             return self.process_image_pipeline(
                 image=img,
@@ -378,7 +418,9 @@ class CompanionRuntime:
             region = self.capture_manager.load_last_region()
             if region is None:
                 img, _ = self.capture_manager.capture_full_monitor(
-                    monitor_index=1, source="manual_recapture"
+                    monitor_index=1,
+                    source="manual_recapture",
+                    invoke_callback=False,
                 )
             else:
                 img = self.capture_manager.capture_region(region)
@@ -702,7 +744,7 @@ def _create_starlette_app() -> Starlette:
         return JSONResponse(
             runtime.capture_manager.set_auto_watch(
                 enabled=bool(body.get("enabled", False)),
-                interval_sec=float(body.get("interval_sec", 1.5)),
+                interval_sec=float(body.get("interval_sec", 3.5)),
             )
         )
 
@@ -881,7 +923,7 @@ if HAS_FASTAPI:
 
     class AutoWatchRequest(BaseModel):
         enabled: bool
-        interval_sec: float = Field(default=1.5, ge=0.5, le=10.0)
+        interval_sec: float = Field(default=3.5, ge=0.5, le=10.0)
 
     class SimulateCaptureRequest(BaseModel):
         preset: str = Field(default="fullscreen_game")

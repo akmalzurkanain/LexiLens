@@ -90,7 +90,7 @@ class ScreenCaptureManager:
         self._hotkey_error: Optional[str] = None
 
         self._auto_watch_enabled = False
-        self._auto_watch_interval = 1.5
+        self._auto_watch_interval = 3.5
         self._auto_watch_thread: Optional[threading.Thread] = None
         self._auto_watch_stop = threading.Event()
         self._last_dhash: Optional[int] = None
@@ -181,6 +181,7 @@ class ScreenCaptureManager:
         self,
         monitor_index: int = 1,
         source: str = "fullscreen_capture",
+        invoke_callback: bool = True,
     ) -> Tuple[Any, CaptureRegion]:
         """Capture an entire Monitor (default Monitor 1) without stealing game focus."""
         monitors = self.get_monitors()
@@ -195,7 +196,7 @@ class ScreenCaptureManager:
         )
         self.save_last_region(region)
         img = self.capture_region(region)
-        if self._on_capture_callback is not None:
+        if invoke_callback and self._on_capture_callback is not None:
             self._on_capture_callback(img, region, source)
         return img, region
 
@@ -335,7 +336,7 @@ class ScreenCaptureManager:
                 pass
             self._hotkey_listener = None
 
-    def set_auto_watch(self, enabled: bool, interval_sec: float = 1.5) -> Dict[str, Any]:
+    def set_auto_watch(self, enabled: bool, interval_sec: float = 3.5) -> Dict[str, Any]:
         """Enable or disable non-focus-stealing Monitor 1 Auto-Watch polling."""
         with self._lock:
             self._auto_watch_interval = max(0.5, min(10.0, float(interval_sec)))
@@ -379,7 +380,7 @@ class ScreenCaptureManager:
                     img = self.capture_region(region)
                     current_hash = compute_dhash(img)
                     diff = 999 if self._last_dhash is None else hamming_distance(self._last_dhash, current_hash)
-                    if diff > 3:
+                    if diff > 6:
                         _LOG.info(
                             "Auto-Watch detected screen change (hamming=%d, mode=%s, %dx%d).",
                             diff,

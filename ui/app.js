@@ -7,6 +7,13 @@ const state = {
   handsFreeAutoReveal: false,
   autoTts: false,
   autoWatch: false,
+  autoWatchInterval: 3.5,
+  liveFrozen: false,
+  isHoveringReader: false,
+  hoverReleaseTimer: null,
+  pendingPayload: null,
+  revealedSurfaces: new Set(),
+  revealedSentenceText: null,
   currentAnalysis: null,
   screenBlocks: [],
   selectedBlockIdx: 0,
@@ -75,6 +82,14 @@ async function loadStatus() {
 
     const cap = status.capture || {};
     state.autoWatch = Boolean(cap.auto_watch_enabled);
+    if (cap.auto_watch_interval) {
+      state.autoWatchInterval = Number(cap.auto_watch_interval);
+      const sel = $("autoWatchIntervalSelect");
+      if (sel) {
+        const match = Array.from(sel.options).find((o) => Number(o.value) === state.autoWatchInterval);
+        if (match) sel.value = match.value;
+      }
+    }
     updateAutoWatchButton();
 
     if (cap.last_region) {
@@ -131,6 +146,14 @@ function connectWebSocket() {
     try {
       const msg = JSON.parse(event.data);
       if (msg.type === "capture_update" && msg.payload) {
+        if (
+          msg.payload.source === "auto_watch" &&
+          (state.liveFrozen || state.isHoveringReader)
+        ) {
+          state.pendingPayload = msg.payload;
+          updatePauseLiveButton();
+          return;
+        }
         applyCapturePayload(msg.payload);
       }
     } catch (_) {}
@@ -150,18 +173,40 @@ function applyCapturePayload(payload) {
   const ocr = payload.ocr || {};
   const blocks = payload.blocks || [];
   const primary = payload.analysis || {};
+  const prevSentence = state.currentAnalysis?.sentence || "";
 
+  state.pendingPayload = null;
+  updatePauseLiveButton();
   state.screenBlocks = blocks;
-  state.selectedBlockIdx = 0;
 
-  if (state.handsFreeAutoReveal) {
-    blocks.forEach((b) => {
-      b.sentence_masked = false;
-      (b.tokens || []).forEach((t) => (t.masked = false));
-    });
-    primary.sentence_masked = false;
-    (primary.tokens || []).forEach((t) => (t.masked = false));
+  let targetIdx = Number(payload.primary_block_index ?? 0);
+  if (Number.isNaN(targetIdx) || targetIdx < 0 || targetIdx >= blocks.length) {
+    targetIdx = 0;
   }
+  if (payload.source === "auto_watch" && prevSentence && blocks.length) {
+    const matchIdx = blocks.findIndex(
+      (b) =>
+        b.sentence === prevSentence ||
+        b.sentence.includes(prevSentence) ||
+        prevSentence.includes(b.sentence)
+    );
+    if (matchIdx !== -1) {
+      targetIdx = matchIdx;
+    }
+  }
+  state.selectedBlockIdx = targetIdx;
+
+  const autoRevealAll = state.revealAll || state.handsFreeAutoReveal;
+  blocks.forEach((b) => {
+    if (autoRevealAll || (state.revealedSentenceText && state.revealedSentenceText === b.sentence)) {
+      b.sentence_masked = false;
+    }
+    (b.tokens || []).forEach((t) => {
+      if (autoRevealAll || (t.pos !== "punctuation" && state.revealedSurfaces.has(t.surface))) {
+        t.masked = false;
+      }
+    });
+  });
 
   if (payload.image_data_url) {
     $("screenPreviewImg").src = payload.image_data_url;
@@ -184,13 +229,13 @@ function applyCapturePayload(payload) {
     warnEl.classList.add("hidden");
   }
 
-  const chosen = blocks.length ? blocks[0] : primary;
+  const chosen = blocks.length ? blocks[targetIdx] : primary;
   if (chosen.sentence) {
     $("sentenceInput").value = chosen.sentence;
   }
   renderAnalysis(chosen);
 
-  if (state.autoTts && chosen.sentence) {
+  if (state.autoTts && chosen.sentence && prevSentence !== chosen.sentence) {
     playTTS(chosen.sentence);
   }
 }
@@ -270,6 +315,20 @@ async function analyzeCurrentText() {
 
 function renderAnalysis(analysis) {
   state.currentAnalysis = analysis;
+  if (
+    state.revealAll ||
+    state.handsFreeAutoReveal ||
+    (state.revealedSentenceText && state.revealedSentenceText === analysis.sentence)
+  ) {
+    analysis.sentence_masked = false;
+  }
+  const tokens = analysis.tokens || [];
+  tokens.forEach((tok) => {
+    if (tok.pos !== "punctuation" && state.revealedSurfaces.has(tok.surface)) {
+      tok.masked = false;
+    }
+  });
+
   $("sentenceHiragana").textContent = analysis.sentence_hiragana || "—";
   $("sentenceRomaji").textContent = analysis.sentence_romaji || "—";
   $("sentenceTranslationText").textContent = analysis.sentence_translation || "—";
@@ -279,7 +338,6 @@ function renderAnalysis(analysis) {
   transBox.classList.toggle("masked", isMasked);
   $("translationMaskBadge").textContent = isMasked ? "Click to reveal" : "Click to hide";
 
-  const tokens = analysis.tokens || [];
   $("tokenCountText").textContent = `(${analysis.token_count || 0})`;
 
   const grid = $("tokensGrid");
@@ -391,6 +449,23 @@ function updateAutoWatchButton() {
   const btn = $("autoWatchBtn");
   btn.setAttribute("aria-pressed", String(state.autoWatch));
   $("autoWatchLabel").textContent = state.autoWatch ? "ON" : "OFF";
+  updatePauseLiveButton();
+}
+
+function updatePauseLiveButton() {
+  const pauseBtn = $("pauseLiveBtn");
+  if (!pauseBtn) return;
+  pauseBtn.classList.toggle("hidden", !state.autoWatch && !state.liveFrozen && !state.pendingPayload);
+  if (state.liveFrozen) {
+    pauseBtn.textContent = state.pendingPayload ? "▶ Resume (Update Ready)" : "▶ Resume";
+    pauseBtn.classList.add("is-frozen");
+  } else if (state.pendingPayload) {
+    pauseBtn.textContent = "▶ Apply Update";
+    pauseBtn.classList.add("is-frozen");
+  } else {
+    pauseBtn.textContent = "⏸ Freeze";
+    pauseBtn.classList.remove("is-frozen");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -619,6 +694,10 @@ function bindEvents() {
   $("revealAllBtn").addEventListener("click", () => {
     state.revealAll = !state.revealAll;
     $("revealAllBtn").textContent = state.revealAll ? "Hide All" : "Reveal All";
+    if (!state.revealAll) {
+      state.revealedSurfaces.clear();
+      state.revealedSentenceText = null;
+    }
     state.screenBlocks.forEach((b) => {
       b.sentence_masked = !state.revealAll;
       (b.tokens || []).forEach((t) => {
@@ -659,6 +738,13 @@ function bindEvents() {
     if (!state.currentAnalysis) return;
     state.currentAnalysis.sentence_masked = !state.currentAnalysis.sentence_masked;
     const isMasked = state.currentAnalysis.sentence_masked;
+    if (isMasked) {
+      if (state.revealedSentenceText === state.currentAnalysis.sentence) {
+        state.revealedSentenceText = null;
+      }
+    } else {
+      state.revealedSentenceText = state.currentAnalysis.sentence;
+    }
     $("sentenceTranslationBox").classList.toggle("masked", isMasked);
     $("translationMaskBadge").textContent = isMasked ? "Click to reveal" : "Click to hide";
   });
@@ -712,6 +798,11 @@ function bindEvents() {
       const tok = state.currentAnalysis?.tokens?.[idx];
       if (tok) {
         tok.masked = !tok.masked;
+        if (tok.masked) {
+          state.revealedSurfaces.delete(tok.surface);
+        } else {
+          state.revealedSurfaces.add(tok.surface);
+        }
         const area = cardBody.querySelector(".token-meaning-area");
         area.classList.toggle("masked", tok.masked);
         area.querySelector(".meaning-prompt").textContent = tok.masked
@@ -757,17 +848,91 @@ function bindEvents() {
 
   $("autoWatchBtn").addEventListener("click", async () => {
     try {
+      const nextEnabled = !state.autoWatch;
       const res = await apiJson("/api/capture/autowatch", {
         method: "POST",
-        body: JSON.stringify({ enabled: !state.autoWatch, interval_sec: 1.5 }),
+        body: JSON.stringify({
+          enabled: nextEnabled,
+          interval_sec: state.autoWatchInterval,
+        }),
       });
       state.autoWatch = Boolean(res.auto_watch_enabled);
+      if (!state.autoWatch) {
+        state.liveFrozen = false;
+        state.pendingPayload = null;
+      }
       updateAutoWatchButton();
       if (res.warning) showToast(res.warning, 3800);
       else showToast(`Auto-Watch ${state.autoWatch ? "ON" : "OFF"}`);
     } catch (err) {
       showToast(err.message);
     }
+  });
+
+  $("autoWatchIntervalSelect").addEventListener("change", async (e) => {
+    state.autoWatchInterval = Number(e.target.value || 3.5);
+    if (state.autoWatch) {
+      try {
+        const res = await apiJson("/api/capture/autowatch", {
+          method: "POST",
+          body: JSON.stringify({
+            enabled: true,
+            interval_sec: state.autoWatchInterval,
+          }),
+        });
+        state.autoWatch = Boolean(res.auto_watch_enabled);
+        updateAutoWatchButton();
+        showToast(`Auto-Watch speed: ${state.autoWatchInterval}s`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    } else {
+      showToast(`Auto-Watch speed set to ${state.autoWatchInterval}s`);
+    }
+  });
+
+  $("pauseLiveBtn").addEventListener("click", () => {
+    if (!state.liveFrozen && state.pendingPayload && !state.isHoveringReader) {
+      const queued = state.pendingPayload;
+      state.pendingPayload = null;
+      applyCapturePayload(queued);
+      return;
+    }
+    state.liveFrozen = !state.liveFrozen;
+    if (!state.liveFrozen && state.pendingPayload) {
+      const queued = state.pendingPayload;
+      state.pendingPayload = null;
+      applyCapturePayload(queued);
+      showToast("Live updates resumed");
+    } else {
+      updatePauseLiveButton();
+      showToast(state.liveFrozen ? "Live updates frozen while reading" : "Live updates resumed");
+    }
+  });
+
+  document.querySelectorAll(".hero-card, .words-section").forEach((el) => {
+    el.addEventListener("mouseenter", () => {
+      state.isHoveringReader = true;
+      if (state.hoverReleaseTimer) {
+        clearTimeout(state.hoverReleaseTimer);
+        state.hoverReleaseTimer = null;
+      }
+    });
+    el.addEventListener("mouseleave", () => {
+      state.isHoveringReader = false;
+      if (!state.liveFrozen && state.pendingPayload) {
+        if (state.hoverReleaseTimer) clearTimeout(state.hoverReleaseTimer);
+        state.hoverReleaseTimer = setTimeout(() => {
+          state.hoverReleaseTimer = null;
+          if (!state.isHoveringReader && !state.liveFrozen && state.pendingPayload) {
+            const queued = state.pendingPayload;
+            state.pendingPayload = null;
+            applyCapturePayload(queued);
+            showToast("Applied queued screen update", 1600);
+          }
+        }, 600);
+      }
+    });
   });
 
   $("toggleScreenMapBtn").addEventListener("click", () => {
