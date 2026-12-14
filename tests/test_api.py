@@ -276,6 +276,34 @@ def test_autowatch_deduplication_and_reading_controls(
     p4 = main.runtime.process_image_pipeline(img_subset, source="auto_watch")
     assert p4["capture_id"] == cid3
 
+    # >= 70% overlap with preserved primary sentence suppresses partial-HUD ping-pong flicker
+    img_four, _ = generate_sample_dialogue_image("はじめての芽吹の谷")
+    img_four.info["lexilens_regions_json"] = json.dumps(
+        [
+            {"id": 0, "text": "ピーチィ1体とスターリンクする", "zone": "Dialogue Box", "box": [300, 700, 320, 40]},
+            {"id": 1, "text": "はじめての芽吹の谷", "zone": "Quest", "box": [40, 40, 220, 30]},
+            {"id": 2, "text": "キボに乗る", "zone": "Prompt", "box": [200, 500, 140, 30]},
+            {"id": 3, "text": "編成", "zone": "Top HUD", "box": [900, 40, 60, 28]},
+        ],
+        ensure_ascii=False,
+    )
+    p_base = main.runtime.process_image_pipeline(img_four, source="auto_watch")
+    cid_base = p_base["capture_id"]
+    assert cid_base != cid3
+
+    img_pingpong, _ = generate_sample_dialogue_image("はじめての芽吹の谷")
+    img_pingpong.info["lexilens_regions_json"] = json.dumps(
+        [
+            {"id": 0, "text": "ピーチィ1体とスターリンクする", "zone": "Dialogue Box", "box": [300, 700, 320, 40]},
+            {"id": 1, "text": "はじめての芽吹の谷", "zone": "Quest", "box": [40, 40, 220, 30]},
+            {"id": 2, "text": "キボに乗る", "zone": "Prompt", "box": [200, 500, 140, 30]},
+            {"id": 3, "text": "召喚", "zone": "Top HUD", "box": [900, 40, 60, 28]},
+        ],
+        ensure_ascii=False,
+    )
+    p_pingpong = main.runtime.process_image_pipeline(img_pingpong, source="auto_watch")
+    assert p_pingpong["capture_id"] == cid_base
+
     # Empty frame (0 regions) must also keep current screen
     monkeypatch.setattr(
         main.runtime.ocr_engine,
@@ -283,7 +311,7 @@ def test_autowatch_deduplication_and_reading_controls(
         lambda _img: {"regions": [], "engine": "windows-ocr", "processing_ms": 1.0, "text": "", "warning": None},
     )
     p5 = main.runtime.process_image_pipeline(img_subset, source="auto_watch")
-    assert p5["capture_id"] == cid3
+    assert p5["capture_id"] == cid_base
 
     # UI assets expose speed selector, freeze toggle, and reading hold state
     home = client.get("/").text
@@ -292,6 +320,27 @@ def test_autowatch_deduplication_and_reading_controls(
     app_js = client.get("/static/app.js").text
     assert "revealedSurfaces" in app_js
     assert "liveFrozen" in app_js
+
+
+def test_ensure_local_jamdict_db_extracts_archive_safely(tmp_path: Path) -> None:
+    import io
+    import lzma
+    import tarfile
+    from nlp_analyzer import ensure_local_jamdict_db
+
+    fake_db = b"SQLite format 3\x00" + (b"lexilens-jamdict-payload" * 100)
+    xz_bytes = lzma.compress(fake_db)
+    tar_path = tmp_path / "jamdict_data-1.5.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        info = tarfile.TarInfo(name="jamdict_data-1.5/jamdict_data/jamdict.db.xz")
+        info.size = len(xz_bytes)
+        tf.addfile(info, io.BytesIO(xz_bytes))
+
+    out_db = tmp_path / "data" / "jamdict.db"
+    assert ensure_local_jamdict_db(target_db_path=out_db, sdist_url=tar_path.as_uri()) is True
+    assert out_db.exists()
+    assert out_db.read_bytes() == fake_db
+
 
 
 

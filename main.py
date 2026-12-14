@@ -234,12 +234,14 @@ class CompanionRuntime:
         if ocr_result.get("warning"):
             _LOG.warning("OCR (%s) warning: %s", source, ocr_result["warning"])
         else:
+            preview_txt = " | ".join(str(r.get("text") or "") for r in regions[:5])[:140]
             _LOG.info(
-                "Processed %s via %s -> %d region(s) in %sms.",
+                "Processed %s via %s -> %d region(s) in %sms [%s].",
                 source,
                 ocr_result.get("engine"),
                 len(regions),
                 ocr_result.get("processing_ms"),
+                preview_txt,
             )
         blocks_result = self.nlp_analyzer.analyze_blocks(
             regions=regions,
@@ -249,12 +251,27 @@ class CompanionRuntime:
 
         blocks = blocks_result["blocks"]
         sig, sentence_set = self._compute_blocks_signature(blocks)
+        new_primary = re.sub(
+            r"\s+",
+            "",
+            str(blocks_result["primary_analysis"].get("sentence") or "").strip(),
+        )
 
         if source == "auto_watch":
             with self._lock:
                 if not blocks and self.latest_capture is not None:
                     _LOG.info("Auto-Watch skipped frame with 0 Japanese regions (keeping current screen).")
                     return self.latest_capture
+                old_primary = re.sub(
+                    r"\s+",
+                    "",
+                    str((self.latest_capture or {}).get("analysis", {}).get("sentence") or "").strip(),
+                )
+                overlap_ratio = (
+                    (len(sentence_set & self._last_autowatch_sentences) / len(sentence_set))
+                    if (sentence_set and self._last_autowatch_sentences)
+                    else 0.0
+                )
                 if self.latest_capture is not None and (
                     (sig and sig == self._last_autowatch_signature)
                     or (
@@ -262,10 +279,16 @@ class CompanionRuntime:
                         and sentence_set
                         and sentence_set.issubset(self._last_autowatch_sentences)
                     )
+                    or (
+                        overlap_ratio >= 0.70
+                        and new_primary
+                        and (new_primary == old_primary or new_primary in self._last_autowatch_sentences)
+                    )
                 ):
                     _LOG.info(
-                        "Auto-Watch frame text unchanged (%d region(s)); skipping UI refresh.",
+                        "Auto-Watch frame text unchanged (%d region(s), overlap=%.0f%%); skipping UI refresh.",
                         len(blocks),
+                        overlap_ratio * 100,
                     )
                     return self.latest_capture
 

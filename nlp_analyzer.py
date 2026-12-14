@@ -8,11 +8,18 @@ without modifying the FastAPI routes, glossary engine, or UI.
 from __future__ import annotations
 
 import ctypes
+import json
+import lzma
 import re
+import shutil
 import sys
+import tarfile
+import tempfile
+import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 if sys.platform == "win32":
@@ -37,6 +44,87 @@ SUPPORTED_LANGUAGES: Tuple[str, ...] = ("ja",)
 _KATAKANA_ONLY_RE = re.compile(r"^[\u30A0-\u30FFー]{2,}$")
 _PUNCTUATION_POS = {"補助記号", "記号", "空白"}
 _PUNCT_CHARS = set("。、！？・「」『』()（）[]【】…—―～〜.,!?/\\:;\"'")
+
+
+def _find_local_jamdict_db() -> Optional[Path]:
+    """Locate bundled or unpacked data/jamdict.db if present."""
+    candidates = [
+        Path(__file__).resolve().parent / "data" / "jamdict.db",
+        Path(sys.executable).resolve().parent / "data" / "jamdict.db",
+    ]
+    for candidate in candidates:
+        try:
+            if candidate.exists() and candidate.stat().st_size > 1_000_000:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def ensure_local_jamdict_db(
+    target_db_path: Optional[Path] = None,
+    sdist_url: Optional[str] = None,
+) -> bool:
+    """Download & unpack jamdict.db directly from PyPI sdist (bypasses setup.py WinError 32)."""
+    db_path = (
+        Path(target_db_path)
+        if target_db_path is not None
+        else (Path(__file__).resolve().parent / "data" / "jamdict.db")
+    )
+    if db_path.exists() and db_path.stat().st_size > 10_000_000:
+        return True
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        archive_url = sdist_url
+        if not archive_url:
+            req = urllib.request.Request(
+                "https://pypi.org/pypi/jamdict-data/json",
+                headers={"User-Agent": "LexiLens/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                meta = json.loads(resp.read().decode("utf-8"))
+            for item in meta.get("urls") or []:
+                if item.get("packagetype") == "sdist" and str(item.get("url", "")).endswith(".tar.gz"):
+                    archive_url = str(item["url"])
+                    break
+        if not archive_url:
+            return False
+
+        with tempfile.TemporaryDirectory(prefix="lexilens_jmd_") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            tar_path = tmp_dir / "jamdict_data.tar.gz"
+            req_dl = urllib.request.Request(archive_url, headers={"User-Agent": "LexiLens/1.0"})
+            with urllib.request.urlopen(req_dl, timeout=180) as src, tar_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 256)
+
+            xz_path = tmp_dir / "jamdict.db.xz"
+            with tarfile.open(tar_path, "r:gz") as tf:
+                xz_member = next(
+                    (m for m in tf.getmembers() if m.isfile() and m.name.endswith("jamdict.db.xz")),
+                    None,
+                )
+                if xz_member is None:
+                    return False
+                extracted = tf.extractfile(xz_member)
+                if extracted is None:
+                    return False
+                with extracted, xz_path.open("wb") as xz_dst:
+                    shutil.copyfileobj(extracted, xz_dst, length=1024 * 256)
+
+            tmp_db = db_path.with_suffix(".db.tmp")
+            try:
+                with lzma.open(xz_path, "rb") as lz_src, tmp_db.open("wb") as db_dst:
+                    shutil.copyfileobj(lz_src, db_dst, length=1024 * 256)
+                tmp_db.replace(db_path)
+            finally:
+                if tmp_db.exists():
+                    tmp_db.unlink(missing_ok=True)
+        print(f"LexiLens: Unpacked offline Japanese dictionary -> {db_path}")
+        return db_path.exists() and db_path.stat().st_size > 0
+    except Exception as exc:
+        print(f"LexiLens: Offline dictionary unpack skipped ({exc})")
+        return False
 
 
 @dataclass
@@ -693,11 +781,12 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
 
     @staticmethod
     def _init_jamdict() -> Any:
-        """Initialize jamdict if both jamdict and its SQLite data are available."""
+        """Initialize jamdict using local data/jamdict.db or installed jamdict_data."""
         try:
             from jamdict import Jamdict  # type: ignore
 
-            jmd = Jamdict()
+            local_db = _find_local_jamdict_db()
+            jmd = Jamdict(db_file=str(local_db)) if local_db is not None else Jamdict()
             # Probe whether the SQLite dictionary DB actually exists
             if jmd.jmdict is not None:
                 res = jmd.lookup("猫")

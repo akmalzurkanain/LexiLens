@@ -86,11 +86,14 @@ if not exist "%PY_DIR%\Lib\site-packages\pip" (
 echo [3/3] Installing pure-Python LexiLens dependencies ^& offline Japanese dictionary...
 echo       ^(Writing detailed installer log to logs\install.log^)
 "%PY_EXE%" -m pip install --no-warn-script-location --upgrade setuptools wheel >> "%INSTALL_LOG%" 2>&1
-"%PY_EXE%" -m pip install --no-build-isolation --no-warn-script-location --upgrade starlette uvicorn wsproto h11 anyio sniffio idna click python-multipart mss pynput six pykakasi jaconv deprecated wrapt "jamdict>=0.1a11.post2" jamdict-data chirptext puchikarui >> "%INSTALL_LOG%" 2>&1
+"%PY_EXE%" -m pip install --no-build-isolation --no-warn-script-location --upgrade starlette uvicorn wsproto h11 anyio sniffio idna click python-multipart mss pynput six pykakasi jaconv deprecated wrapt puchikarui chirptext "jamdict>=0.1a11.post2" >> "%INSTALL_LOG%" 2>&1
 if errorlevel 1 (
     echo [WARNING] Full dictionary install failed ^(see logs\install.log^). Installing core packages...
-    echo [WARNING] Retrying without jamdict-data...>> "%INSTALL_LOG%"
+    echo [WARNING] Retrying without jamdict...>> "%INSTALL_LOG%"
     "%PY_EXE%" -m pip install --no-build-isolation --no-warn-script-location starlette uvicorn wsproto h11 anyio sniffio idna click python-multipart mss pynput six pykakasi jaconv deprecated wrapt >> "%INSTALL_LOG%" 2>&1
+) else (
+    echo       Unpacking offline Japanese dictionary ^(data\jamdict.db^)...
+    "%PY_EXE%" -c "from nlp_analyzer import ensure_local_jamdict_db; ensure_local_jamdict_db()" >> "%INSTALL_LOG%" 2>&1
 )
 
 :: Remove any unsigned third-party .pyd/.dll from site-packages (keep PSF-signed stdlib DLLs in %PY_DIR%)

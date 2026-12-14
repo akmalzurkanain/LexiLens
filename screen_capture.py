@@ -380,10 +380,12 @@ class ScreenCaptureManager:
                     img = self.capture_region(region)
                     current_hash = compute_dhash(img)
                     diff = 999 if self._last_dhash is None else hamming_distance(self._last_dhash, current_hash)
-                    if diff > 6:
+                    threshold = 10 if region.mode == "fullscreen" else 6
+                    if diff > threshold:
                         _LOG.info(
-                            "Auto-Watch detected screen change (hamming=%d, mode=%s, %dx%d).",
+                            "Auto-Watch detected screen change (hamming=%d, threshold=%d, mode=%s, %dx%d).",
                             diff,
+                            threshold,
                             region.mode,
                             region.width,
                             region.height,
