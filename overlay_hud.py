@@ -50,6 +50,7 @@ DT_LEFT = 0x0000
 DT_CENTER = 0x0001
 DT_RIGHT = 0x0002
 DT_WORDBREAK = 0x0010
+DT_CALCRECT = 0x0400
 DT_NOPREFIX = 0x0800
 
 NONANTIALIASED_QUALITY = 3
@@ -99,12 +100,100 @@ class OverlayCover:
         return asdict(self)
 
 
+def estimate_cover_box(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    text: str,
+    kind: str,
+    align: str,
+    font_scale: float,
+    mon_w: int,
+    mon_h: int,
+) -> tuple[int, int, int, int]:
+    """Expand cover width/height so English text fits without clipping."""
+    import math
+
+    is_dlg = kind == "dialogue"
+    base_px = int(round((24 if is_dlg else 16) * max(0.7, min(1.5, float(font_scale)))))
+    font_px = max(12, min(40, base_px))
+    char_w = max(7.0, font_px * 0.56)
+
+    text_len = max(1, len(text or ""))
+    # Estimate natural single-line width plus horizontal padding
+    desired_text_w = int(math.ceil(text_len * char_w)) + 24
+    if is_dlg:
+        max_w = int(mon_w * 0.64)
+        min_w = int(mon_w * 0.42)
+        target_w = max(w, min_w, min(max_w, desired_text_w))
+        cx = x + w / 2.0
+        nx = max(8, min(mon_w - target_w - 8, int(round(cx - target_w / 2.0))))
+        nw = min(target_w, mon_w - nx - 8)
+    else:
+        max_w = int(mon_w * 0.38)
+        target_w = max(w, 96, min(max_w, desired_text_w))
+        if align == "right":
+            right_edge = min(mon_w - 8, x + w)
+            nx = max(8, right_edge - target_w)
+            nw = max(40, right_edge - nx)
+        elif align == "center":
+            cx = x + w / 2.0
+            nx = max(8, min(mon_w - target_w - 8, int(round(cx - target_w / 2.0))))
+            nw = min(target_w, mon_w - nx - 8)
+        else:
+            nx = max(8, min(mon_w - 48, x))
+            nw = min(target_w, mon_w - nx - 8)
+
+    chars_per_line = max(8, int((nw - 24) / char_w))
+    explicit_lines = (text or "").splitlines() or [text or ""]
+    wrapped_lines = 0
+    for line in explicit_lines:
+        wrapped_lines += max(1, int(math.ceil(max(1, len(line)) / chars_per_line)))
+    line_h = max(16, int(round(font_px * 1.38)))
+    needed_h = wrapped_lines * line_h + 14
+    nh = max(h, 42 if is_dlg else 28, needed_h)
+    nh = min(nh, max(28, mon_h - 16))
+    ny = max(4, min(mon_h - nh - 4, y))
+    return nx, ny, nw, nh
+
+
+def resolve_cover_overlaps(
+    covers: List[OverlayCover],
+    mon_w: int,
+    mon_h: int,
+    gap: int = 6,
+) -> List[OverlayCover]:
+    """Nudge colliding boxes vertically so English labels never stack on top of each other."""
+    if len(covers) <= 1:
+        return covers
+
+    ordered = sorted(covers, key=lambda c: (c.y, c.x))
+    placed: List[OverlayCover] = []
+    for cur in ordered:
+        for prev in placed:
+            horiz_overlap = min(cur.x + cur.w, prev.x + prev.w) - max(cur.x, prev.x)
+            if horiz_overlap <= 4:
+                continue
+            prev_bottom = prev.y + prev.h
+            if cur.y < prev_bottom + gap and prev.y < cur.y + cur.h + gap:
+                new_y = prev_bottom + gap
+                if new_y + cur.h <= mon_h - 4:
+                    cur.y = new_y
+                else:
+                    cur.y = max(4, mon_h - cur.h - 4)
+        cur.norm_y = round(cur.y / max(1, mon_h), 4)
+        placed.append(cur)
+    return placed
+
+
 def build_overlay_covers(
     blocks: List[Dict[str, Any]],
     capture_region: Optional[Dict[str, Any]],
     monitor: Dict[str, Any],
     show_hud_covers: bool = True,
     show_speaker: bool = True,
+    font_scale: float = 1.0,
 ) -> List[OverlayCover]:
     """Project analyzed OCR blocks from ``capture_region`` coordinates onto ``monitor``."""
     mon_left = int(monitor.get("left", 0))
@@ -142,36 +231,26 @@ def build_overlay_covers(
         else:
             continue
 
-        # Convert to monitor-local pixels with slight padding for English readability
-        pad_x = 8 if kind == "dialogue" else 6
+        pad_x = 10 if kind == "dialogue" else 6
         pad_y = 4 if kind == "dialogue" else 3
-        lx = max(0, int(round(abs_x - mon_left - pad_x)))
-        ly = max(0, int(round(abs_y - mon_top - pad_y)))
-        lw = int(round(abs_w + pad_x * 2))
-        lh = int(round(abs_h + pad_y * 2))
+        raw_x = max(0, int(round(abs_x - mon_left - pad_x)))
+        raw_y = max(0, int(round(abs_y - mon_top - pad_y)))
+        raw_w = max(40, int(round(abs_w + pad_x * 2)))
+        raw_h = max(24, int(round(abs_h + pad_y * 2)))
 
-        if kind == "dialogue":
-            lw = max(lw, int(mon_w * 0.42))
-            lh = max(lh, 42)
-            # Re-center dialogue cover horizontally if widened
-            cx = (abs_x - mon_left) + abs_w / 2.0
-            lx = max(0, min(mon_w - lw, int(round(cx - lw / 2.0))))
-        else:
-            lw = max(lw, 80)
-            lh = max(lh, 24)
+        align = str(blk.get("align") or ("center" if kind == "dialogue" else "left"))
+        if align not in ("left", "center", "right"):
+            align = "left"
 
-        lw = min(lw, mon_w - lx)
-        lh = min(lh, mon_h - ly)
+        lx, ly, lw, lh = estimate_cover_box(
+            raw_x, raw_y, raw_w, raw_h, text, kind, align, font_scale, mon_w, mon_h
+        )
         if lw <= 0 or lh <= 0:
             continue
 
         speaker = ""
         if show_speaker:
             speaker = str(blk.get("speaker_en") or blk.get("speaker") or "").strip()
-
-        align = str(blk.get("align") or ("center" if kind == "dialogue" else "left"))
-        if align not in ("left", "center", "right"):
-            align = "left"
 
         covers.append(
             OverlayCover(
@@ -190,7 +269,7 @@ def build_overlay_covers(
                 norm_h=round(lh / mon_h, 4),
             )
         )
-    return covers
+    return resolve_cover_overlaps(covers, mon_w=mon_w, mon_h=mon_h, gap=6)
 
 
 class OverlayHUDManager:
@@ -206,6 +285,7 @@ class OverlayHUDManager:
         self.show_speaker: bool = True
         self.show_hud_covers: bool = True
         self.display_affinity_active: bool = False
+        self.temporarily_hidden: bool = False
         self.last_error: Optional[str] = None
         self._covers: List[OverlayCover] = []
         self._monitor: Dict[str, Any] = {"left": 0, "top": 0, "width": 1920, "height": 1080, "index": 1}
@@ -244,23 +324,42 @@ class OverlayHUDManager:
                 self._monitor = dict(monitor)
             if enabled is not None:
                 self.enabled = bool(enabled)
+                if not self.enabled:
+                    self.temporarily_hidden = False
+            should_show = self.enabled and not self.temporarily_hidden
 
         if self.supported:
             if self.enabled:
                 self._ensure_window()
                 if self._hwnd:
                     self._user32.PostMessageW(self._hwnd, WM_LEXI_MOVE, 0, 0)
-                    self._user32.PostMessageW(self._hwnd, WM_LEXI_SHOW, 1, 0)
+                    self._user32.PostMessageW(self._hwnd, WM_LEXI_SHOW, 1 if should_show else 0, 0)
                     self._user32.PostMessageW(self._hwnd, WM_LEXI_REFRESH, 0, 0)
             elif self._hwnd:
                 self._user32.PostMessageW(self._hwnd, WM_LEXI_SHOW, 0, 0)
 
         return self.get_status()
 
+    def set_temporarily_hidden(self, hidden: bool) -> None:
+        """Temporarily hide or restore the overlay (e.g. when user Alt+Tabs out of game)."""
+        with self._lock:
+            target_hidden = bool(hidden)
+            if self.temporarily_hidden == target_hidden:
+                return
+            self.temporarily_hidden = target_hidden
+            should_show = self.enabled and not self.temporarily_hidden
+            hwnd = self._hwnd
+        if self.supported and hwnd and self._user32:
+            try:
+                self._user32.PostMessageW(hwnd, WM_LEXI_SHOW, 1 if should_show else 0, 0)
+            except Exception as exc:
+                self.last_error = str(exc)
+
     def update_covers(self, covers: List[OverlayCover]) -> None:
         with self._lock:
             self._covers = list(covers)
-        if self.supported and self._hwnd and self.enabled:
+            visible = self.enabled and not self.temporarily_hidden
+        if self.supported and self._hwnd and visible:
             try:
                 self._user32.PostMessageW(self._hwnd, WM_LEXI_REFRESH, 0, 0)
             except Exception as exc:
@@ -273,6 +372,7 @@ class OverlayHUDManager:
     def stop(self) -> None:
         with self._lock:
             self.enabled = False
+            self.temporarily_hidden = False
             hwnd = self._hwnd
         if self.supported and hwnd and self._user32:
             try:
@@ -287,6 +387,7 @@ class OverlayHUDManager:
             return {
                 "supported": self.supported,
                 "enabled": self.enabled,
+                "temporarily_hidden": self.temporarily_hidden,
                 "monitor_index": self.monitor_index,
                 "style": self.style,
                 "font_scale": round(self.font_scale, 2),
@@ -450,15 +551,8 @@ class OverlayHUDManager:
                     for cov in covers:
                         is_dlg = cov.kind == "dialogue"
                         base_px = int(round((24 if is_dlg else 16) * font_scale))
-                        font_px = max(14, min(40, base_px))
+                        font_px = max(12, min(40, base_px))
                         quality = CLEARTYPE_QUALITY if style == "dark_box" else NONANTIALIASED_QUALITY
-
-                        hfont = gdi32.CreateFontW(
-                            -font_px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
-                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                            quality, DEFAULT_PITCH, "Segoe UI",
-                        )
-                        old_font = gdi32.SelectObject(hdc, hfont)
 
                         align_flag = DT_LEFT
                         if cov.align == "center":
@@ -467,66 +561,109 @@ class OverlayHUDManager:
                             align_flag = DT_RIGHT
                         dt_flags = align_flag | DT_WORDBREAK | DT_NOPREFIX
 
+                        pad_x = 10 if style == "dark_box" else 2
+                        pad_y = 6 if style == "dark_box" else 2
+                        draw_x = cov.x
+                        draw_y = cov.y
+                        draw_w = cov.w
+                        draw_h = cov.h
+                        inner_w = max(32, draw_w - pad_x * 2)
+                        max_box_h = max(draw_h, int(rc.bottom) - draw_y - 8)
+
+                        # Measure text with DT_CALCRECT; expand height or step font down to 12px
+                        hfont = None
+                        old_font = None
+                        while True:
+                            cand_font = gdi32.CreateFontW(
+                                -font_px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                quality, DEFAULT_PITCH, "Segoe UI",
+                            )
+                            prev_f = gdi32.SelectObject(hdc, cand_font)
+                            if old_font is None:
+                                old_font = prev_f
+                            elif hfont is not None:
+                                gdi32.DeleteObject(hfont)
+                            hfont = cand_font
+
+                            calc_rc = wintypes.RECT(0, 0, inner_w, 0)
+                            user32.DrawTextW(hdc, cov.text, -1, ctypes.byref(calc_rc), dt_flags | DT_CALCRECT)
+                            needed_h = int(calc_rc.bottom - calc_rc.top) + pad_y * 2
+                            if needed_h <= draw_h:
+                                break
+                            if needed_h <= max_box_h:
+                                draw_h = needed_h
+                                break
+                            if font_px <= 12:
+                                draw_h = min(max_box_h, needed_h)
+                                break
+                            font_px = max(12, font_px - 2)
+
                         if style == "dark_box":
                             box_brush = gdi32.CreateSolidBrush(COLOR_BOX_BG)
                             border_pen = gdi32.CreatePen(PS_SOLID, 1, COLOR_BOX_BORDER)
                             old_brush = gdi32.SelectObject(hdc, box_brush)
                             old_pen = gdi32.SelectObject(hdc, border_pen)
-                            gdi32.RoundRect(hdc, cov.x, cov.y, cov.x + cov.w, cov.y + cov.h, 10, 10)
+                            gdi32.RoundRect(hdc, draw_x, draw_y, draw_x + draw_w, draw_y + draw_h, 10, 10)
                             gdi32.SelectObject(hdc, old_brush)
                             gdi32.SelectObject(hdc, old_pen)
                             gdi32.DeleteObject(box_brush)
                             gdi32.DeleteObject(border_pen)
 
-                            trc = wintypes.RECT(cov.x + 10, cov.y + 6, cov.x + cov.w - 10, cov.y + cov.h - 6)
+                            trc = wintypes.RECT(draw_x + pad_x, draw_y + pad_y, draw_x + draw_w - pad_x, draw_y + draw_h - pad_y)
                             gdi32.SetTextColor(hdc, COLOR_TEXT_LIGHT)
                             user32.DrawTextW(hdc, cov.text, -1, ctypes.byref(trc), dt_flags)
                         else:
                             # Outlined white text directly over chroma-key (no alpha halo)
                             gdi32.SetTextColor(hdc, COLOR_OUTLINE_DARK)
                             for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                                orc = wintypes.RECT(cov.x + dx, cov.y + dy, cov.x + cov.w + dx, cov.y + cov.h + dy)
+                                orc = wintypes.RECT(draw_x + dx, draw_y + dy, draw_x + draw_w + dx, draw_y + draw_h + dy)
                                 user32.DrawTextW(hdc, cov.text, -1, ctypes.byref(orc), dt_flags)
                             gdi32.SetTextColor(hdc, COLOR_TEXT_WHITE)
-                            trc = wintypes.RECT(cov.x, cov.y, cov.x + cov.w, cov.y + cov.h)
+                            trc = wintypes.RECT(draw_x, draw_y, draw_x + draw_w, draw_y + draw_h)
                             user32.DrawTextW(hdc, cov.text, -1, ctypes.byref(trc), dt_flags)
 
                         if cov.speaker:
+                            spk_px = max(12, font_px - 3)
                             spk_font = gdi32.CreateFontW(
-                                -max(13, font_px - 4), 0, 0, 0, FW_BOLD, 0, 0, 0,
+                                -spk_px, 0, 0, 0, FW_BOLD, 0, 0, 0,
                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                 quality, DEFAULT_PITCH, "Segoe UI",
                             )
                             gdi32.SelectObject(hdc, spk_font)
-                            sy = max(0, cov.y - font_px - 4)
+                            sy = max(0, draw_y - spk_px - 8)
                             if style == "dark_box":
-                                sw = min(cov.w, max(120, len(cov.speaker) * (font_px - 3) + 24))
-                                sx = cov.x + (cov.w - sw) // 2 if cov.align == "center" else cov.x
+                                calc_spk = wintypes.RECT(0, 0, max(80, draw_w), 0)
+                                user32.DrawTextW(hdc, cov.speaker, -1, ctypes.byref(calc_spk), DT_LEFT | DT_NOPREFIX | DT_CALCRECT)
+                                sw = min(draw_w, max(90, int(calc_spk.right - calc_spk.left) + 20))
+                                sx = draw_x + (draw_w - sw) // 2 if cov.align == "center" else draw_x
                                 sbrush = gdi32.CreateSolidBrush(COLOR_BOX_BG)
                                 spen = gdi32.CreatePen(PS_SOLID, 1, COLOR_SPEAKER_GOLD)
                                 ob = gdi32.SelectObject(hdc, sbrush)
                                 op = gdi32.SelectObject(hdc, spen)
-                                gdi32.RoundRect(hdc, sx, sy, sx + sw, sy + font_px + 2, 8, 8)
+                                gdi32.RoundRect(hdc, sx, sy, sx + sw, sy + spk_px + 8, 8, 8)
                                 gdi32.SelectObject(hdc, ob)
                                 gdi32.SelectObject(hdc, op)
                                 gdi32.DeleteObject(sbrush)
                                 gdi32.DeleteObject(spen)
-                                src = wintypes.RECT(sx + 6, sy + 2, sx + sw - 6, sy + font_px)
+                                src = wintypes.RECT(sx + 6, sy + 3, sx + sw - 6, sy + spk_px + 5)
                                 gdi32.SetTextColor(hdc, COLOR_SPEAKER_GOLD)
                                 user32.DrawTextW(hdc, cov.speaker, -1, ctypes.byref(src), DT_CENTER | DT_NOPREFIX)
                             else:
                                 gdi32.SetTextColor(hdc, COLOR_OUTLINE_DARK)
                                 for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                                    orc = wintypes.RECT(cov.x + dx, sy + dy, cov.x + cov.w + dx, sy + font_px + dy)
+                                    orc = wintypes.RECT(draw_x + dx, sy + dy, draw_x + draw_w + dx, sy + spk_px + 6 + dy)
                                     user32.DrawTextW(hdc, cov.speaker, -1, ctypes.byref(orc), align_flag | DT_NOPREFIX)
-                                src = wintypes.RECT(cov.x, sy, cov.x + cov.w, sy + font_px)
+                                src = wintypes.RECT(draw_x, sy, draw_x + draw_w, sy + spk_px + 6)
                                 gdi32.SetTextColor(hdc, COLOR_SPEAKER_GOLD)
                                 user32.DrawTextW(hdc, cov.speaker, -1, ctypes.byref(src), align_flag | DT_NOPREFIX)
                             gdi32.SelectObject(hdc, hfont)
                             gdi32.DeleteObject(spk_font)
 
-                        gdi32.SelectObject(hdc, old_font)
-                        gdi32.DeleteObject(hfont)
+                        if old_font is not None:
+                            gdi32.SelectObject(hdc, old_font)
+                        if hfont is not None:
+                            gdi32.DeleteObject(hfont)
                 finally:
                     user32.EndPaint(hwnd, ctypes.byref(ps))
 

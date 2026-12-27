@@ -24,12 +24,14 @@
       display: flex;
       flex-direction: column;
       justify-content: center;
-      padding: 6px 10px;
-      line-height: 1.3;
+      padding: 6px 12px;
+      line-height: 1.25;
+      height: auto;
+      overflow: visible;
       word-break: break-word;
     }
     .cover.dark_box {
-      background: rgba(18, 22, 34, 0.88);
+      background: rgba(18, 22, 34, 0.90);
       border: 1px solid rgba(99, 102, 241, 0.72);
       border-radius: 10px;
       color: #f5f7fc;
@@ -76,11 +78,11 @@
       position: fixed;
       right: 12px;
       bottom: 12px;
-      background: rgba(18, 22, 34, 0.72);
+      background: rgba(18, 22, 34, 0.78);
       color: #cbd5e1;
-      border: 1px solid rgba(148, 163, 184, 0.3);
+      border: 1px solid rgba(148, 163, 184, 0.35);
       border-radius: 8px;
-      padding: 6px 10px;
+      padding: 6px 12px;
       font-size: 12px;
     }
     body.obs-clean .empty-hint { display: none; }
@@ -88,7 +90,7 @@
 </head>
 <body>
   <div id="stage"></div>
-  <div id="hint" class="empty-hint">Waiting for game captures… (add ?obs=1 to hide this badge)</div>
+  <div id="hint" class="empty-hint">OBS Browser Source — waiting for game captures… (add ?obs=1 to hide)</div>
   <script>
     const params = new URLSearchParams(window.location.search);
     if (params.get("obs") === "1") document.body.classList.add("obs-clean");

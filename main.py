@@ -67,6 +67,7 @@ from quiz_manager import QuizManager
 from screen_capture import CaptureRegion, ScreenCaptureManager
 from translation_db import TranslationDBManager, format_key_prompts
 from tts_engine import TTSEngineRegistry
+from window_tracker import list_open_windows, resolve_target_window
 
 _LOG = get_logger("server")
 
@@ -209,6 +210,12 @@ class CompanionRuntime:
         self.hud_game_preset = "generic"
         self.hud_scan_mode = "all"  # "all" | "dialogue"
         self.player_name = ""
+        self.window_mode = "auto"  # "auto" | "manual" | "monitor"
+        self.selected_window_hwnd: Optional[int] = None
+        self.selected_window_title: str = ""
+        self.selected_window_process: str = ""
+        self.pause_on_unfocused: bool = True
+        self.recent_live_lines: List[Dict[str, Any]] = []
         self._load_hud_settings()
 
         self._kakasi = pykakasi.kakasi()
@@ -236,6 +243,11 @@ class CompanionRuntime:
             self.hud_game_preset = str(data.get("game_preset") or "generic")
             self.hud_scan_mode = "dialogue" if data.get("scan_mode") == "dialogue" else "all"
             self.player_name = str(data.get("player_name") or "")
+            wmode = str(data.get("window_mode") or "auto").lower()
+            self.window_mode = wmode if wmode in ("auto", "manual", "monitor") else "auto"
+            self.selected_window_title = str(data.get("selected_window_title") or "")
+            self.selected_window_process = str(data.get("selected_window_process") or "")
+            self.pause_on_unfocused = bool(data.get("pause_on_unfocused", True))
             self.overlay_hud.configure(
                 style=data.get("overlay_style"),
                 font_scale=data.get("font_scale"),
@@ -254,6 +266,10 @@ class CompanionRuntime:
                 "game_preset": self.hud_game_preset,
                 "scan_mode": self.hud_scan_mode,
                 "player_name": self.player_name,
+                "window_mode": self.window_mode,
+                "selected_window_title": self.selected_window_title,
+                "selected_window_process": self.selected_window_process,
+                "pause_on_unfocused": self.pause_on_unfocused,
                 "overlay_style": ov["style"],
                 "font_scale": ov["font_scale"],
                 "monitor_index": ov["monitor_index"],
@@ -271,21 +287,61 @@ class CompanionRuntime:
         monitors = self.capture_manager.get_monitors()
         return next((m for m in monitors if int(m.get("index", 1)) == int(idx)), monitors[0])
 
-    def _resolve_auto_watch_region(self) -> Optional[CaptureRegion]:
-        if self.hud_scan_mode != "dialogue":
-            return None
-        mon = self._get_target_monitor()
-        band = compute_dialogue_capture_region(mon, preset_id=self.hud_game_preset)
-        if not band:
-            return None
-        return CaptureRegion(
-            left=int(band["left"]),
-            top=int(band["top"]),
-            width=int(band["width"]),
-            height=int(band["height"]),
-            monitor_index=int(band["monitor_index"]),
-            mode="dialogue_band",
+    def resolve_window_state(self, windows: Optional[List[Any]] = None) -> Dict[str, Any]:
+        open_wins = list_open_windows() if windows is None else windows
+        preset = get_preset(self.hud_game_preset)
+        return resolve_target_window(
+            mode=self.window_mode,
+            preset=preset,
+            windows=open_wins,
+            manual_hwnd=self.selected_window_hwnd,
+            manual_process=self.selected_window_process,
+            manual_title=self.selected_window_title,
+            pause_on_unfocused=self.pause_on_unfocused,
         )
+
+    def _resolve_auto_watch_region(self) -> Any:
+        target = self.resolve_window_state()
+        if target["mode"] != "monitor" and not target["active"]:
+            # Hide overlay cleanly when waiting for game or Alt+Tabbed away
+            self.overlay_hud.set_temporarily_hidden(True)
+            return {"region": None, "skip": True, "reason": target["status"]}
+
+        self.overlay_hud.set_temporarily_hidden(False)
+        win = target.get("window")
+        base_rect = dict(win) if win else self._get_target_monitor()
+
+        if win:
+            self.overlay_hud.configure(monitor={
+                "left": int(win["left"]),
+                "top": int(win["top"]),
+                "width": int(win["width"]),
+                "height": int(win["height"]),
+                "index": self.overlay_hud.monitor_index,
+            })
+
+        if self.hud_scan_mode == "dialogue":
+            band = compute_dialogue_capture_region(base_rect, preset_id=self.hud_game_preset)
+            if band:
+                return CaptureRegion(
+                    left=int(band["left"]),
+                    top=int(band["top"]),
+                    width=int(band["width"]),
+                    height=int(band["height"]),
+                    monitor_index=int(band["monitor_index"]),
+                    mode="dialogue_band",
+                )
+
+        if win:
+            return CaptureRegion(
+                left=int(win["left"]),
+                top=int(win["top"]),
+                width=int(win["width"]),
+                height=int(win["height"]),
+                monitor_index=self.overlay_hud.monitor_index,
+                mode="window",
+            )
+        return None
 
     def _toggle_overlay_from_hotkey(self) -> None:
         new_state = not self.overlay_hud.enabled
@@ -317,7 +373,7 @@ class CompanionRuntime:
         capture_region: Optional[CaptureRegion],
         monitor: Dict[str, Any],
     ) -> Optional[Dict[str, float]]:
-        if capture_region is None or capture_region.mode == "fullscreen":
+        if capture_region is None or capture_region.mode in ("fullscreen", "window"):
             return None
         mon_w = max(1, int(monitor.get("width", 1920)))
         mon_h = max(1, int(monitor.get("height", 1080)))
@@ -334,7 +390,8 @@ class CompanionRuntime:
             cap_reg = self._last_capture_region
         if not latest:
             return []
-        mon = self._get_target_monitor()
+        target = self.resolve_window_state()
+        mon = dict(target["window"]) if target.get("window") else self._get_target_monitor()
         cap_dict = cap_reg.to_dict() if cap_reg is not None else None
         covers = build_overlay_covers(
             blocks=latest.get("blocks") or [],
@@ -342,6 +399,7 @@ class CompanionRuntime:
             monitor=mon,
             show_hud_covers=self.overlay_hud.show_hud_covers,
             show_speaker=self.overlay_hud.show_speaker,
+            font_scale=self.overlay_hud.font_scale,
         )
         cover_dicts = [c.to_dict() for c in covers]
         self.overlay_hud.update_covers(covers)
@@ -512,6 +570,7 @@ class CompanionRuntime:
             monitor=mon,
             show_hud_covers=self.overlay_hud.show_hud_covers,
             show_speaker=self.overlay_hud.show_speaker,
+            font_scale=self.overlay_hud.font_scale,
         )
         cover_dicts = [c.to_dict() for c in covers]
         self.overlay_hud.update_covers(covers)
@@ -534,6 +593,28 @@ class CompanionRuntime:
             if sig:
                 self._last_autowatch_signature = sig
                 self._last_autowatch_sentences = sentence_set
+            # Append primary/dialogue lines to recent Live Overlay feed (deduped at head)
+            if blocks:
+                pb = blocks[primary_idx] if 0 <= primary_idx < len(blocks) else blocks[0]
+                sent_txt = str(pb.get("sentence") or "").strip()
+                if sent_txt and (
+                    not self.recent_live_lines
+                    or self.recent_live_lines[0].get("sentence") != sent_txt
+                ):
+                    self.recent_live_lines.insert(
+                        0,
+                        {
+                            "id": payload["capture_id"],
+                            "timestamp": payload["timestamp"],
+                            "speaker": pb.get("speaker", ""),
+                            "speaker_en": pb.get("speaker_en", ""),
+                            "sentence": sent_txt,
+                            "display_translation": pb.get("display_translation", ""),
+                            "translation_source": pb.get("translation_source", "gloss"),
+                            "block": pb,
+                        },
+                    )
+                    del self.recent_live_lines[25:]
         self.schedule_broadcast({"type": "capture_update", "payload": payload})
         return payload
 
@@ -578,15 +659,102 @@ class CompanionRuntime:
         }
 
     def handle_hud_status(self) -> Dict[str, Any]:
+        target = self.resolve_window_state()
+        cap_status = self.capture_manager.get_status()
+        ov_status = self.overlay_hud.get_status()
+        with self._lock:
+            feed = list(self.recent_live_lines)
         return {
-            "overlay": self.overlay_hud.get_status(),
+            "overlay": ov_status,
             "game_preset": self.hud_game_preset,
             "scan_mode": self.hud_scan_mode,
             "player_name": self.player_name,
+            "window_mode": self.window_mode,
+            "pause_on_unfocused": self.pause_on_unfocused,
+            "window_target": target,
+            "live_session_active": bool(ov_status["enabled"] or cap_status["auto_watch_enabled"]),
+            "auto_watch_enabled": bool(cap_status["auto_watch_enabled"]),
+            "auto_watch_interval": cap_status["auto_watch_interval"],
+            "recent_live_lines": feed,
             "presets": list_presets_summary(),
             "translation_db": self.translation_db.get_status(),
             "monitors": self.capture_manager.get_monitors(),
         }
+
+    def handle_list_windows(self) -> Dict[str, Any]:
+        open_wins = list_open_windows()
+        target = self.resolve_window_state(windows=open_wins)
+        return {
+            "windows": [w.to_dict() for w in open_wins],
+            "target": target,
+            "window_mode": self.window_mode,
+            "pause_on_unfocused": self.pause_on_unfocused,
+        }
+
+    def handle_set_window_target(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        if "mode" in data and data["mode"] is not None:
+            mode = str(data["mode"]).strip().lower()
+            if mode not in ("auto", "manual", "monitor"):
+                raise ApiError(400, "mode must be 'auto', 'manual', or 'monitor'.")
+            self.window_mode = mode
+        if "pause_on_unfocused" in data and data["pause_on_unfocused"] is not None:
+            self.pause_on_unfocused = bool(data["pause_on_unfocused"])
+
+        if self.window_mode == "manual":
+            hwnd = data.get("hwnd")
+            self.selected_window_hwnd = int(hwnd) if hwnd else None
+            self.selected_window_title = str(data.get("title") or "").strip()
+            self.selected_window_process = str(data.get("process_name") or "").strip()
+            if self.selected_window_hwnd and (not self.selected_window_title and not self.selected_window_process):
+                match = next((w for w in list_open_windows() if w.hwnd == self.selected_window_hwnd), None)
+                if match:
+                    self.selected_window_title = match.title
+                    self.selected_window_process = match.process_name
+        elif self.window_mode == "auto":
+            self.selected_window_hwnd = None
+
+        self.capture_manager.reset_change_state()
+        self._save_hud_settings()
+        target = self.resolve_window_state()
+        self.overlay_hud.set_temporarily_hidden(target["mode"] != "monitor" and not target["active"])
+        status = self.handle_hud_status()
+        self.schedule_broadcast({"type": "hud_status", "payload": status})
+        return {"target": target, "hud": status}
+
+    def handle_live_session(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        active = bool(data.get("active", False))
+        interval = float(data.get("interval_sec") or self.capture_manager._auto_watch_interval or 1.5)
+        interval = max(0.5, min(10.0, interval))
+
+        if "game_preset" in data and data["game_preset"] is not None:
+            preset_id = str(data["game_preset"]).strip()
+            self.hud_game_preset = preset_id if preset_id in ("generic", "azur-promilia") else "generic"
+        if "scan_mode" in data and data["scan_mode"] is not None:
+            self.hud_scan_mode = "dialogue" if str(data["scan_mode"]).strip().lower() == "dialogue" else "all"
+        if "window_mode" in data and data["window_mode"] in ("auto", "manual", "monitor"):
+            self.window_mode = str(data["window_mode"])
+
+        target = self.resolve_window_state()
+        mon = dict(target["window"]) if target.get("window") else self._get_target_monitor()
+
+        if active:
+            self.overlay_hud.configure(enabled=True, monitor=mon)
+            self.overlay_hud.set_temporarily_hidden(target["mode"] != "monitor" and not target["active"])
+            self.capture_manager.reset_change_state()
+            cap_res = self.capture_manager.set_auto_watch(True, interval_sec=interval)
+            self._reproject_latest_covers()
+            warning = cap_res.get("warning")
+        else:
+            self.overlay_hud.configure(enabled=False)
+            self.capture_manager.set_auto_watch(False)
+            warning = None
+
+        self._save_hud_settings()
+        status = self.handle_hud_status()
+        if warning:
+            status["warning"] = warning
+        self.schedule_broadcast({"type": "hud_status", "payload": status})
+        return status
 
     def handle_configure_overlay(self, data: Dict[str, Any]) -> Dict[str, Any]:
         if "game_preset" in data and data["game_preset"] is not None:
@@ -784,7 +952,8 @@ class CompanionRuntime:
 
     def handle_recapture(self, profile: Optional[str] = None) -> Dict[str, Any]:
         try:
-            region = self._resolve_auto_watch_region() or self.capture_manager.load_last_region()
+            resolved = self._resolve_auto_watch_region()
+            region = (resolved.get("region") if isinstance(resolved, dict) else resolved) or self.capture_manager.load_last_region()
             if region is None:
                 img, region = self.capture_manager.capture_full_monitor(
                     monitor_index=1,
@@ -1303,11 +1472,31 @@ def _create_starlette_app() -> Starlette:
         except ApiError as exc:
             return _err(exc)
 
+    async def hud_windows(_req: Request) -> JSONResponse:
+        return JSONResponse(runtime.handle_list_windows())
+
+    async def hud_set_window(req: Request) -> JSONResponse:
+        body = await req.json()
+        try:
+            return JSONResponse(runtime.handle_set_window_target(body))
+        except ApiError as exc:
+            return _err(exc)
+
+    async def hud_live_session(req: Request) -> JSONResponse:
+        body = await req.json()
+        try:
+            return JSONResponse(runtime.handle_live_session(body))
+        except ApiError as exc:
+            return _err(exc)
+
     routes: List[Any] = [
         Route("/", index, methods=["GET"]),
         Route("/overlay", overlay_page, methods=["GET"]),
         Route("/api/status", status, methods=["GET"]),
         Route("/api/hud/status", hud_status, methods=["GET"]),
+        Route("/api/hud/windows", hud_windows, methods=["GET"]),
+        Route("/api/hud/window", hud_set_window, methods=["POST"]),
+        Route("/api/hud/live-session", hud_live_session, methods=["POST"]),
         Route("/api/hud/overlay", hud_overlay, methods=["POST"]),
         Route("/api/hud/db/sync", hud_db_sync, methods=["POST"]),
         Route("/api/hud/db/upload", hud_db_upload, methods=["POST"]),
@@ -1433,12 +1622,26 @@ if HAS_FASTAPI:
         preset_id: Optional[str] = None
         activate: bool = Field(default=True)
 
+    class WindowTargetRequest(BaseModel):
+        mode: Optional[str] = None
+        hwnd: Optional[int] = None
+        title: Optional[str] = None
+        process_name: Optional[str] = None
+        pause_on_unfocused: Optional[bool] = None
+
+    class LiveSessionRequest(BaseModel):
+        active: bool
+        interval_sec: Optional[float] = Field(default=None, ge=0.5, le=10.0)
+        game_preset: Optional[str] = None
+        scan_mode: Optional[str] = None
+        window_mode: Optional[str] = None
+
 
 def _create_fastapi_app() -> Any:
     fast = FastAPI(
         title="LexiLens API",
         description="Universal Game & Media Active-Recall Companion (Monitor 1 HUD Overlay -> Monitor 2)",
-        version="1.1.0",
+        version="1.2.0",
         lifespan=lifespan,
     )
 
@@ -1644,6 +1847,24 @@ def _create_fastapi_app() -> Any:
     @fast.get("/api/hud/status")
     def get_hud_status() -> Dict[str, Any]:
         return runtime.handle_hud_status()
+
+    @fast.get("/api/hud/windows")
+    def get_hud_windows() -> Dict[str, Any]:
+        return runtime.handle_list_windows()
+
+    @fast.post("/api/hud/window")
+    def set_hud_window_target(req: WindowTargetRequest) -> Dict[str, Any]:
+        try:
+            return runtime.handle_set_window_target(req.model_dump(exclude_none=True))
+        except ApiError as exc:
+            _raise_http(exc)
+
+    @fast.post("/api/hud/live-session")
+    def toggle_live_session(req: LiveSessionRequest) -> Dict[str, Any]:
+        try:
+            return runtime.handle_live_session(req.model_dump(exclude_none=True))
+        except ApiError as exc:
+            _raise_http(exc)
 
     @fast.post("/api/hud/overlay")
     def configure_hud_overlay(req: OverlayConfigRequest) -> Dict[str, Any]:

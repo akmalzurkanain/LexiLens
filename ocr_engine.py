@@ -269,12 +269,37 @@ def encode_image_data_url(image: Any, max_size: Tuple[int, int] = (1280, 720)) -
 _NOISE_SINGLE_CHARS = set("一二三丨｜ノ丶乙十口日トナニハヘメリルレロンー・")
 
 
+_URL_NOISE_RE = re.compile(r"https?://|www\.|\.com/|\.org/|\.net/|127\.0\.0\.1|localhost:", re.I)
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+
+
+def is_genuine_japanese_line(text: str) -> bool:
+    """Return True if text contains genuine Japanese rather than English/URLs with stray kanji."""
+    clean = re.sub(r"\s+", "", str(text or "").strip())
+    if not clean:
+        return False
+    if _URL_NOISE_RE.search(clean):
+        return False
+    jp_count = len(_JP_CHAR_RE.findall(clean))
+    if jp_count == 0:
+        return False
+    latin_count = len(_LATIN_CHAR_RE.findall(clean))
+    if jp_count == 1 and latin_count > 0:
+        return False
+    if latin_count >= 4 and (jp_count / (jp_count + latin_count)) < 0.35:
+        return False
+    return True
+
+
 def _filter_noisy_ocr_regions(regions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Drop tiny <10px artifacts and isolated 1-char 3D texture noise when multi-char text exists."""
+    """Drop tiny <10px artifacts, non-Japanese mixed-URL clutter, and isolated 1-char noise."""
     sized: List[Dict[str, Any]] = []
     for reg in regions:
         box = reg.get("box") or []
         if len(box) >= 4 and (int(box[2]) < 10 or int(box[3]) < 10):
+            continue
+        txt = str(reg.get("text") or "").strip()
+        if (len(txt) >= 2 or _LATIN_CHAR_RE.search(txt)) and not is_genuine_japanese_line(txt):
             continue
         sized.append(reg)
 
@@ -831,7 +856,7 @@ try {
                 text = re.sub(r"\s+", "", str(item.get("text") or "").strip())
                 if not text:
                     continue
-                if not include_ascii and not _JP_CHAR_RE.search(text):
+                if not include_ascii and not is_genuine_japanese_line(text):
                     continue
                 x = int(item.get("x", 0))
                 y = int(item.get("y", 0))

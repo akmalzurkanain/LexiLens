@@ -65,12 +65,154 @@ function vocabKey(surface, profile) {
 // Initialization & Live Monitor 1 -> Monitor 2 WebSocket
 // ---------------------------------------------------------------------------
 
+function switchTab(tabName) {
+  document.querySelectorAll(".nav-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === `tab-${tabName}`);
+  });
+  if (tabName === "vocab") refreshVocab();
+  if (tabName === "quiz") loadQuizDeck();
+  if (tabName === "overlay") refreshWindows();
+}
+
 async function initApp() {
   bindEvents();
   await loadStatus();
+  await refreshWindows();
   connectWebSocket();
   await refreshVocab();
   await analyzeCurrentText();
+  setInterval(() => {
+    const ovTab = $("tab-overlay");
+    if (ovTab && ovTab.classList.contains("active")) refreshWindows();
+  }, 5000);
+}
+
+async function refreshWindows() {
+  try {
+    const data = await apiJson("/api/hud/windows");
+    const sel = $("windowTargetSelect");
+    const hint = $("windowTargetHint");
+    const target = data.target || {};
+    const wins = data.windows || [];
+    state.windowMode = data.window_mode || target.mode || "auto";
+    state.openWindows = wins;
+
+    if (sel) {
+      let smartLabel = "✨ Smart (Auto-Detect Game)";
+      if (target.auto_detected && target.window) {
+        smartLabel = `✨ ${target.label}`;
+      } else if (state.windowMode === "auto" && target.label) {
+        smartLabel = `✨ Smart: ${target.label}`;
+      }
+
+      const opts = [`<option value="auto">${escapeHtml(smartLabel)}</option>`];
+      if (wins.length) {
+        const winOpts = wins.map((w) => {
+          const val = `win:${w.hwnd}`;
+          const isMatchedManual =
+            state.windowMode === "manual" &&
+            target.window &&
+            Number(target.window.hwnd) === Number(w.hwnd);
+          const lbl = isMatchedManual
+            ? `${w.title} — ${w.process_name || "window"} (${w.width}×${w.height}) [Manual]`
+            : `${w.title} — ${w.process_name || "window"} (${w.width}×${w.height})`;
+          return `<option value="${escapeHtml(val)}">${escapeHtml(lbl)}</option>`;
+        });
+        opts.push(`<optgroup label="Open Windows">${winOpts.join("")}</optgroup>`);
+      }
+      opts.push(`<option value="monitor">🖥 Entire Monitor 1 (Fallback)</option>`);
+      sel.innerHTML = opts.join("");
+
+      if (state.windowMode === "monitor") {
+        sel.value = "monitor";
+      } else if (state.windowMode === "manual" && target.window) {
+        sel.value = `win:${target.window.hwnd}`;
+      } else {
+        sel.value = "auto";
+      }
+    }
+
+    if ($("pauseOnUnfocusedCheck") && typeof data.pause_on_unfocused === "boolean") {
+      $("pauseOnUnfocusedCheck").checked = data.pause_on_unfocused;
+    }
+
+    if (hint) {
+      if (target.status === "matched") {
+        hint.textContent = `Tracking ${target.label}. Overlay pauses automatically when you Alt+Tab.`;
+      } else if (target.status === "background") {
+        hint.textContent = `Game found in background (${target.label}) — overlay paused until you focus it.`;
+      } else if (target.status === "monitor") {
+        hint.textContent = "Capturing Entire Monitor 1. Switch to Smart or pick a game window to avoid reading your browser.";
+      } else {
+        hint.textContent = `${target.label || "Waiting for game window…"} Open the game, or pick any open window above to override manually.`;
+      }
+    }
+
+    updateLiveSessionStatusPill(target);
+  } catch (_) {}
+}
+
+function updateLiveSessionStatusPill(target) {
+  const pill = $("liveSessionStatus");
+  if (!pill) return;
+  const t = target || state.lastWindowTarget || {};
+  if (target) state.lastWindowTarget = target;
+
+  pill.className = "target-status-pill";
+  if (!state.liveSessionActive) {
+    pill.textContent = "Stopped";
+    return;
+  }
+  if (t.status === "matched") {
+    pill.classList.add("status-matched");
+    pill.textContent = t.auto_detected ? "Active [Auto-Detected]" : "Active [Manual]";
+  } else if (t.status === "monitor") {
+    pill.classList.add("status-matched");
+    pill.textContent = "Active [Monitor 1]";
+  } else if (t.status === "background") {
+    pill.classList.add("status-background");
+    pill.textContent = "Paused (Alt+Tabbed)";
+  } else {
+    pill.classList.add("status-waiting");
+    pill.textContent = "Waiting for Game…";
+  }
+}
+
+function renderLiveFeed(items) {
+  const listEl = $("liveFeedList");
+  if (!listEl) return;
+  const lines = Array.isArray(items) ? items : [];
+  state.liveFeed = lines;
+  if (!lines.length) {
+    listEl.innerHTML =
+      `<div class="empty-state">No game lines captured yet. Launch your game, select it above (or use Smart Auto-Detect), and press <strong>Start Live Overlay</strong>.</div>`;
+    return;
+  }
+  listEl.innerHTML = lines
+    .map((item, idx) => {
+      const spk = item.speaker_en || item.speaker || "";
+      const src = (item.translation_source || "gloss").toLowerCase();
+      const srcLabel = src === "live_cache" ? "LIVE" : src.toUpperCase();
+      const srcCls = src === "live_cache" ? "live" : src;
+      return `
+        <div class="live-feed-item">
+          <div class="live-feed-text">
+            <div class="live-feed-meta">
+              ${spk ? `<span class="live-feed-spk">${escapeHtml(spk)}</span>` : ""}
+              <span class="source-pill src-${escapeHtml(srcCls)}">${escapeHtml(srcLabel)}</span>
+            </div>
+            <div class="live-feed-jp">${escapeHtml(item.sentence || "")}</div>
+            <div class="live-feed-en">${escapeHtml(item.display_translation || "—")}</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm study-line-btn" data-feed-idx="${idx}">
+            📖 Study in Companion →
+          </button>
+        </div>`;
+    })
+    .join("");
 }
 
 async function loadStatus() {
@@ -115,6 +257,8 @@ function applyHudStatus(hud) {
   if (!hud) return;
   const ov = hud.overlay || {};
   state.hudEnabled = Boolean(ov.enabled);
+  state.liveSessionActive = Boolean(hud.live_session_active || ov.enabled || hud.auto_watch_enabled);
+
   const btn = $("hudOverlayBtn");
   const lbl = $("hudOverlayLabel");
   if (btn && lbl) {
@@ -123,8 +267,24 @@ function applyHudStatus(hud) {
     lbl.textContent = state.hudEnabled ? "ON" : "OFF";
   }
 
+  const sessBtn = $("liveSessionBtn");
+  if (sessBtn) {
+    sessBtn.textContent = state.liveSessionActive ? "⏹ Stop Live Overlay" : "▶ Start Live Overlay";
+    sessBtn.classList.toggle("btn-danger-active", state.liveSessionActive);
+  }
+  if (typeof hud.auto_watch_enabled === "boolean") {
+    state.autoWatch = hud.auto_watch_enabled;
+    updateAutoWatchButton();
+  }
+  if ($("hudSpeedSelect") && hud.auto_watch_interval) {
+    const match = Array.from($("hudSpeedSelect").options).find(
+      (o) => Number(o.value) === Number(hud.auto_watch_interval)
+    );
+    if (match) $("hudSpeedSelect").value = match.value;
+  }
+
   if ($("hudPresetSelect")) $("hudPresetSelect").value = hud.game_preset || "generic";
-  if ($("hudScanModeSelect")) $("hudScanModeSelect").value = hud.scan_mode || "all";
+  if ($("hudScanModeSelect")) $("hudScanModeSelect").value = hud.scan_mode || "dialogue";
   if ($("hudStyleSelect")) $("hudStyleSelect").value = ov.style || "dark_box";
   if ($("hudMonitorInput")) $("hudMonitorInput").value = ov.monitor_index || 1;
   if ($("hudFontScaleRange")) {
@@ -135,6 +295,12 @@ function applyHudStatus(hud) {
   if ($("hudPlayerNameInput")) $("hudPlayerNameInput").value = hud.player_name || "";
   if ($("hudShowSpeakerCheck")) $("hudShowSpeakerCheck").checked = ov.show_speaker !== false;
   if ($("hudShowHudCoversCheck")) $("hudShowHudCoversCheck").checked = ov.show_hud_covers !== false;
+  if ($("pauseOnUnfocusedCheck") && typeof hud.pause_on_unfocused === "boolean") {
+    $("pauseOnUnfocusedCheck").checked = hud.pause_on_unfocused;
+  }
+
+  if (hud.window_target) updateLiveSessionStatusPill(hud.window_target);
+  if (Array.isArray(hud.recent_live_lines)) renderLiveFeed(hud.recent_live_lines);
 
   const db = hud.translation_db || {};
   const badge = $("hudDbStatusBadge");
@@ -209,6 +375,9 @@ function connectWebSocket() {
           return;
         }
         applyCapturePayload(msg.payload);
+        apiJson("/api/hud/status").then((h) => {
+          if (h && Array.isArray(h.recent_live_lines)) renderLiveFeed(h.recent_live_lines);
+        }).catch(() => {});
       } else if (msg.type === "hud_status" && msg.payload) {
         applyHudStatus(msg.payload);
       }
@@ -751,14 +920,7 @@ async function submitQuizRating(quality) {
 
 function bindEvents() {
   document.querySelectorAll(".nav-tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      $(`tab-${btn.dataset.tab}`).classList.add("active");
-      if (btn.dataset.tab === "vocab") refreshVocab();
-      if (btn.dataset.tab === "quiz") loadQuizDeck();
-    });
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
   $("profileSelect").addEventListener("change", async (e) => {
@@ -1242,13 +1404,96 @@ function bindEvents() {
     });
   }
 
-  if ($("hudSettingsBtn")) {
-    $("hudSettingsBtn").addEventListener("click", async () => {
-      $("hudModal").classList.remove("hidden");
+  if ($("liveSessionBtn")) {
+    $("liveSessionBtn").addEventListener("click", async () => {
       try {
-        const st = await apiJson("/api/hud/status");
-        applyHudStatus(st);
+        const nextActive = !state.liveSessionActive;
+        const speed = Number(($("hudSpeedSelect") && $("hudSpeedSelect").value) || 1.5);
+        const res = await apiJson("/api/hud/live-session", {
+          method: "POST",
+          body: JSON.stringify({
+            active: nextActive,
+            interval_sec: speed,
+            game_preset: $("hudPresetSelect") ? $("hudPresetSelect").value : undefined,
+            scan_mode: $("hudScanModeSelect") ? $("hudScanModeSelect").value : undefined,
+          }),
+        });
+        applyHudStatus(res);
+        await refreshWindows();
+        if (res.warning) {
+          showToast(res.warning, 4200);
+        } else {
+          showToast(nextActive ? "Live Overlay started (Alt+O toggles overlay)" : "Live Overlay stopped");
+        }
+      } catch (err) {
+        showToast(`Live session error: ${err.message}`);
+      }
+    });
+  }
+
+  if ($("refreshWindowsBtn")) {
+    $("refreshWindowsBtn").addEventListener("click", async () => {
+      await refreshWindows();
+      showToast("Window list refreshed");
+    });
+  }
+
+  if ($("windowTargetSelect")) {
+    $("windowTargetSelect").addEventListener("change", async (e) => {
+      const val = String(e.target.value || "auto");
+      let payload = { mode: "auto" };
+      if (val === "monitor") {
+        payload = { mode: "monitor" };
+      } else if (val.startsWith("win:")) {
+        const hwnd = Number(val.slice(4));
+        const matched = (state.openWindows || []).find((w) => Number(w.hwnd) === hwnd);
+        payload = {
+          mode: "manual",
+          hwnd,
+          title: matched ? matched.title : "",
+          process_name: matched ? matched.process_name : "",
+        };
+      }
+      try {
+        const res = await apiJson("/api/hud/window", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (res.hud) applyHudStatus(res.hud);
+        await refreshWindows();
+        showToast(`Target: ${(res.target && res.target.label) || val}`);
+      } catch (err) {
+        showToast(`Window switch failed: ${err.message}`);
+      }
+    });
+  }
+
+  if ($("pauseOnUnfocusedCheck")) {
+    $("pauseOnUnfocusedCheck").addEventListener("change", async (e) => {
+      try {
+        const res = await apiJson("/api/hud/window", {
+          method: "POST",
+          body: JSON.stringify({ pause_on_unfocused: Boolean(e.target.checked) }),
+        });
+        if (res.hud) applyHudStatus(res.hud);
       } catch (_) {}
+    });
+  }
+
+  if ($("liveFeedList")) {
+    $("liveFeedList").addEventListener("click", async (e) => {
+      const studyBtn = e.target.closest(".study-line-btn");
+      if (!studyBtn) return;
+      const idx = Number(studyBtn.dataset.feedIdx);
+      const item = (state.liveFeed || [])[idx];
+      if (!item) return;
+      $("sentenceInput").value = item.sentence || "";
+      if (item.block && Array.isArray(item.block.tokens)) {
+        renderAnalysis(item.block);
+      } else {
+        await analyzeCurrentText();
+      }
+      switchTab("capture");
     });
   }
 

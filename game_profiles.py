@@ -20,6 +20,8 @@ GAME_PRESETS: Dict[str, Dict[str, Any]] = {
         "display_name": "Generic (Full Screen)",
         "game_slug": "generic",
         "database_index_url": "",
+        "process_names": [],
+        "title_patterns": [],
         "aspect": 16 / 9,
         "regions": {},
         "ignore_zones": [],
@@ -30,6 +32,8 @@ GAME_PRESETS: Dict[str, Dict[str, Any]] = {
         "display_name": "Azur Promilia (JP)",
         "game_slug": "azur-promilia",
         "database_index_url": AZUR_PROMILIA_DRIVE_INDEX,
+        "process_names": ["AzurPromiliaJP.exe", "アズールプロミリア.exe"],
+        "title_patterns": [r"Azur\s*Promilia", r"アズールプロミリア"],
         "aspect": 16 / 9,
         "regions": {
             "dialogue_band": {"x": 0.14, "y": 0.675, "w": 0.72, "h": 0.305},

@@ -29,15 +29,18 @@
 
 - **`🖥 Capture Full Screen`:** Captures all visible text across Monitor 1 (top-left quests, top-right HUD, bottom-right prompts, dialogue) and displays clickable boxes + per-region English translations.
 - **`✂ Snip (Alt + Q)` & `⟳ Re-Capture (Alt + R)`:** Draw a region box once on Monitor 1 and press `Alt + R` as dialogue advances without stealing game focus.
-- **`HUD Overlay (Alt + O)`:** Optional transparent, click-through, always-on-top English overlay rendered directly over **Monitor 1** using pure-Python Win32 APIs (`ctypes` + `user32.dll`/`gdi32.dll`, zero unsigned binaries). Excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`) so LexiLens never reads its own English. Works best with the game in **Borderless Windowed** mode.
-- **`⚙ HUD` Settings Modal:**
+- **`🎮 Live Overlay` (Default Tab) → `📖 Companion Learn`:** Opens directly into the Monitor 1 Live Overlay hub with a one-click **`▶ Start Live Overlay`** button that starts both window watching and the overlay together. Click **`📖 Study in Companion →`** on any line in the Live Translated Feed to inspect its furigana, romaji, masked meaning, and word cards.
+- **Smart Window Picker (`[Auto-Detected]` + Manual Override):** Defaults to **Smart (Auto-Detect)** — automatically locks onto Azur Promilia (`AzurPromiliaJP.exe`) and shows it in the picker with `[Auto-Detected]`. Also lists every open desktop window (plus `Entire Monitor 1` fallback) so you can override manually anytime, and **auto-hides the overlay when you Alt+Tab** so it never reads your browser.
+- **Auto-Fit & Non-Overlapping Overlay Text:** Uses Win32 `DrawTextW(..., DT_CALCRECT)` to expand English cover boxes cleanly, step font size down gracefully for dense lines, and separate colliding HUD boxes vertically.
+- **`HUD Overlay (Alt + O)`:** Transparent, click-through, always-on-top English overlay rendered directly over **Monitor 1** using pure-Python Win32 APIs (`ctypes` + `user32.dll`/`gdi32.dll`, zero unsigned binaries). Excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`) so LexiLens never reads its own English. Works best with the game in **Borderless Windowed** mode.
+- **Game Layout Presets & Translation Database Sync:**
   - **Game Layout Preset:** `Generic (Full Screen)` or `Azur Promilia (JP)` (16:9 dialogue band, speaker-name separation, HUD noise filtering).
-  - **Scan Mode:** `All Screen Text` or `Dialogue Only (Faster)`.
+  - **Scan Mode:** `Dialogue Only (Recommended)` or `All Screen Text`.
   - **Translation Database Sync:** 1-click download from a public Google Drive folder (validated & sanitized into a clean SQLite DB) or local `.sqlite` upload, with normalization, `{n}`/`{player}` templates, `×N` counts, key-prompt labels, and pure-Python fuzzy matching.
   - **1-Click Starter Glossary:** Import the curated MIT-licensed Azur Promilia character/term glossary on demand (`glossaries/general.json` stays the sole default).
   - **Optional Live Translator Fallback:** Off by default; optionally configure local Ollama / OpenAI-compatible endpoints or DeepL for lines missing from the DB (cached locally).
-- **`/overlay` Browser Source:** Transparent web overlay page (add `?obs=1` for OBS Browser Source streaming).
-- **`Auto-Watch`:** Silently polls Monitor 1 using speckle-filtered luminance-grid change detection (`compute_luma_grid`) and perceptual hashing, pushing updates to Monitor 2 and the HUD overlay automatically.
+- **`/overlay` Browser Source (Streaming Only):** Transparent web overlay page (add `?obs=1` for OBS Browser Source streaming).
+- **`Auto-Watch`:** Silently polls the targeted window/region using speckle-filtered luminance-grid change detection (`compute_luma_grid`) and perceptual hashing, pushing updates to Monitor 2 and the HUD overlay automatically.
 - **`Always reveal on new capture (hands-free)`:** Unmasks English translations automatically for controller play.
 
 ---
@@ -49,11 +52,12 @@
 ├── Build-Windows-Exe.bat       # One-click standalone LexiLens.exe PyInstaller builder
 ├── desktop_app.py              # Native desktop window wrapper (pywebview / Edge --app mode)
 ├── main.py                     # FastAPI server + pure-Python Starlette fallback & WebSocket sync
-├── overlay_hud.py              # Pure-Python Win32 click-through Monitor 1 HUD overlay (WDA_EXCLUDEFROMCAPTURE)
+├── window_tracker.py           # Pure-Python Win32 window picker, Smart Auto-Detect & Alt+Tab gating
+├── overlay_hud.py              # Pure-Python Win32 click-through auto-fit HUD overlay (WDA_EXCLUDEFROMCAPTURE)
 ├── translation_db.py           # Text normalization, templates, Drive sync, safe SQLite sanitizer & live translator
 ├── game_profiles.py            # Per-game layout presets, HUD clutter filter, speaker split & glossary import
 ├── screen_capture.py           # Windows Per-Monitor DPI V2 awareness, full-monitor & region mss capture
-├── ocr_engine.py               # BaseOCREngine + WinRT OCR / RapidOCR + luma-grid change detector
+├── ocr_engine.py               # BaseOCREngine + WinRT OCR / RapidOCR + Japanese ratio & luma-grid filters
 ├── glossary_manager.py         # Per-game JSON profile CRUD + greedy longest-match pre-tokenization
 ├── nlp_analyzer.py             # BaseLanguageAnalyzer + JapaneseNLPAnalyzer (pykakasi, jamdict)
 ├── tts_engine.py               # BaseTTSEngine + JapaneseTTSEngine (edge-tts cached + pyttsx3 fallback)

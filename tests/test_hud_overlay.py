@@ -348,3 +348,131 @@ def test_hud_api_routes_and_starlette_parity(hud_client: TestClient, tmp_path: P
     assert star_client.get("/overlay").status_code == 200
     assert star_client.get("/api/hud/status").status_code == 200
     assert star_client.post("/api/hud/overlay", json={"style": "dark_box"}).status_code == 200
+    assert star_client.get("/api/hud/windows").status_code == 200
+    assert star_client.post("/api/hud/window", json={"mode": "monitor"}).status_code == 200
+    assert star_client.post("/api/hud/live-session", json={"active": False}).status_code == 200
+
+
+def test_smart_window_picker_auto_detect_manual_and_alt_tab() -> None:
+    from game_profiles import get_preset
+    from window_tracker import WindowInfo, match_preset_window, resolve_target_window
+
+    preset = get_preset("azur-promilia")
+    browser = WindowInfo(
+        hwnd=101, title="LexiLens - Edge", process_name="msedge.exe",
+        left=0, top=0, width=1920, height=1080, is_foreground=True,
+    )
+    game_bg = WindowInfo(
+        hwnd=202, title="AzurPromiliaJP", process_name="AzurPromiliaJP.exe",
+        left=0, top=0, width=1920, height=1080, is_foreground=False,
+    )
+    game_fg = WindowInfo(
+        hwnd=202, title="AzurPromiliaJP", process_name="AzurPromiliaJP.exe",
+        left=0, top=0, width=1920, height=1080, is_foreground=True,
+    )
+
+    # Waiting when only browser is open (never captures browser!)
+    res_wait = resolve_target_window("auto", preset, [browser])
+    assert res_wait["status"] == "waiting"
+    assert res_wait["active"] is False
+    assert res_wait["window"] is None
+
+    # Auto-detected in background -> paused on Alt+Tab
+    assert match_preset_window([browser, game_bg], preset) is game_bg
+    res_bg = resolve_target_window("auto", preset, [browser, game_bg], pause_on_unfocused=True)
+    assert res_bg["status"] == "background"
+    assert res_bg["auto_detected"] is True
+    assert res_bg["active"] is False
+    assert "[Auto-Detected]" in res_bg["label"]
+
+    # Auto-detected in foreground -> active
+    res_fg = resolve_target_window("auto", preset, [game_fg], pause_on_unfocused=True)
+    assert res_fg["status"] == "matched"
+    assert res_fg["active"] is True
+    assert res_fg["auto_detected"] is True
+
+    # Manual override to any window works
+    res_man = resolve_target_window("manual", preset, [browser, game_bg], manual_hwnd=101)
+    assert res_man["status"] == "matched"
+    assert res_man["auto_detected"] is False
+    assert "[Manual]" in res_man["label"]
+
+    # Monitor fallback always active
+    res_mon = resolve_target_window("monitor", preset, [])
+    assert res_mon["status"] == "monitor"
+    assert res_mon["active"] is True
+
+
+def test_japanese_ratio_filter_rejects_browser_url_noise() -> None:
+    from ocr_engine import is_genuine_japanese_line
+
+    # Real game Japanese lines stay
+    assert is_genuine_japanese_line("はじめての芽吹の谷") is True
+    assert is_genuine_japanese_line("ピーチィ1体とスターリンクする") is True
+    assert is_genuine_japanese_line("編成") is True
+    assert is_genuine_japanese_line("キボに乗る") is True
+
+    # Garbled browser/URL OCR lines dropped
+    assert is_genuine_japanese_line("a 猷 iq | goog 厄 com/u/0/remote/9b4775bb") is False
+    assert is_genuine_japanese_line("朝 Review 4 ゆ llmagosk 聞 yng GeminiNeonHigh") is False
+    assert is_genuine_japanese_line("127.0.0.1:8000/overlay 物") is False
+    assert is_genuine_japanese_line("ChatGPT GitHub") is False
+    assert is_genuine_japanese_line("LexiLensArchit 聞 d") is False
+
+
+def test_overlay_autofit_expands_and_separates_overlaps() -> None:
+    mon = {"left": 0, "top": 0, "width": 1920, "height": 1080, "index": 1}
+    covers = build_overlay_covers(
+        blocks=[
+            {
+                "sentence": "最初の長い文章です",
+                "display_translation": "This is a much longer English quest description that would definitely clip inside a tiny Japanese OCR box.",
+                "kind": "hud",
+                "align": "left",
+                "box": [60, 200, 120, 22],
+            },
+            {
+                "sentence": "二つ目の文章です",
+                "display_translation": "Second objective right below the first one!",
+                "kind": "hud",
+                "align": "left",
+                "box": [60, 226, 120, 22],
+            },
+        ],
+        capture_region=mon,
+        monitor=mon,
+        font_scale=1.0,
+    )
+    assert len(covers) == 2
+    # Auto-expanded wider & taller than original 120x22 Japanese box
+    assert covers[0].w > 260
+    assert covers[0].h > 22
+    # Overlap separation pushes second box cleanly below first box
+    assert covers[1].y >= covers[0].y + covers[0].h + 4
+
+
+def test_v12_ui_separation_and_window_endpoints(hud_client: TestClient) -> None:
+    home = hud_client.get("/")
+    assert home.status_code == 200
+    assert "Live Overlay" in home.text
+    assert "Companion Learn" in home.text
+    assert 'id="windowTargetSelect"' in home.text
+    assert 'id="liveSessionBtn"' in home.text
+    assert "OBS Browser Source (Streaming Only)" in home.text
+
+    wins = hud_client.get("/api/hud/windows")
+    assert wins.status_code == 200
+    assert "target" in wins.json() and "windows" in wins.json()
+
+    set_win = hud_client.post("/api/hud/window", json={"mode": "monitor", "pause_on_unfocused": True})
+    assert set_win.status_code == 200
+    assert set_win.json()["target"]["status"] == "monitor"
+
+    sess = hud_client.post("/api/hud/live-session", json={"active": True, "interval_sec": 1.5})
+    assert sess.status_code == 200
+    assert sess.json()["overlay"]["enabled"] is True
+
+    stop = hud_client.post("/api/hud/live-session", json={"active": False})
+    assert stop.status_code == 200
+    assert stop.json()["overlay"]["enabled"] is False
+

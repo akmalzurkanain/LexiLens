@@ -403,7 +403,14 @@ class ScreenCaptureManager:
         while not self._auto_watch_stop.is_set() and self._auto_watch_enabled:
             try:
                 provided = self._capture_region_provider() if self._capture_region_provider else None
-                region = provided or self.load_last_region()
+                if isinstance(provided, dict):
+                    if provided.get("skip"):
+                        self._auto_watch_stop.wait(self._auto_watch_interval)
+                        continue
+                    region = provided.get("region")
+                else:
+                    region = provided
+                region = region or self.load_last_region()
                 if region is None:
                     _LOG.info("Auto-Watch capturing full Monitor 1 screen (no saved region).")
                     img, region = self.capture_full_monitor(monitor_index=1, source="auto_watch")
