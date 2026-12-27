@@ -101,6 +101,7 @@ class ScreenCaptureManager:
 
         self._auto_watch_enabled = False
         self._auto_watch_interval = 3.5
+        self._last_change_ratio: float = 1.0
         self._auto_watch_thread: Optional[threading.Thread] = None
         self._auto_watch_stop = threading.Event()
         self._last_dhash: Optional[int] = None
@@ -320,6 +321,12 @@ class ScreenCaptureManager:
         with self._lock:
             self._last_dhash = None
             self._last_luma_grid = None
+            self._last_change_ratio = 1.0
+
+    def get_last_change_ratio(self) -> float:
+        """Return the luminance-grid change ratio for the most recent Auto-Watch frame."""
+        with self._lock:
+            return float(self._last_change_ratio)
 
     def start_hotkeys(self) -> bool:
         """Register global Alt+Q / Alt+R / Alt+O hotkeys if a desktop display session is active."""
@@ -417,6 +424,7 @@ class ScreenCaptureManager:
                     with self._lock:
                         self._last_dhash = compute_dhash(img)
                         self._last_luma_grid = compute_luma_grid(img)
+                        self._last_change_ratio = 1.0
                         self._last_error = None
                 else:
                     img = self.capture_region(region)
@@ -441,6 +449,7 @@ class ScreenCaptureManager:
                         with self._lock:
                             self._last_dhash = current_hash
                             self._last_luma_grid = current_grid
+                            self._last_change_ratio = float(change_ratio)
                             self._last_error = None
                         if self._on_capture_callback is not None:
                             self._on_capture_callback(img, region, "auto_watch")

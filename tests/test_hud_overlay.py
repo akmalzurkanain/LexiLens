@@ -793,3 +793,268 @@ def test_overlay_db_only_hides_gloss_on_overlay_keeps_companion_blocks(
     assert len(res_off["blocks"]) == 2
     assert len(res_off["overlay_covers"]) == 2
     assert {c["source_jp"] for c in res_off["overlay_covers"]} == {"おはよう！", "未知の文章です"}
+
+
+def test_simple_rgb_image_bmp_bytes_valid_header() -> None:
+    import struct
+
+    # Width=5 forces row padding ((5 * 3) = 15 -> pad 1 byte -> stride 16)
+    w, h = 5, 3
+    rgb = bytearray()
+    for y in range(h):
+        for x in range(w):
+            # Distinctive pixel values so bottom-up + BGR swap are both verified
+            rgb.extend([10 + x * 20, 50 + y * 30, 200 - x * 10])
+    img = SimpleRGBImage((w, h), bytes(rgb))
+    bmp = img.to_bmp_bytes()
+
+    assert bmp[:2] == b"BM"
+    file_size, _r1, _r2, data_offset = struct.unpack("<IHHI", bmp[2:14])
+    assert data_offset == 54
+    assert file_size == len(bmp) == 54 + 16 * 3
+    dib_size, bw, bh, planes, bpp, compression = struct.unpack("<IIIHHI", bmp[14:34])
+    assert (dib_size, bw, bh, planes, bpp, compression) == (40, 5, 3, 1, 24, 0)
+    # Bottom-up BMP stores image bottom row (y=h-1=2, x=0) first: RGB (10, 110, 200) -> BGR (200, 110, 10)
+    assert bmp[54:57] == bytes([200, 110, 10])
+    # Last byte of padded first row is 0x00
+    assert bmp[54 + 15] == 0
+
+
+def test_trigram_db_lookup_rescues_icon_prefixed_and_truncated_quests(tmp_path: Path) -> None:
+    db_path = tmp_path / "trigram.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (
+                source TEXT PRIMARY KEY,
+                translation TEXT NOT NULL,
+                type TEXT,
+                notes TEXT
+            );
+            """
+        )
+        conn.execute("INSERT INTO meta VALUES ('game', 'azur-promilia')")
+        conn.executemany(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("はじめての芽吹の谷", "はじめての芽吹の谷", None, "hud", 0, "First Time in Sprout Valley", "human", "batch"),
+                ("キボファイトをはじめよう！", "キボファイトをはじめよう！", None, "hud", 0, "Let's Start Kibo Duel!", "reviewed", "batch"),
+                ("テララと話す", "テララと話す", None, "hud", 0, "Talk to Terara", "human", "batch"),
+            ],
+        )
+        conn.commit()
+
+    mgr = TranslationDBManager(data_dir=tmp_path / "dbs", config_path=tmp_path / "tr.json")
+    mgr.load_active_db(db_path)
+
+    hit1 = mgr.lookup(":十ュレめての芽吹の谷")
+    assert hit1 is not None and hit1["translation"] == "First Time in Sprout Valley"
+    assert hit1["match_kind"] == "trigram"
+
+    hit2 = mgr.lookup(".率.キホファイトをはし:")
+    assert hit2 is not None and hit2["translation"] == "Let's Start Kibo Duel!"
+    assert hit2["match_kind"] == "trigram"
+
+    hit3 = mgr.lookup("◆テララと話す")
+    assert hit3 is not None and hit3["translation"] == "Talk to Terara"
+
+
+def test_hud_noise_blocks_single_kana_and_symbol_db_hits(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from translation_db import is_valid_hud_db_query
+
+    assert is_valid_hud_db_query("あ") is False
+    assert is_valid_hud_db_query("ー:") is False
+    assert is_valid_hud_db_query("一") is False
+    assert is_valid_hud_db_query("◆") is False
+    assert is_valid_hud_db_query("農") is True
+    assert is_valid_hud_db_query("編成") is True
+
+    db_path = tmp_path / "noise_db.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (
+                source TEXT PRIMARY KEY,
+                translation TEXT NOT NULL,
+                type TEXT,
+                notes TEXT
+            );
+            """
+        )
+        conn.executemany(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("あ", "あ", None, "dialogue", 0, "Oh...", "human", "batch"),
+                ("一", "一", None, "hud", 0, "One", "human", "batch"),
+                ("おはよう！", "おはよう！", None, "hud", 0, "Good morning!", "human", "batch"),
+            ],
+        )
+        conn.commit()
+    main.runtime.translation_db.load_active_db(db_path)
+
+    fake_img = SimpleRGBImage((64, 36), bytes([50, 50, 50] * (64 * 36)))
+    fake_regions = [
+        {"id": 0, "text": "あ", "box": [1720, 54, 24, 28], "norm_box": {"x": 0.90, "y": 0.05, "w": 0.02, "h": 0.03}},
+        {"id": 1, "text": "ー:", "box": [20, 260, 24, 28], "norm_box": {"x": 0.01, "y": 0.24, "w": 0.02, "h": 0.03}},
+        {"id": 2, "text": "おはよう！", "box": [76, 300, 140, 30], "norm_box": {"x": 0.04, "y": 0.28, "w": 0.08, "h": 0.03}},
+    ]
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {"language": "ja", "text": "", "regions": fake_regions, "region_count": 3, "engine": "mock", "processing_ms": 1.0, "warning": None},
+    )
+    res = main.runtime.process_image_pipeline(image=fake_img, source="manual")
+    assert [c["text"] for c in res["overlay_covers"]] == ["Good morning!"]
+
+
+def test_sticky_cover_dimming_clears_and_deduplicates_stacked_covers() -> None:
+    from overlay_hud import OverlayCover
+    from overlay_stability import StickyCoverTracker
+
+    w, h = 64, 36
+    buf_base = bytearray([160, 160, 160] * (w * h))
+    for r in range(8, 13):
+        for c in range(8, 24):
+            off = (r * w + c) * 3
+            if (c + r) % 2 == 0:
+                buf_base[off : off + 3] = b"\xff\xff\xff"
+            else:
+                buf_base[off : off + 3] = b"\x50\x50\x50"
+    img_base = SimpleRGBImage((w, h), bytes(buf_base))
+    # Dimmed modal overlay: uniform -60 brightness shift keeps contrast signature similar
+    img_dimmed = SimpleRGBImage((w, h), bytes([max(0, b - 60) for b in buf_base]))
+
+    tracker = StickyCoverTracker(diff_threshold=0.22, max_age_sec=45.0, mean_shift_threshold=34.0)
+    cov1 = OverlayCover(
+        x=76, y=291, w=143, h=31, text="Talk to Terara", source_jp="テララと話す",
+        kind="hud", align="left", speaker="",
+        norm_x=0.04, norm_y=0.27, norm_w=0.08, norm_h=0.03,
+    )
+    cov1_shifted = OverlayCover(
+        x=76, y=328, w=143, h=31, text="Talk to Terara", source_jp="ルルカと話す",
+        kind="hud", align="left", speaker="",
+        norm_x=0.04, norm_y=0.30, norm_w=0.08, norm_h=0.03,
+    )
+
+    # Identical text within small vertical radius deduplicates to a single cover
+    merged, _kept = tracker.merge_with_new(img_base, [cov1, cov1_shifted], ["db", "db"], now=1.0)
+    assert len(merged) == 1
+    assert merged[0].text == "Talk to Terara"
+
+    # Dimming shift (-60 mean luma) expires the sticky cover even though contrast stays similar
+    alive = tracker.filter_alive(img_dimmed, now=2.0)
+    assert alive == []
+
+
+def test_autowatch_scene_change_clears_sticky_and_empty_cutscene_hides_overlay(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_bytes = _make_sample_sqlite(tmp_path / "scene.sqlite")
+    hud_client.post(
+        "/api/hud/db/upload",
+        files={"file": ("azur-promilia.en.test.sqlite", db_bytes, "application/octet-stream")},
+    )
+    cleared_calls = []
+    monkeypatch.setattr(main.runtime.overlay_hud, "update_covers", lambda covs: cleared_calls.append(list(covs)))
+
+    img1 = SimpleRGBImage((64, 36), bytes([40, 40, 40] * (64 * 36)))
+    img2 = SimpleRGBImage((64, 36), bytes([200, 200, 200] * (64 * 36)))
+
+    monkeypatch.setattr(main.runtime.capture_manager, "get_last_change_ratio", lambda: 0.10)
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {
+            "language": "ja",
+            "text": "おはよう！",
+            "regions": [{"id": 0, "text": "おはよう！", "box": [76, 300, 140, 30], "norm_box": {"x": 0.04, "y": 0.28, "w": 0.08, "h": 0.03}}],
+            "region_count": 1,
+            "engine": "mock",
+            "processing_ms": 1.0,
+            "warning": None,
+        },
+    )
+    main.runtime.menu_recall.clear()
+    main.runtime.sticky_tracker.clear()
+    monkeypatch.setattr(main.runtime, "latest_capture", None)
+    monkeypatch.setattr(main.runtime, "_last_autowatch_signature", "")
+    monkeypatch.setattr(main.runtime, "_last_autowatch_sentences", set())
+    main.runtime.process_image_pipeline(image=img1, source="auto_watch")
+    assert main.runtime.sticky_tracker.count() == 1
+
+    # Large empty scene transition (cutscene/loading, grid >= 35%) clears sticky & hides overlay
+    monkeypatch.setattr(main.runtime.capture_manager, "get_last_change_ratio", lambda: 0.90)
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {
+            "language": "ja",
+            "text": "",
+            "regions": [],
+            "region_count": 0,
+            "engine": "mock",
+            "processing_ms": 1.0,
+            "warning": None,
+        },
+    )
+    res_empty = main.runtime.process_image_pipeline(image=img2, source="auto_watch")
+    assert main.runtime.sticky_tracker.count() == 0
+    assert cleared_calls[-1] == []
+    # Companion Learn state is still preserved
+    assert res_empty is not None and res_empty["block_count"] == 1
+
+
+def test_azur_quest_tracker_merges_wrapped_continuation_line() -> None:
+    regions = [
+        {
+            "id": 0,
+            "text": "・農園でキボの食堂を建設し、配置",
+            "box": [40, 290, 290, 26],
+            "norm_box": {"x": 0.02, "y": 0.268, "w": 0.15, "h": 0.024},
+        },
+        {
+            "id": 1,
+            "text": "する",
+            "box": [42, 320, 48, 26],
+            "norm_box": {"x": 0.022, "y": 0.296, "w": 0.025, "h": 0.024},
+        },
+        {
+            "id": 2,
+            "text": "◆テララと話す",
+            "box": [40, 355, 130, 26],
+            "norm_box": {"x": 0.02, "y": 0.329, "w": 0.068, "h": 0.024},
+        },
+    ]
+    grouped = filter_and_group_regions(regions, preset_id="azur-promilia", scan_mode="all")
+    assert len(grouped) == 2
+    assert grouped[0]["text"] == "・農園でキボの食堂を建設し、配置する"
+    assert grouped[1]["text"] == "◆テララと話す"
+

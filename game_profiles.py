@@ -388,11 +388,81 @@ def filter_and_group_regions(
                 item["align"] = _guess_alignment(ecx, preset_id, ecy)
                 hud_items.append(item)
 
+    hud_items = _merge_wrapped_quest_lines(hud_items, preset_id=preset_id)
     for item in hud_items:
         item["id"] = len(result)
         result.append(item)
 
     return result
+
+
+_QUEST_BULLET_PREFIXES = ("◆", "◇", "・", "●", "★", "-", "=")
+
+
+def _merge_wrapped_quest_lines(
+    hud_items: List[Dict[str, Any]],
+    preset_id: str,
+) -> List[Dict[str, Any]]:
+    """Merge short wrapped continuation lines (e.g. 'する') onto the previous quest objective."""
+    if preset_id != "azur-promilia" or len(hud_items) < 2:
+        return hud_items
+
+    quest_idxs: List[int] = []
+    for idx, item in enumerate(hud_items):
+        nb = item.get("norm_box")
+        if not isinstance(nb, dict):
+            continue
+        x = float(nb.get("x", 0.0))
+        y = float(nb.get("y", 0.0))
+        if x <= 0.32 and 0.15 <= y <= 0.58:
+            quest_idxs.append(idx)
+
+    if len(quest_idxs) < 2:
+        return hud_items
+
+    quest_idxs.sort(key=lambda i: float(hud_items[i]["norm_box"]["y"]))
+    merged_out: List[Dict[str, Any]] = []
+    removed: set[int] = set()
+    replaced: Dict[int, Dict[str, Any]] = {}
+
+    prev_idx = quest_idxs[0]
+    for cur_idx in quest_idxs[1:]:
+        prev_item = replaced.get(prev_idx, hud_items[prev_idx])
+        cur_item = hud_items[cur_idx]
+        p_nb = prev_item["norm_box"]
+        c_nb = cur_item["norm_box"]
+        p_txt = str(prev_item.get("text") or "").strip()
+        c_txt = str(cur_item.get("text") or "").strip()
+        bare_c = re.sub(r"[\s。、！？!?…・「」『』()（）.,\-_=+]", "", c_txt)
+
+        row_gap = float(c_nb["y"]) - (float(p_nb["y"]) + float(p_nb["h"]))
+        x_delta = abs(float(c_nb["x"]) - float(p_nb["x"]))
+
+        can_merge = (
+            bool(bare_c)
+            and 1 <= len(bare_c) <= 6
+            and not c_txt.startswith(_QUEST_BULLET_PREFIXES)
+            and len(p_txt) >= 8
+            and not p_txt.endswith(("。", "！", "？"))
+            and 0.0 <= row_gap <= 0.032
+            and x_delta <= 0.045
+        )
+        if can_merge:
+            union_box, union_norm = _union_boxes([prev_item, cur_item])
+            new_item = dict(prev_item)
+            new_item["text"] = f"{p_txt}{c_txt}"
+            new_item["box"] = union_box
+            new_item["norm_box"] = union_norm
+            replaced[prev_idx] = new_item
+            removed.add(cur_idx)
+        else:
+            prev_idx = cur_idx
+
+    for idx, item in enumerate(hud_items):
+        if idx in removed:
+            continue
+        merged_out.append(replaced.get(idx, item))
+    return merged_out
 
 
 def compute_dialogue_capture_region(

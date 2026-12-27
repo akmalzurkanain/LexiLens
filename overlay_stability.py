@@ -27,19 +27,19 @@ except ImportError:
 _SOURCE_PRIORITY = {"db": 3, "live": 2, "live_cache": 2, "gloss": 1}
 
 
-def compute_patch_signature(
+def compute_patch_stats(
     image: Any,
     norm_box: Dict[str, float],
     grid_w: int = 12,
     grid_h: int = 6,
-) -> List[int]:
-    """Extract a contrast-normalized (mean-subtracted) luminance signature inside ``norm_box``.
+) -> Tuple[List[int], float]:
+    """Extract a contrast-normalized luminance signature and raw mean luma inside ``norm_box``.
 
-    Subtracting the patch mean keeps the signature focused on text stroke contrast
-    rather than minor overall brightness shifts in a 3D scene.
+    Tracking the mean luma alongside the contrast-normalized signature lets sticky covers
+    stay alive under minor lighting shifts while expiring cleanly when a modal dims the screen.
     """
     if image is None or not isinstance(norm_box, dict):
-        return []
+        return [], 0.0
 
     nx = max(0.0, min(0.99, float(norm_box.get("x", 0.0))))
     ny = max(0.0, min(0.99, float(norm_box.get("y", 0.0))))
@@ -50,7 +50,7 @@ def compute_patch_signature(
     if Image is not None and not isinstance(image, SimpleRGBImage):
         w, h = image.size
         if w <= 0 or h <= 0:
-            return []
+            return [], 0.0
         x0 = max(0, min(w - 1, int(round(nx * w))))
         y0 = max(0, min(h - 1, int(round(ny * h))))
         x1 = max(x0 + 1, min(w, int(round((nx + nw) * w))))
@@ -62,7 +62,7 @@ def compute_patch_signature(
         w, h = getattr(image, "size", (0, 0))
         rgb = getattr(image, "rgb_bytes", b"")
         if w <= 0 or h <= 0 or not rgb:
-            return []
+            return [], 0.0
         x0 = nx * w
         y0 = ny * h
         cw = max(1.0, nw * w)
@@ -77,9 +77,19 @@ def compute_patch_signature(
                 raw_vals.append(lum)
 
     if not raw_vals:
-        return []
+        return [], 0.0
     mean = sum(raw_vals) / len(raw_vals)
-    return [int(round(v - mean)) for v in raw_vals]
+    return [int(round(v - mean)) for v in raw_vals], float(mean)
+
+
+def compute_patch_signature(
+    image: Any,
+    norm_box: Dict[str, float],
+    grid_w: int = 12,
+    grid_h: int = 6,
+) -> List[int]:
+    """Extract a contrast-normalized (mean-subtracted) luminance signature inside ``norm_box``."""
+    return compute_patch_stats(image, norm_box, grid_w=grid_w, grid_h=grid_h)[0]
 
 
 def patch_diff_ratio(
@@ -131,14 +141,21 @@ class StickyCover:
     translation_source: str
     sentence: str
     last_seen: float
+    mean_luma: float = 0.0
 
 
 class StickyCoverTracker:
     """Keeps verified DB/Live covers locked while their underlying pixels stay stable."""
 
-    def __init__(self, diff_threshold: float = 0.22, max_age_sec: float = 45.0) -> None:
+    def __init__(
+        self,
+        diff_threshold: float = 0.22,
+        max_age_sec: float = 45.0,
+        mean_shift_threshold: float = 34.0,
+    ) -> None:
         self.diff_threshold = float(diff_threshold)
         self.max_age_sec = float(max_age_sec)
+        self.mean_shift_threshold = float(mean_shift_threshold)
         self._lock = threading.RLock()
         self._items: List[StickyCover] = []
 
@@ -155,7 +172,9 @@ class StickyCoverTracker:
         for sc in self._items:
             if (ts - sc.last_seen) > self.max_age_sec:
                 continue
-            cur_sig = compute_patch_signature(image, sc.norm_box)
+            cur_sig, cur_mean = compute_patch_stats(image, sc.norm_box)
+            if sc.mean_luma > 0.0 and abs(cur_mean - sc.mean_luma) >= self.mean_shift_threshold:
+                continue
             if patch_diff_ratio(sc.patch_sig, cur_sig) < self.diff_threshold:
                 alive.append(sc)
         return alive
@@ -166,6 +185,36 @@ class StickyCoverTracker:
             alive = self._filter_alive_locked(image, ts)
             self._items = alive
             return list(alive)
+
+    @staticmethod
+    def _dedupe_nearby_covers(items: List[StickyCover]) -> List[StickyCover]:
+        """Collapse duplicate covers with identical English text within a small screen radius."""
+        deduped: List[StickyCover] = []
+        for sc in items:
+            txt = sc.cover.text.strip().lower()
+            if not txt:
+                deduped.append(sc)
+                continue
+            cx = float(sc.norm_box.get("x", 0.0)) + float(sc.norm_box.get("w", 0.0)) / 2.0
+            cy = float(sc.norm_box.get("y", 0.0)) + float(sc.norm_box.get("h", 0.0)) / 2.0
+            merged_idx: Optional[int] = None
+            for idx, existing in enumerate(deduped):
+                if existing.cover.text.strip().lower() != txt:
+                    continue
+                ex_cx = float(existing.norm_box.get("x", 0.0)) + float(existing.norm_box.get("w", 0.0)) / 2.0
+                ex_cy = float(existing.norm_box.get("y", 0.0)) + float(existing.norm_box.get("h", 0.0)) / 2.0
+                if abs(cx - ex_cx) <= 0.14 and abs(cy - ex_cy) <= 0.10:
+                    merged_idx = idx
+                    break
+            if merged_idx is None:
+                deduped.append(sc)
+            else:
+                prev = deduped[merged_idx]
+                prev_prio = _SOURCE_PRIORITY.get(prev.translation_source, 0)
+                cur_prio = _SOURCE_PRIORITY.get(sc.translation_source, 0)
+                if cur_prio > prev_prio or (cur_prio == prev_prio and sc.last_seen > prev.last_seen):
+                    deduped[merged_idx] = sc
+        return deduped
 
     def merge_with_new(
         self,
@@ -179,7 +228,7 @@ class StickyCoverTracker:
 
         Returns ``(merged_covers, preserved_count)``.
         Alive covers with higher-or-equal priority (e.g. DB vs gloss or noisy re-read)
-        are kept locked until their underlying pixels change.
+        are kept locked until their underlying pixels or brightness change.
         """
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
@@ -217,7 +266,7 @@ class StickyCoverTracker:
                         preserved += 1
                         continue
 
-                sig = compute_patch_signature(image, nb)
+                sig, mean_luma = compute_patch_stats(image, nb)
                 merged_items.append(
                     StickyCover(
                         cover=cov,
@@ -226,6 +275,7 @@ class StickyCoverTracker:
                         translation_source=src,
                         sentence=cov.source_jp,
                         last_seen=ts,
+                        mean_luma=mean_luma,
                     )
                 )
 
@@ -235,6 +285,7 @@ class StickyCoverTracker:
                     merged_items.append(sc)
                     preserved += 1
 
+            merged_items = self._dedupe_nearby_covers(merged_items)
             self._items = merged_items
             out_covers = [sc.cover for sc in merged_items]
 

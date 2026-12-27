@@ -10,6 +10,7 @@ Scoped strictly to Japanese (``ja``) for v1 behind ``BaseOCREngine`` and
 
 from __future__ import annotations
 
+import atexit
 import base64
 import io
 import json
@@ -145,6 +146,42 @@ class SimpleRGBImage:
         chunks.append(_png_chunk(b"IDAT", zlib.compress(bytes(raw_rows), level=6)))
         chunks.append(_png_chunk(b"IEND", b""))
         return b"".join(chunks)
+
+    def to_bmp_bytes(self) -> bytes:
+        """Encode RGB pixel buffer as a standard bottom-up 24-bit uncompressed Windows BMP."""
+        w, h = self.size
+        if w <= 0 or h <= 0 or not self.rgb_bytes:
+            return b""
+        expected = w * h * 3
+        rgb = self.rgb_bytes
+        if len(rgb) < expected:
+            return b""
+        bgr = bytearray(rgb[:expected])
+        bgr[0::3], bgr[2::3] = bgr[2::3], bgr[0::3]
+        row_bytes = w * 3
+        pad_len = (4 - (row_bytes % 4)) % 4
+        stride = row_bytes + pad_len
+        img_size = stride * h
+        file_size = 54 + img_size
+        header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54)
+        dib = struct.pack("<IIIHHIIIIII", 40, w, h, 1, 24, 0, img_size, 2835, 2835, 0, 0)
+        pad = b"\x00" * pad_len
+        out = bytearray(file_size)
+        out[0:14] = header
+        out[14:54] = dib
+        dst = 54
+        if pad_len:
+            for y in range(h - 1, -1, -1):
+                src = y * row_bytes
+                out[dst : dst + row_bytes] = bgr[src : src + row_bytes]
+                out[dst + row_bytes : dst + stride] = pad
+                dst += stride
+        else:
+            for y in range(h - 1, -1, -1):
+                src = y * row_bytes
+                out[dst : dst + row_bytes] = bgr[src : src + row_bytes]
+                dst += row_bytes
+        return bytes(out)
 
     def save(self, fp: Any, format: str = "PNG", **_kwargs: Any) -> None:
         data = self.to_png_bytes()
@@ -645,6 +682,286 @@ class BaseOCREngine(ABC):
         """Return availability and configuration status for diagnostics."""
 
 
+_WINRT_CLUSTER_PS = r"""
+$lines = @()
+foreach ($line in $result.Lines) {
+    $sortedWords = @($line.Words | Sort-Object { $_.BoundingRect.X })
+    if ($sortedWords.Count -eq 0) { continue }
+    $cText = ''
+    $cMinX = 999999; $cMinY = 999999; $cMaxX = 0; $cMaxY = 0; $cHSum = 0; $cCnt = 0
+    foreach ($w in $sortedWords) {
+        $r = $w.BoundingRect
+        if ($cCnt -gt 0) {
+            $avgH = $cHSum / $cCnt
+            $gapThr = [Math]::Max(36, $avgH * 1.8)
+            if (($r.X - $cMaxX) -gt $gapThr) {
+                $lines += @{
+                    text = $cText
+                    x = [int]$cMinX
+                    y = [int]$cMinY
+                    w = [int]([Math]::Max(1, $cMaxX - $cMinX))
+                    h = [int]([Math]::Max(1, $cMaxY - $cMinY))
+                }
+                $cText = ''
+                $cMinX = 999999; $cMinY = 999999; $cMaxX = 0; $cMaxY = 0; $cHSum = 0; $cCnt = 0
+            }
+        }
+        $cText += $w.Text
+        if ($r.X -lt $cMinX) { $cMinX = $r.X }
+        if ($r.Y -lt $cMinY) { $cMinY = $r.Y }
+        if (($r.X + $r.Width) -gt $cMaxX) { $cMaxX = $r.X + $r.Width }
+        if (($r.Y + $r.Height) -gt $cMaxY) { $cMaxY = $r.Y + $r.Height }
+        $cHSum += $r.Height
+        $cCnt += 1
+    }
+    if ($cCnt -gt 0) {
+        $lines += @{
+            text = $cText
+            x = [int]$cMinX
+            y = [int]$cMinY
+            w = [int]([Math]::Max(1, $cMaxX - $cMinX))
+            h = [int]([Math]::Max(1, $cMaxY - $cMinY))
+        }
+    }
+}
+"""
+
+_WINRT_WORKER_PS = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+    $null = [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime]
+    $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+
+    $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    $mFile = $asTaskGeneric.MakeGenericMethod([Windows.Storage.StorageFile])
+    $mStream = $asTaskGeneric.MakeGenericMethod([Windows.Storage.Streams.IRandomAccessStream])
+    $mDecoder = $asTaskGeneric.MakeGenericMethod([Windows.Graphics.Imaging.BitmapDecoder])
+    $mBitmap = $asTaskGeneric.MakeGenericMethod([Windows.Graphics.Imaging.SoftwareBitmap])
+    $mOcr = $asTaskGeneric.MakeGenericMethod([Windows.Media.Ocr.OcrResult])
+
+    function AwaitFast($WinRtTask, $Method) {
+        $netTask = $Method.Invoke($null, @($WinRtTask))
+        $netTask.Wait(-1) | Out-Null
+        return $netTask.Result
+    }
+
+    $jaLang = [Windows.Globalization.Language]::new('ja')
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($jaLang)
+    $usedLang = 'ja'
+    if ($null -eq $engine) {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+        $usedLang = 'profile'
+    }
+    if ($null -eq $engine) {
+        [Console]::Out.WriteLine((@{ ready = $false; error = 'Windows OCR engine unavailable.' } | ConvertTo-Json -Compress))
+        exit 0
+    }
+    [Console]::Out.WriteLine((@{ ready = $true; lang = $usedLang } | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+
+    while (($imgPath = [Console]::In.ReadLine()) -ne $null) {
+        $imgPath = $imgPath.Trim()
+        if ($imgPath -eq '' ) { continue }
+        if ($imgPath -eq '__QUIT__') { break }
+        $stream = $null
+        $bitmap = $null
+        try {
+            $file = AwaitFast ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) $mFile
+            $stream = AwaitFast ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) $mStream
+            $decoder = AwaitFast ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) $mDecoder
+            $bitmap = AwaitFast ($decoder.GetSoftwareBitmapAsync()) $mBitmap
+            if ($bitmap.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8) {
+                $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8)
+            }
+            $result = AwaitFast ($engine.RecognizeAsync($bitmap)) $mOcr
+""" + _WINRT_CLUSTER_PS + r"""
+            $outObj = @{
+                ok = $true
+                lang = $usedLang
+                width = [int]$bitmap.PixelWidth
+                height = [int]$bitmap.PixelHeight
+                lines = @($lines)
+            } | ConvertTo-Json -Depth 4 -Compress
+            [Console]::Out.WriteLine($outObj)
+            [Console]::Out.Flush()
+        } catch {
+            $errObj = @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
+            [Console]::Out.WriteLine($errObj)
+            [Console]::Out.Flush()
+        } finally {
+            if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
+            if ($null -ne $bitmap) { try { $bitmap.Dispose() } catch {} }
+        }
+    }
+} catch {
+    [Console]::Out.WriteLine((@{ ready = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+}
+"""
+
+
+class _WindowsWinRTWorker:
+    """Persistent background PowerShell worker keeping Windows.Media.Ocr loaded in memory."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        atexit.register(self.close)
+
+    def _is_alive_locked(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _start_locked(self) -> Tuple[bool, Optional[str]]:
+        self._close_locked()
+        if sys.platform != "win32":
+            return False, "not windows"
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    _WINRT_WORKER_PS,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=creation_flags,
+            )
+            self._proc = proc
+            if proc.stdout is None:
+                self._close_locked()
+                return False, "worker stdout unavailable"
+            ready_line = self._readline_with_timeout(proc, timeout=15.0)
+            if not ready_line:
+                self._close_locked()
+                return False, "worker failed to send ready signal"
+            info = json.loads(ready_line)
+            if not info.get("ready"):
+                err = str(info.get("error") or "worker reported not ready")
+                self._close_locked()
+                return False, err
+            _LOG.info("Started persistent Windows OCR worker (lang=%s).", info.get("lang"))
+            return True, None
+        except Exception as exc:
+            self._close_locked()
+            return False, str(exc)
+
+    @staticmethod
+    def _readline_with_timeout(proc: subprocess.Popen[str], timeout: float) -> str:
+        import queue
+
+        q: "queue.Queue[str]" = queue.Queue(maxsize=1)
+
+        def _reader() -> None:
+            try:
+                line = proc.stdout.readline() if proc.stdout is not None else ""
+                q.put(line)
+            except Exception:
+                q.put("")
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        try:
+            return q.get(timeout=timeout).strip()
+        except queue.Empty:
+            return ""
+
+    def _close_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write("__QUIT__\n")
+                proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def recognize(
+        self,
+        image_bytes: bytes,
+        suffix: str = ".bmp",
+        timeout: float = 15.0,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        if sys.platform != "win32" or not image_bytes:
+            return None, "unavailable"
+
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+                tf.write(image_bytes)
+                tmp_path = Path(tf.name)
+            path_str = str(tmp_path)
+
+            with self._lock:
+                last_err: Optional[str] = None
+                for attempt in range(2):
+                    if not self._is_alive_locked():
+                        ok, start_err = self._start_locked()
+                        if not ok:
+                            last_err = start_err
+                            break
+                    proc = self._proc
+                    if proc is None or proc.stdin is None or proc.stdout is None:
+                        last_err = "worker pipes missing"
+                        self._close_locked()
+                        continue
+                    try:
+                        proc.stdin.write(path_str + "\n")
+                        proc.stdin.flush()
+                        raw_line = self._readline_with_timeout(proc, timeout=timeout)
+                        if not raw_line:
+                            last_err = f"worker returned empty/timeout on attempt {attempt + 1}"
+                            self._close_locked()
+                            continue
+                        parsed = json.loads(raw_line)
+                        return parsed, None
+                    except Exception as exc:
+                        last_err = str(exc)
+                        self._close_locked()
+                return None, last_err or "worker failed"
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+
+_WINRT_WORKER = _WindowsWinRTWorker()
+
+
 class JapaneseMangaOCREngine(BaseOCREngine):
     """Japanese OCR engine supporting RapidOCR/Tesseract, manga-ocr, and Windows WinRT OCR."""
 
@@ -797,22 +1114,45 @@ class JapaneseMangaOCREngine(BaseOCREngine):
         rgb.save(buf, format="PNG")
         return buf.getvalue()
 
+    @classmethod
+    def _image_to_winrt_bytes(cls, image: Any) -> Tuple[bytes, str]:
+        """Prefer zero-compression BMP for SimpleRGBImage so WinRT OCR avoids pure-Python zlib PNG cost."""
+        if (
+            isinstance(image, SimpleRGBImage)
+            and image.rgb_bytes
+            and image.size[0] > 0
+            and image.size[1] > 0
+        ):
+            bmp = image.to_bmp_bytes()
+            if bmp:
+                return bmp, ".bmp"
+        return cls._image_to_bytes(image), ".png"
+
     @staticmethod
     def _extract_regions_windows_winrt(
         image_bytes: bytes,
         include_ascii: bool = False,
+        suffix: str = ".png",
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        """Run built-in Microsoft-signed Windows.Media.Ocr via PowerShell (zero unsigned binaries)."""
+        """Run built-in Microsoft-signed Windows.Media.Ocr via persistent PowerShell worker (zero unsigned binaries)."""
         if sys.platform != "win32" or not image_bytes:
             return [], None
 
-        tmp_path: Optional[Path] = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-                tf.write(image_bytes)
-                tmp_path = Path(tf.name)
+        parsed, worker_err = _WINRT_WORKER.recognize(image_bytes, suffix=suffix)
 
-            ps_script = r"""
+        if parsed is None:
+            _LOG.warning(
+                "Persistent WinRT OCR worker unavailable (%s); falling back to one-shot invocation.",
+                worker_err,
+            )
+            tmp_path: Optional[Path] = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+                    tf.write(image_bytes)
+                    tmp_path = Path(tf.name)
+
+                ps_script = (
+                    r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 try {
@@ -857,143 +1197,110 @@ try {
         exit 0
     }
     $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-    $lines = @()
-    foreach ($line in $result.Lines) {
-        $sortedWords = @($line.Words | Sort-Object { $_.BoundingRect.X })
-        if ($sortedWords.Count -eq 0) { continue }
-        $cText = ''
-        $cMinX = 999999; $cMinY = 999999; $cMaxX = 0; $cMaxY = 0; $cHSum = 0; $cCnt = 0
-        foreach ($w in $sortedWords) {
-            $r = $w.BoundingRect
-            if ($cCnt -gt 0) {
-                $avgH = $cHSum / $cCnt
-                $gapThr = [Math]::Max(36, $avgH * 1.8)
-                if (($r.X - $cMaxX) -gt $gapThr) {
-                    $lines += @{
-                        text = $cText
-                        x = [int]$cMinX
-                        y = [int]$cMinY
-                        w = [int]([Math]::Max(1, $cMaxX - $cMinX))
-                        h = [int]([Math]::Max(1, $cMaxY - $cMinY))
-                    }
-                    $cText = ''
-                    $cMinX = 999999; $cMinY = 999999; $cMaxX = 0; $cMaxY = 0; $cHSum = 0; $cCnt = 0
-                }
-            }
-            $cText += $w.Text
-            if ($r.X -lt $cMinX) { $cMinX = $r.X }
-            if ($r.Y -lt $cMinY) { $cMinY = $r.Y }
-            if (($r.X + $r.Width) -gt $cMaxX) { $cMaxX = $r.X + $r.Width }
-            if (($r.Y + $r.Height) -gt $cMaxY) { $cMaxY = $r.Y + $r.Height }
-            $cHSum += $r.Height
-            $cCnt += 1
-        }
-        if ($cCnt -gt 0) {
-            $lines += @{
-                text = $cText
-                x = [int]$cMinX
-                y = [int]$cMinY
-                w = [int]([Math]::Max(1, $cMaxX - $cMinX))
-                h = [int]([Math]::Max(1, $cMaxY - $cMinY))
-            }
-        }
-    }
+"""
+                    + _WINRT_CLUSTER_PS
+                    + r"""
+    $bmpW = [int]$bitmap.PixelWidth
+    $bmpH = [int]$bitmap.PixelHeight
     $stream.Dispose()
+    $bitmap.Dispose()
     @{
         ok = $true
         lang = $usedLang
-        width = [int]$bitmap.PixelWidth
-        height = [int]$bitmap.PixelHeight
+        width = $bmpW
+        height = $bmpH
         lines = @($lines)
     } | ConvertTo-Json -Depth 4 -Compress
 } catch {
     @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
 }
 """
-            env = {**os.environ, "LEXILENS_OCR_IMAGE": str(tmp_path)}
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.run(
-                [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    ps_script,
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=20,
-                env=env,
-                creationflags=creation_flags,
-            )
-            raw_out = (proc.stdout or "").strip()
-            raw_err = (proc.stderr or "").strip()
-            if raw_err:
-                _LOG.warning("Windows OCR stderr: %s", raw_err)
-            if not raw_out:
-                err_msg = raw_err or "Windows OCR returned no output."
-                _LOG.error("Windows OCR empty stdout: %s", err_msg)
-                return [], f"Windows OCR error: {err_msg}"
-            parsed = json.loads(raw_out.splitlines()[-1])
-            if not parsed.get("ok"):
-                err_detail = str(parsed.get("error") or "Windows OCR unavailable.")
-                _LOG.error("Windows OCR reported failure: %s", err_detail)
-                return [], f"Windows OCR error: {err_detail}"
+                )
+                env = {**os.environ, "LEXILENS_OCR_IMAGE": str(tmp_path)}
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        ps_script,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    env=env,
+                    creationflags=creation_flags,
+                )
+                raw_out = (proc.stdout or "").strip()
+                raw_err = (proc.stderr or "").strip()
+                if raw_err:
+                    _LOG.warning("Windows OCR stderr: %s", raw_err)
+                if not raw_out:
+                    err_msg = raw_err or "Windows OCR returned no output."
+                    _LOG.error("Windows OCR empty stdout: %s", err_msg)
+                    return [], f"Windows OCR error: {err_msg}"
+                parsed = json.loads(raw_out.splitlines()[-1])
+            except Exception as exc:
+                _LOG.exception("Windows OCR exception: %s", exc)
+                return [], f"Windows OCR error: {exc}"
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
 
-            img_w = max(1, int(parsed.get("width", 1)))
-            img_h = max(1, int(parsed.get("height", 1)))
-            regions: List[Dict[str, Any]] = []
-            for item in parsed.get("lines") or []:
-                text = re.sub(r"\s+", "", str(item.get("text") or "").strip())
-                if not text:
-                    continue
-                if not include_ascii and not is_genuine_japanese_line(text):
-                    continue
-                x = int(item.get("x", 0))
-                y = int(item.get("y", 0))
-                bw = int(item.get("w", 10))
-                bh = int(item.get("h", 10))
-                cx = (x + bw / 2.0) / img_w
-                cy = (y + bh / 2.0) / img_h
-                regions.append(
-                    {
-                        "id": len(regions),
-                        "text": text,
-                        "zone": _classify_screen_zone(cx, cy),
-                        "box": [x, y, bw, bh],
-                        "norm_box": {
-                            "x": round(x / img_w, 4),
-                            "y": round(y / img_h, 4),
-                            "w": round(bw / img_w, 4),
-                            "h": round(bh / img_h, 4),
-                        },
-                    }
-                )
-            _LOG.info(
-                "Windows OCR (%s, %dx%d) detected %d Japanese text region(s).",
-                parsed.get("lang"),
-                img_w,
-                img_h,
-                len(regions),
+        if not parsed.get("ok"):
+            err_detail = str(parsed.get("error") or "Windows OCR unavailable.")
+            _LOG.error("Windows OCR reported failure: %s", err_detail)
+            return [], f"Windows OCR error: {err_detail}"
+
+        img_w = max(1, int(parsed.get("width", 1)))
+        img_h = max(1, int(parsed.get("height", 1)))
+        regions: List[Dict[str, Any]] = []
+        for item in parsed.get("lines") or []:
+            text = re.sub(r"\s+", "", str(item.get("text") or "").strip())
+            if not text:
+                continue
+            if not include_ascii and not is_genuine_japanese_line(text):
+                continue
+            x = int(item.get("x", 0))
+            y = int(item.get("y", 0))
+            bw = int(item.get("w", 10))
+            bh = int(item.get("h", 10))
+            cx = (x + bw / 2.0) / img_w
+            cy = (y + bh / 2.0) / img_h
+            regions.append(
+                {
+                    "id": len(regions),
+                    "text": text,
+                    "zone": _classify_screen_zone(cx, cy),
+                    "box": [x, y, bw, bh],
+                    "norm_box": {
+                        "x": round(x / img_w, 4),
+                        "y": round(y / img_h, 4),
+                        "w": round(bw / img_w, 4),
+                        "h": round(bh / img_h, 4),
+                    },
+                }
             )
-            warn = None
-            if parsed.get("lang") != "ja" and not regions:
-                warn = (
-                    "Windows Japanese OCR language pack is not installed yet. "
-                    "Add Japanese in Windows Settings -> Time & Language -> Language & Region, "
-                    "or type/edit Japanese text directly above."
-                )
-            return regions, warn
-        except Exception as exc:
-            _LOG.exception("Windows OCR exception: %s", exc)
-            return [], f"Windows OCR error: {exc}"
-        finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+        _LOG.info(
+            "Windows OCR (%s, %dx%d) detected %d Japanese text region(s).",
+            parsed.get("lang"),
+            img_w,
+            img_h,
+            len(regions),
+        )
+        warn = None
+        if parsed.get("lang") != "ja" and not regions:
+            warn = (
+                "Windows Japanese OCR language pack is not installed yet. "
+                "Add Japanese in Windows Settings -> Time & Language -> Language & Region, "
+                "or type/edit Japanese text directly above."
+            )
+        return regions, warn
 
     def extract_regions(
         self,
@@ -1122,8 +1429,12 @@ try {
                     )
         elif sys.platform == "win32":
             # Pure-Python / Windows Smart App Control mode -> Microsoft signed WinRT OCR
-            img_bytes = self._image_to_bytes(image)
-            regions, warning = self._extract_regions_windows_winrt(img_bytes, include_ascii=include_ascii)
+            img_bytes, img_suffix = self._image_to_winrt_bytes(image)
+            regions, warning = self._extract_regions_windows_winrt(
+                img_bytes,
+                include_ascii=include_ascii,
+                suffix=img_suffix,
+            )
             engine_used = "windows-ocr"
 
         regions = _filter_noisy_ocr_regions(regions)

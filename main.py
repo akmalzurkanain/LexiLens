@@ -67,7 +67,7 @@ from overlay_hud import OverlayHUDManager, build_overlay_covers, resolve_cover_o
 from overlay_stability import MenuRecallCache, StickyCoverTracker
 from quiz_manager import QuizManager
 from screen_capture import CaptureRegion, ScreenCaptureManager
-from translation_db import TranslationDBManager, format_key_prompts
+from translation_db import TranslationDBManager, format_key_prompts, is_valid_hud_db_query
 from tts_engine import TTSEngineRegistry
 from window_tracker import list_open_windows, resolve_target_window
 
@@ -464,6 +464,11 @@ class CompanionRuntime:
         active_profile = profile or self.active_profile
         reveal_flag = self.reveal_all_default if reveal_all is None else bool(reveal_all)
         mon = self._get_target_monitor(capture_region.monitor_index if capture_region else None)
+        frame_change = (
+            self.capture_manager.get_last_change_ratio()
+            if source == "auto_watch"
+            else 1.0
+        )
 
         # Menu Recall fast path: restore verified DB/Live covers in <5ms without OCR
         if source == "auto_watch":
@@ -557,7 +562,15 @@ class CompanionRuntime:
         if source == "auto_watch":
             with self._lock:
                 if not blocks and self.latest_capture is not None:
-                    _LOG.info("Auto-Watch skipped frame with 0 Japanese regions (keeping current screen).")
+                    if frame_change >= 0.35:
+                        self.sticky_tracker.clear()
+                        self.overlay_hud.update_covers([])
+                        _LOG.info(
+                            "Auto-Watch cleared stale overlay covers on empty scene transition (grid=%.2f%%).",
+                            frame_change * 100.0,
+                        )
+                    else:
+                        _LOG.info("Auto-Watch skipped frame with 0 Japanese regions (keeping current screen).")
                     return self.latest_capture
                 old_primary = re.sub(
                     r"\s+",
@@ -602,6 +615,12 @@ class CompanionRuntime:
             blk["speaker"] = speaker_jp
             blk["speaker_en"] = speaker_en
 
+            if blk.get("kind") != "dialogue" and not is_valid_hud_db_query(sentence):
+                blk["display_translation"] = ""
+                blk["translation_source"] = "noise"
+                blk["sentence_translation"] = gloss_tr
+                continue
+
             db_hit = self.translation_db.lookup(sentence, player_name=self.player_name)
             if db_hit:
                 blk["display_translation"] = db_hit["translation"]
@@ -643,6 +662,8 @@ class CompanionRuntime:
         cover_blocks: List[Dict[str, Any]] = []
         for blk in blocks:
             src_kind = str(blk.get("translation_source") or "gloss").lower()
+            if src_kind == "noise":
+                continue
             if db_loaded and self.overlay_db_only:
                 if src_kind not in ("db", "live", "live_cache"):
                     continue
@@ -668,6 +689,8 @@ class CompanionRuntime:
             cover_sources.append(src_by_jp.get(cov.source_jp, "gloss"))
 
         if source == "auto_watch":
+            if frame_change >= 0.45:
+                self.sticky_tracker.clear()
             mon_size = (
                 int(overlay_rect.get("width", 1920)),
                 int(overlay_rect.get("height", 1080)),
@@ -1810,7 +1833,7 @@ def _create_fastapi_app() -> Any:
     fast = FastAPI(
         title="LexiLens API",
         description="Universal Game & Media Active-Recall Companion (Monitor 1 HUD Overlay -> Monitor 2)",
-        version="1.2.2",
+        version="1.2.3",
         lifespan=lifespan,
     )
 

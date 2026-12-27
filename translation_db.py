@@ -290,8 +290,9 @@ def strip_count_suffix(text: str) -> Tuple[str, str]:
 
 
 _EDGE_NOISE_RE = re.compile(
-    r"^[0-9０-９・、。,.!?\-_=+~〜/\\|:;'\"()\[\]{}]+|[0-9０-９・、。,.!?\-_=+~〜/\\|:;'\"()\[\]{}]+$"
+    r"^[0-9０-９・、。,.!?\-_=+~〜/\\|:;'\"()\[\]{}◆◇●○■□▲△▼▽★☆•※►▶→⇒「」『』【】]+|[0-9０-９・、。,.!?\-_=+~〜/\\|:;'\"()\[\]{}◆◇●○■□▲△▼▽★☆•※►▶→⇒「」『』【】]+$"
 )
+_TRIVIAL_SINGLE_KANJI = set("一二三丨｜ノ丶乙十口日")
 
 
 def strip_ocr_edge_noise(text: str) -> str:
@@ -307,6 +308,27 @@ def strip_ocr_edge_noise(text: str) -> str:
     if not cleaned or cleaned == raw or not _JP_CHAR_RE.search(cleaned):
         return ""
     return cleaned
+
+
+def is_valid_hud_db_query(text: str) -> bool:
+    """Reject stray 1-character kana/symbol OCR fragments on HUD elements (e.g. 'あ', 'ー:').
+
+    Allows 1-character CJK kanji buttons (excluding trivial stroke-like glyphs) and any
+    query with 2 or more Japanese characters.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    cleaned = _WS_RE.sub("", raw)
+    cleaned = _BARE_PUNCT_RE.sub("", cleaned)
+    cleaned = _EDGE_NOISE_RE.sub("", cleaned)
+    jp_chars = _JP_CHAR_RE.findall(cleaned)
+    if not jp_chars:
+        return False
+    if len(jp_chars) == 1:
+        ch = jp_chars[0]
+        return ("\u4e00" <= ch <= "\u9fff") and (ch not in _TRIVIAL_SINGLE_KANJI)
+    return True
 
 
 def format_key_prompts(text: str) -> str:
@@ -698,6 +720,8 @@ class TranslationDBManager:
         self._bare_map: Dict[str, Tuple[str, str, Optional[str]]] = {}
         self._bare_sorted_keys: List[str] = []
         self._length_buckets: Dict[int, List[Tuple[str, str, str]]] = {}
+        self._trigram_entries: List[Tuple[str, str, str]] = []
+        self._trigram_index: Dict[str, List[int]] = {}
         self._names_map: Dict[str, str] = {}
         self._lru: "OrderedDict[str, Optional[Dict[str, Any]]]" = OrderedDict()
 
@@ -888,6 +912,19 @@ class TranslationDBManager:
             if len(distinct_en) == 1:
                 bare[bk] = best
 
+        # Build pruned character-trigram index for rescuing icon-corrupted/truncated OCR lines
+        trigram_entries: List[Tuple[str, str, str]] = []
+        trigram_index: Dict[str, List[int]] = {}
+        for bk, (tr_s, tier, _spk) in bare.items():
+            if len(bk) < 4:
+                continue
+            entry_idx = len(trigram_entries)
+            trigram_entries.append((bk, tr_s, tier))
+            for tri in {bk[i : i + 3] for i in range(len(bk) - 2)}:
+                trigram_index.setdefault(tri, []).append(entry_idx)
+        for tri in [k for k, postings in trigram_index.items() if len(postings) > 800]:
+            del trigram_index[tri]
+
         with self._lock:
             self._active_db_path = target
             self._active_db_name = target.name
@@ -899,14 +936,17 @@ class TranslationDBManager:
             self._bare_map = bare
             self._bare_sorted_keys = sorted(bare.keys())
             self._length_buckets = buckets
+            self._trigram_entries = trigram_entries
+            self._trigram_index = trigram_index
             self._names_map = names_map
             self._lru.clear()
 
         _LOG.info(
-            "Loaded translation DB '%s' (%d lines, %d names).",
+            "Loaded translation DB '%s' (%d lines, %d names, %d trigrams).",
             target.name,
             loaded_lines,
             len(names_map),
+            len(trigram_index),
         )
         return self.get_status()
 
@@ -1117,6 +1157,81 @@ class TranslationDBManager:
 
         return None
 
+    def _lookup_trigram_in_db(
+        self,
+        text: str,
+        player_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Rescue icon-prefixed or edge-truncated OCR lines via character-trigram overlap."""
+        if not self._trigram_index:
+            return None
+        tmpl = templatize(text, player_name=player_name)
+        bk = bare_key(tmpl.key)
+        if len(bk) < 5:
+            return None
+
+        unique_tris = list({bk[i : i + 3] for i in range(len(bk) - 2)})
+        active_tris = [t for t in unique_tris if t in self._trigram_index]
+        if not active_tris:
+            return None
+
+        counts: Counter[int] = Counter()
+        for tri in active_tris:
+            for entry_idx in self._trigram_index[tri]:
+                counts[entry_idx] += 1
+
+        min_hits = max(2, len(active_tris) // 3)
+        best_score = 0.0
+        best_rank = -1
+        best_len_diff = 999999
+        best_tr: Optional[str] = None
+
+        for entry_idx, hit_count in counts.most_common(40):
+            if hit_count < min_hits:
+                break
+            cand_bk, tr_s, tier = self._trigram_entries[entry_idx]
+            sm = difflib.SequenceMatcher(None, bk, cand_bk)
+            full_ratio = sm.ratio()
+            longest = sm.find_longest_match(0, len(bk), 0, len(cand_bk)).size
+            matched = sum(block.size for block in sm.get_matching_blocks())
+            shorter = min(len(bk), len(cand_bk))
+            longer = max(len(bk), len(cand_bk))
+
+            score = 0.0
+            if full_ratio >= 0.72:
+                score = full_ratio
+            elif (
+                longest >= 5
+                and shorter > 0
+                and (matched / shorter) >= 0.72
+                and (longest / shorter) >= 0.55
+                and longer <= shorter * 2.2
+            ):
+                score = 0.68 + 0.30 * (matched / shorter) - 0.04 * ((longer - shorter) / max(1, longer))
+
+            if score <= 0.0:
+                continue
+            tier_rank = _TIER_RANK.get(tier, 0)
+            len_diff = abs(len(cand_bk) - len(bk))
+            if (
+                score > best_score + 1e-6
+                or (abs(score - best_score) <= 1e-6 and tier_rank > best_rank)
+                or (abs(score - best_score) <= 1e-6 and tier_rank == best_rank and len_diff < best_len_diff)
+            ):
+                best_score = score
+                best_rank = tier_rank
+                best_len_diff = len_diff
+                best_tr = tr_s
+
+        if best_tr is None:
+            return None
+        return {
+            "translation": format_key_prompts(fill_template(best_tr, tmpl)),
+            "match_kind": "trigram",
+            "score": round(best_score, 3),
+            "source": "db",
+        }
+
     def lookup(self, text: str, player_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Look up a Japanese OCR line in the active translation DB or live cache."""
         raw = (text or "").strip()
@@ -1130,6 +1245,7 @@ class TranslationDBManager:
                 return self._lru[cache_key]
 
             result: Optional[Dict[str, Any]] = None
+            trimmed = ""
             if self._exact_map or self._literal_map:
                 result = self._lookup_single_in_db(raw, player_name=player_name)
                 if result is None:
@@ -1161,6 +1277,8 @@ class TranslationDBManager:
                                         "translation": f"{tb_hit['translation']}{t_suffix}",
                                         "match_kind": f"{tb_hit['match_kind']}+count+trimmed",
                                     }
+                if result is None:
+                    result = self._lookup_trigram_in_db(trimmed or raw, player_name=player_name)
 
             if result is None and self._live_cache_map:
                 lk = normalize_key(raw)
