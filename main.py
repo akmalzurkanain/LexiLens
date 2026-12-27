@@ -41,6 +41,7 @@ except (ImportError, OSError):
     HAS_FASTAPI = False
 
 from game_profiles import (
+    GAME_PRESETS,
     compute_dialogue_capture_region,
     filter_and_group_regions,
     get_preset,
@@ -216,6 +217,7 @@ class CompanionRuntime:
         self.selected_window_process: str = ""
         self.pause_on_unfocused: bool = True
         self.recent_live_lines: List[Dict[str, Any]] = []
+        self._last_logged_windows_sig: str = ""
         self._load_hud_settings()
 
         self._kakasi = pykakasi.kakasi()
@@ -290,7 +292,7 @@ class CompanionRuntime:
     def resolve_window_state(self, windows: Optional[List[Any]] = None) -> Dict[str, Any]:
         open_wins = list_open_windows() if windows is None else windows
         preset = get_preset(self.hud_game_preset)
-        return resolve_target_window(
+        target = resolve_target_window(
             mode=self.window_mode,
             preset=preset,
             windows=open_wins,
@@ -298,7 +300,24 @@ class CompanionRuntime:
             manual_process=self.selected_window_process,
             manual_title=self.selected_window_title,
             pause_on_unfocused=self.pause_on_unfocused,
+            all_presets=GAME_PRESETS,
         )
+        matched_pid = target.get("matched_preset_id")
+        if (
+            self.window_mode == "auto"
+            and target.get("auto_detected")
+            and matched_pid
+            and matched_pid != "generic"
+            and self.hud_game_preset == "generic"
+        ):
+            self.hud_game_preset = str(matched_pid)
+            self._save_hud_settings()
+            _LOG.info(
+                "Smart Auto-Detect matched '%s' -> activated preset '%s'.",
+                target.get("label"),
+                self.hud_game_preset,
+            )
+        return target
 
     def _resolve_auto_watch_region(self) -> Any:
         target = self.resolve_window_state()
@@ -684,6 +703,17 @@ class CompanionRuntime:
     def handle_list_windows(self) -> Dict[str, Any]:
         open_wins = list_open_windows()
         target = self.resolve_window_state(windows=open_wins)
+        win_sig = "|".join(f"{w.process_name}:{w.title}:{w.width}x{w.height}" for w in open_wins[:8])
+        if win_sig != self._last_logged_windows_sig:
+            self._last_logged_windows_sig = win_sig
+            if open_wins:
+                _LOG.info(
+                    "Detected %d window(s) [target=%s/%s]: %s",
+                    len(open_wins),
+                    target.get("mode"),
+                    target.get("status"),
+                    ", ".join(f"{w.process_name or '?'}('{w.title[:24]}',{w.width}x{w.height})" for w in open_wins[:5]),
+                )
         return {
             "windows": [w.to_dict() for w in open_wins],
             "target": target,

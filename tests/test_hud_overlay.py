@@ -476,3 +476,115 @@ def test_v12_ui_separation_and_window_endpoints(hud_client: TestClient) -> None:
     assert stop.status_code == 200
     assert stop.json()["overlay"]["enabled"] is False
 
+
+def test_smart_autodetect_works_even_from_generic_preset() -> None:
+    from game_profiles import GAME_PRESETS, get_preset
+    from window_tracker import WindowInfo, resolve_target_window
+
+    azur = WindowInfo(
+        hwnd=303,
+        title="AzurPromiliaJP",
+        process_name="AzurPromiliaJP.exe",
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+        is_foreground=True,
+    )
+    res = resolve_target_window(
+        "auto",
+        get_preset("generic"),
+        [azur],
+        all_presets=GAME_PRESETS,
+    )
+    assert res["auto_detected"] is True
+    assert res["matched_preset_id"] == "azur-promilia"
+    assert res["status"] == "matched"
+    assert "[Auto-Detected]" in res["label"]
+
+    # Variant exe name without exact match still caught by process_patterns
+    azur_alt = WindowInfo(
+        hwnd=404,
+        title="Game",
+        process_name="PromiliaClient.exe",
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+        is_foreground=True,
+    )
+    res_alt = resolve_target_window(
+        "auto",
+        get_preset("generic"),
+        [azur_alt],
+        all_presets=GAME_PRESETS,
+    )
+    assert res_alt["auto_detected"] is True
+    assert res_alt["matched_preset_id"] == "azur-promilia"
+
+
+def test_winrt_horizontal_word_clustering_splits_hud_buttons_keeps_dialogue() -> None:
+    from ocr_engine import split_ocr_words_into_clusters
+
+    hud_words = [
+        {"text": "ショップ", "x": 100, "y": 40, "w": 84, "h": 24},
+        {"text": "キボ", "x": 300, "y": 40, "w": 42, "h": 24},
+        {"text": "図鑑", "x": 344, "y": 40, "w": 44, "h": 24},
+        {"text": "農園から出る", "x": 520, "y": 40, "w": 120, "h": 24},
+    ]
+    hud_clusters = split_ocr_words_into_clusters(hud_words)
+    assert [c["text"] for c in hud_clusters] == ["ショップ", "キボ図鑑", "農園から出る"]
+    assert hud_clusters[0]["x"] == 100
+    assert hud_clusters[1]["x"] == 300
+    assert hud_clusters[2]["x"] == 520
+
+    dlg_words = [
+        {"text": "今日", "x": 760, "y": 880, "w": 52, "h": 28},
+        {"text": "も", "x": 815, "y": 880, "w": 24, "h": 28},
+        {"text": "いい", "x": 842, "y": 880, "w": 48, "h": 28},
+        {"text": "天気", "x": 894, "y": 880, "w": 52, "h": 28},
+    ]
+    dlg_clusters = split_ocr_words_into_clusters(dlg_words)
+    assert len(dlg_clusters) == 1
+    assert dlg_clusters[0]["text"] == "今日もいい天気"
+
+
+def test_azur_menu_buttons_not_merged_into_dialogue_and_digit_noise_dropped() -> None:
+    from ocr_engine import is_genuine_japanese_line
+
+    assert is_genuine_japanese_line("タ0000000,000") is False
+    assert is_genuine_japanese_line("キボを呼び戻す") is True
+
+    menu_regions = [
+        {"id": 0, "text": "作業台", "box": [420, 880, 90, 32], "norm_box": {"x": 0.22, "y": 0.815, "w": 0.047, "h": 0.03}},
+        {"id": 1, "text": "生産", "box": [680, 880, 70, 32], "norm_box": {"x": 0.35, "y": 0.815, "w": 0.036, "h": 0.03}},
+        {"id": 2, "text": "装飾", "box": [940, 880, 70, 32], "norm_box": {"x": 0.49, "y": 0.815, "w": 0.036, "h": 0.03}},
+        {"id": 3, "text": "冒険", "box": [1200, 880, 70, 32], "norm_box": {"x": 0.625, "y": 0.815, "w": 0.036, "h": 0.03}},
+    ]
+    grouped = filter_and_group_regions(menu_regions, preset_id="azur-promilia", scan_mode="all")
+    assert len(grouped) == 4
+    assert all(r["kind"] == "hud" for r in grouped)
+    assert [r["text"] for r in grouped] == ["作業台", "生産", "装飾", "冒険"]
+
+
+def test_overlay_covers_align_to_window_rect() -> None:
+    win_rect = {"left": 120, "top": 80, "width": 1600, "height": 900, "index": 1}
+    covers = build_overlay_covers(
+        blocks=[
+            {
+                "sentence": "編成",
+                "display_translation": "Party",
+                "kind": "hud",
+                "align": "left",
+                "box": [100, 200, 80, 28],
+            }
+        ],
+        capture_region=win_rect,
+        monitor=win_rect,
+        font_scale=1.0,
+    )
+    assert len(covers) == 1
+    assert 85 <= covers[0].x <= 105
+    assert 190 <= covers[0].y <= 205
+
+

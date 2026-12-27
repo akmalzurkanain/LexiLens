@@ -210,11 +210,14 @@ def match_preset_window(
     windows: List[WindowInfo],
     preset: Dict[str, Any],
 ) -> Optional[WindowInfo]:
-    """Find the best open window matching a game preset's process names or title patterns."""
+    """Find the best open window matching a game preset's process names/patterns or title patterns."""
     if not windows or not preset:
         return None
 
     proc_names = {str(p).strip().lower() for p in (preset.get("process_names") or []) if p}
+    proc_pats = [
+        re.compile(str(p), re.I) for p in (preset.get("process_patterns") or []) if p
+    ]
     title_pats = [
         re.compile(str(p), re.I) for p in (preset.get("title_patterns") or []) if p
     ]
@@ -231,6 +234,14 @@ def match_preset_window(
         if best is not None:
             return best
 
+    if proc_pats:
+        ppat_hits = [
+            w for w in windows if any(pat.search(w.process_name or "") for pat in proc_pats)
+        ]
+        best = _pick_best(ppat_hits)
+        if best is not None:
+            return best
+
     if title_pats:
         title_hits = [
             w for w in windows if any(pat.search(w.title or "") for pat in title_pats)
@@ -242,6 +253,30 @@ def match_preset_window(
     return None
 
 
+def match_any_preset_window(
+    windows: List[WindowInfo],
+    presets: Dict[str, Dict[str, Any]],
+    preferred_preset_id: str = "generic",
+) -> tuple[Optional[WindowInfo], Optional[str]]:
+    """Try preferred preset first, then scan all other presets with window match rules."""
+    if not windows or not presets:
+        return None, None
+
+    if preferred_preset_id and preferred_preset_id in presets:
+        hit = match_preset_window(windows, presets[preferred_preset_id])
+        if hit is not None:
+            return hit, preferred_preset_id
+
+    for pid, pdata in presets.items():
+        if pid == preferred_preset_id:
+            continue
+        hit = match_preset_window(windows, pdata)
+        if hit is not None:
+            return hit, pid
+
+    return None, None
+
+
 def resolve_target_window(
     mode: str,
     preset: Dict[str, Any],
@@ -250,6 +285,7 @@ def resolve_target_window(
     manual_process: str = "",
     manual_title: str = "",
     pause_on_unfocused: bool = True,
+    all_presets: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Resolve the active capture target for Smart Auto-Detect, Manual, or Monitor mode."""
     norm_mode = (mode or "auto").strip().lower()
@@ -259,11 +295,13 @@ def resolve_target_window(
             "status": "monitor",
             "active": True,
             "auto_detected": False,
+            "matched_preset_id": None,
             "window": None,
             "label": "Entire Monitor 1",
         }
 
-    preset_name = str(preset.get("display_name") or preset.get("id") or "Game")
+    preset_id = str(preset.get("id") or "generic")
+    preset_name = str(preset.get("display_name") or preset_id)
 
     if norm_mode == "manual":
         chosen: Optional[WindowInfo] = None
@@ -289,6 +327,7 @@ def resolve_target_window(
                 "status": "waiting",
                 "active": False,
                 "auto_detected": False,
+                "matched_preset_id": None,
                 "window": None,
                 "label": f"Waiting for {missing_name}…",
             }
@@ -300,20 +339,30 @@ def resolve_target_window(
             "status": "matched" if active else "background",
             "active": active,
             "auto_detected": False,
+            "matched_preset_id": None,
             "window": chosen.to_dict(),
             "label": chosen.display_label("Manual"),
         }
 
-    # Default: Smart Auto-Detect
-    matched = match_preset_window(windows, preset)
+    # Default: Smart Auto-Detect (searches active preset first, then all known presets)
+    presets_map = all_presets if all_presets else {preset_id: preset}
+    matched, matched_pid = match_any_preset_window(
+        windows, presets_map, preferred_preset_id=preset_id
+    )
     if matched is None:
+        wait_label = (
+            "Waiting for supported game (e.g. Azur Promilia) — or pick a window"
+            if preset_id == "generic"
+            else f"Waiting for {preset_name}…"
+        )
         return {
             "mode": "auto",
             "status": "waiting",
             "active": False,
             "auto_detected": False,
+            "matched_preset_id": None,
             "window": None,
-            "label": f"Waiting for {preset_name}…",
+            "label": wait_label,
         }
 
     focused = matched.is_foreground and not matched.is_minimized
@@ -323,6 +372,7 @@ def resolve_target_window(
         "status": "matched" if active else "background",
         "active": active,
         "auto_detected": True,
+        "matched_preset_id": matched_pid,
         "window": matched.to_dict(),
         "label": matched.display_label("Auto-Detected"),
     }

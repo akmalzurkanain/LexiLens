@@ -131,7 +131,7 @@ def estimate_cover_box(
         nx = max(8, min(mon_w - target_w - 8, int(round(cx - target_w / 2.0))))
         nw = min(target_w, mon_w - nx - 8)
     else:
-        max_w = int(mon_w * 0.38)
+        max_w = int(mon_w * 0.28)
         target_w = max(w, 96, min(max_w, desired_text_w))
         if align == "right":
             right_edge = min(mon_w - 8, x + w)
@@ -163,21 +163,23 @@ def resolve_cover_overlaps(
     mon_w: int,
     mon_h: int,
     gap: int = 6,
+    max_nudge: int = 56,
 ) -> List[OverlayCover]:
-    """Nudge colliding boxes vertically so English labels never stack on top of each other."""
+    """Nudge colliding boxes vertically so English labels never stack far from their source text."""
     if len(covers) <= 1:
         return covers
 
     ordered = sorted(covers, key=lambda c: (c.y, c.x))
     placed: List[OverlayCover] = []
     for cur in ordered:
+        orig_y = cur.y
         for prev in placed:
             horiz_overlap = min(cur.x + cur.w, prev.x + prev.w) - max(cur.x, prev.x)
             if horiz_overlap <= 4:
                 continue
             prev_bottom = prev.y + prev.h
             if cur.y < prev_bottom + gap and prev.y < cur.y + cur.h + gap:
-                new_y = prev_bottom + gap
+                new_y = min(orig_y + max_nudge, prev_bottom + gap)
                 if new_y + cur.h <= mon_h - 4:
                     cur.y = new_y
                 else:
@@ -368,6 +370,10 @@ class OverlayHUDManager:
     def get_covers(self) -> List[Dict[str, Any]]:
         with self._lock:
             return [c.to_dict() for c in self._covers]
+
+    def get_monitor(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._monitor)
 
     def stop(self) -> None:
         with self._lock:
@@ -563,12 +569,12 @@ class OverlayHUDManager:
 
                         pad_x = 10 if style == "dark_box" else 2
                         pad_y = 6 if style == "dark_box" else 2
-                        draw_x = cov.x
-                        draw_y = cov.y
-                        draw_w = cov.w
-                        draw_h = cov.h
-                        inner_w = max(32, draw_w - pad_x * 2)
-                        max_box_h = max(draw_h, int(rc.bottom) - draw_y - 8)
+                        draw_x = max(0, min(max(0, int(rc.right) - 32), cov.x))
+                        draw_y = max(0, min(max(0, int(rc.bottom) - 20), cov.y))
+                        draw_w = max(32, min(int(rc.right) - draw_x, cov.w))
+                        draw_h = max(20, min(int(rc.bottom) - draw_y, cov.h))
+                        inner_w = max(24, draw_w - pad_x * 2)
+                        max_box_h = max(draw_h, int(rc.bottom) - draw_y - 4)
 
                         # Measure text with DT_CALCRECT; expand height or step font down to 12px
                         hfont = None

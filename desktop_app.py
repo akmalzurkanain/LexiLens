@@ -77,6 +77,13 @@ def main() -> None:
     if str(base_dir) not in sys.path:
         sys.path.insert(0, str(base_dir))
 
+    try:
+        from screen_capture import enable_windows_dpi_awareness
+
+        enable_windows_dpi_awareness()
+    except Exception:
+        pass
+
     import main as lexilens_server
 
     port = _find_available_port(DEFAULT_PORT)

@@ -21,6 +21,7 @@ GAME_PRESETS: Dict[str, Dict[str, Any]] = {
         "game_slug": "generic",
         "database_index_url": "",
         "process_names": [],
+        "process_patterns": [],
         "title_patterns": [],
         "aspect": 16 / 9,
         "regions": {},
@@ -32,8 +33,14 @@ GAME_PRESETS: Dict[str, Dict[str, Any]] = {
         "display_name": "Azur Promilia (JP)",
         "game_slug": "azur-promilia",
         "database_index_url": AZUR_PROMILIA_DRIVE_INDEX,
-        "process_names": ["AzurPromiliaJP.exe", "アズールプロミリア.exe"],
-        "title_patterns": [r"Azur\s*Promilia", r"アズールプロミリア"],
+        "process_names": [
+            "AzurPromiliaJP.exe",
+            "AzurPromilia.exe",
+            "AzurPromilia_JP.exe",
+            "アズールプロミリア.exe",
+        ],
+        "process_patterns": [r"azur\s*promilia", r"promilia", r"アズールプロミリア"],
+        "title_patterns": [r"azur\s*promilia", r"promilia", r"アズールプロミリア"],
         "aspect": 16 / 9,
         "regions": {
             "dialogue_band": {"x": 0.14, "y": 0.675, "w": 0.72, "h": 0.305},
@@ -280,19 +287,25 @@ def filter_and_group_regions(
         cy = snb["y"] + snb["h"] / 2.0
         text = str(reg.get("text") or "").strip()
 
+        has_dlg_punct = any(p in text for p in ("。", "！", "？", "…", "、"))
         is_centered_short = (
             len(text) <= 16
             and 0.30 <= cx <= 0.70
-            and not any(p in text for p in ("。", "！", "？", "…", "、"))
+            and not has_dlg_punct
         )
         in_spk_band = _in_rect(cx, cy, speaker_npc_rect, pad=0.015) or _in_rect(
             cx, cy, speaker_rect, pad=0.015
         )
         in_dlg_band = _in_rect(cx, cy, dialogue_rect, pad=0.02)
+        looks_like_dialogue = (
+            scan_mode == "dialogue"
+            or len(text) >= 10
+            or has_dlg_punct
+        )
 
         if is_centered_short and in_spk_band:
             speaker_candidates.append((reg, snb))
-        elif in_dlg_band and 0.20 <= cx <= 0.80:
+        elif in_dlg_band and 0.18 <= cx <= 0.82 and looks_like_dialogue:
             dialogue_rows.append((reg, snb))
         else:
             item = dict(reg)
@@ -315,12 +328,42 @@ def filter_and_group_regions(
         else:
             dialogue_rows.extend(speaker_candidates)
     elif speaker_candidates and not dialogue_rows:
-        # Standalone short centered text in dialogue area is just a 1-line dialogue row
-        dialogue_rows.extend(speaker_candidates)
+        # Short centered labels without dialogue below them are usually HUD/menu buttons
+        if scan_mode == "dialogue":
+            dialogue_rows.extend(speaker_candidates)
+        else:
+            for spk_reg, spk_snb in speaker_candidates:
+                cx = spk_snb["x"] + spk_snb["w"] / 2.0
+                cy = spk_snb["y"] + spk_snb["h"] / 2.0
+                item = dict(spk_reg)
+                item["kind"] = "hud"
+                item["align"] = _guess_alignment(cx, preset_id, cy)
+                hud_items.append(item)
 
     if dialogue_rows:
+        # Only merge stacked dialogue lines that sit close vertically (never side-by-side buttons)
         dialogue_rows.sort(key=lambda pair: (round(pair[1]["y"] / 0.025), pair[1]["x"]))
-        regs_only = [p[0] for p in dialogue_rows]
+        groups: List[List[Tuple[Dict[str, Any], Dict[str, float]]]] = []
+        for pair in dialogue_rows:
+            reg, snb = pair
+            if not groups:
+                groups.append([pair])
+                continue
+            prev_group = groups[-1]
+            prev_y = max(p[1]["y"] + p[1]["h"] for p in prev_group)
+            same_row = abs(snb["y"] - prev_group[-1][1]["y"]) < 0.022
+            prev_x_end = prev_group[-1][1]["x"] + prev_group[-1][1]["w"]
+            horiz_gap = snb["x"] - prev_x_end
+            row_gap = snb["y"] - prev_y
+            if (same_row and horiz_gap > 0.12) or (not same_row and row_gap > 0.065):
+                groups.append([pair])
+            else:
+                prev_group.append(pair)
+
+        # Pick largest/lowest group as primary dialogue, keep any other separated items as HUD
+        groups.sort(key=lambda g: (sum(len(str(p[0].get("text") or "")) for p in g), g[0][1]["y"]), reverse=True)
+        main_grp = groups[0]
+        regs_only = [p[0] for p in main_grp]
         union_box, union_norm = _union_boxes(regs_only)
         merged_text = "".join(str(r.get("text") or "").strip() for r in regs_only)
         entry: Dict[str, Any] = {
@@ -335,6 +378,15 @@ def filter_and_group_regions(
         if speaker_text:
             entry["speaker"] = speaker_text
         result.append(entry)
+
+        for extra_grp in groups[1:]:
+            for er, esnb in extra_grp:
+                ecx = esnb["x"] + esnb["w"] / 2.0
+                ecy = esnb["y"] + esnb["h"] / 2.0
+                item = dict(er)
+                item["kind"] = "hud"
+                item["align"] = _guess_alignment(ecx, preset_id, ecy)
+                hud_items.append(item)
 
     for item in hud_items:
         item["id"] = len(result)

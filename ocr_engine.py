@@ -271,10 +271,11 @@ _NOISE_SINGLE_CHARS = set("一二三丨｜ノ丶乙十口日トナニハヘメ�
 
 _URL_NOISE_RE = re.compile(r"https?://|www\.|\.com/|\.org/|\.net/|127\.0\.0\.1|localhost:", re.I)
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+_DIGIT_CHAR_RE = re.compile(r"[0-9０-９]")
 
 
 def is_genuine_japanese_line(text: str) -> bool:
-    """Return True if text contains genuine Japanese rather than English/URLs with stray kanji."""
+    """Return True if text contains genuine Japanese rather than English/URLs/numbers with stray kanji."""
     clean = re.sub(r"\s+", "", str(text or "").strip())
     if not clean:
         return False
@@ -284,11 +285,82 @@ def is_genuine_japanese_line(text: str) -> bool:
     if jp_count == 0:
         return False
     latin_count = len(_LATIN_CHAR_RE.findall(clean))
+    digit_count = len(_DIGIT_CHAR_RE.findall(clean))
     if jp_count == 1 and latin_count > 0:
+        return False
+    if digit_count >= 4 and jp_count <= 2:
         return False
     if latin_count >= 4 and (jp_count / (jp_count + latin_count)) < 0.35:
         return False
     return True
+
+
+def split_ocr_words_into_clusters(
+    words: List[Dict[str, Any]],
+    min_gap_px: int = 36,
+    gap_height_mult: float = 1.8,
+) -> List[Dict[str, Any]]:
+    """Split a WinRT OCR line's words into separate horizontal clusters when separated by wide HUD gaps.
+
+    Keeps continuous Japanese dialogue together (tight gaps ~0-14px) while splitting
+    separate menu/HUD buttons (e.g. 'ショップ   キボ図鑑   農園から出る') into individual boxes.
+    """
+    valid = [
+        {
+            "text": str(w.get("text") or ""),
+            "x": int(w.get("x", 0)),
+            "y": int(w.get("y", 0)),
+            "w": max(1, int(w.get("w", 1))),
+            "h": max(1, int(w.get("h", 1))),
+        }
+        for w in (words or [])
+        if str(w.get("text") or "").strip()
+    ]
+    if not valid:
+        return []
+
+    valid.sort(key=lambda w: w["x"])
+    clusters: List[Dict[str, Any]] = []
+    cur_words = [valid[0]]
+    cur_min_x = valid[0]["x"]
+    cur_min_y = valid[0]["y"]
+    cur_max_x = valid[0]["x"] + valid[0]["w"]
+    cur_max_y = valid[0]["y"] + valid[0]["h"]
+    cur_h_sum = valid[0]["h"]
+
+    def _flush() -> None:
+        txt = "".join(w["text"] for w in cur_words)
+        clusters.append(
+            {
+                "text": txt,
+                "x": cur_min_x,
+                "y": cur_min_y,
+                "w": max(1, cur_max_x - cur_min_x),
+                "h": max(1, cur_max_y - cur_min_y),
+            }
+        )
+
+    for w in valid[1:]:
+        avg_h = cur_h_sum / max(1, len(cur_words))
+        gap_thr = max(float(min_gap_px), avg_h * gap_height_mult)
+        if (w["x"] - cur_max_x) > gap_thr:
+            _flush()
+            cur_words = [w]
+            cur_min_x = w["x"]
+            cur_min_y = w["y"]
+            cur_max_x = w["x"] + w["w"]
+            cur_max_y = w["y"] + w["h"]
+            cur_h_sum = w["h"]
+        else:
+            cur_words.append(w)
+            cur_min_x = min(cur_min_x, w["x"])
+            cur_min_y = min(cur_min_y, w["y"])
+            cur_max_x = max(cur_max_x, w["x"] + w["w"])
+            cur_max_y = max(cur_max_y, w["y"] + w["h"])
+            cur_h_sum += w["h"]
+
+    _flush()
+    return clusters
 
 
 def _filter_noisy_ocr_regions(regions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -787,20 +859,43 @@ try {
     $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
     $lines = @()
     foreach ($line in $result.Lines) {
-        $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
-        foreach ($w in $line.Words) {
+        $sortedWords = @($line.Words | Sort-Object { $_.BoundingRect.X })
+        if ($sortedWords.Count -eq 0) { continue }
+        $cText = ''
+        $cMinX = 999999; $cMinY = 999999; $cMaxX = 0; $cMaxY = 0; $cHSum = 0; $cCnt = 0
+        foreach ($w in $sortedWords) {
             $r = $w.BoundingRect
-            if ($r.X -lt $minX) { $minX = $r.X }
-            if ($r.Y -lt $minY) { $minY = $r.Y }
-            if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
-            if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+            if ($cCnt -gt 0) {
+                $avgH = $cHSum / $cCnt
+                $gapThr = [Math]::Max(36, $avgH * 1.8)
+                if (($r.X - $cMaxX) -gt $gapThr) {
+                    $lines += @{
+                        text = $cText
+                        x = [int]$cMinX
+                        y = [int]$cMinY
+                        w = [int]([Math]::Max(1, $cMaxX - $cMinX))
+                        h = [int]([Math]::Max(1, $cMaxY - $cMinY))
+                    }
+                    $cText = ''
+                    $cMinX = 999999; $cMinY = 999999; $cMaxX = 0; $cMaxY = 0; $cHSum = 0; $cCnt = 0
+                }
+            }
+            $cText += $w.Text
+            if ($r.X -lt $cMinX) { $cMinX = $r.X }
+            if ($r.Y -lt $cMinY) { $cMinY = $r.Y }
+            if (($r.X + $r.Width) -gt $cMaxX) { $cMaxX = $r.X + $r.Width }
+            if (($r.Y + $r.Height) -gt $cMaxY) { $cMaxY = $r.Y + $r.Height }
+            $cHSum += $r.Height
+            $cCnt += 1
         }
-        $lines += @{
-            text = $line.Text
-            x = [int]$minX
-            y = [int]$minY
-            w = [int]([Math]::Max(1, $maxX - $minX))
-            h = [int]([Math]::Max(1, $maxY - $minY))
+        if ($cCnt -gt 0) {
+            $lines += @{
+                text = $cText
+                x = [int]$cMinX
+                y = [int]$cMinY
+                w = [int]([Math]::Max(1, $cMaxX - $cMinX))
+                h = [int]([Math]::Max(1, $cMaxY - $cMinY))
+            }
         }
     }
     $stream.Dispose()
