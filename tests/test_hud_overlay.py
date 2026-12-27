@@ -588,3 +588,208 @@ def test_overlay_covers_align_to_window_rect() -> None:
     assert 190 <= covers[0].y <= 205
 
 
+def test_edge_noise_trimming_improves_db_hit_rate(tmp_path: Path) -> None:
+    from translation_db import strip_ocr_edge_noise
+
+    assert strip_ocr_edge_noise("9芽吹の谷へ移動-") == "芽吹の谷へ移動"
+    assert strip_ocr_edge_noise("ショップ.") == "ショップ"
+    assert strip_ocr_edge_noise("12345") == ""
+
+    db_path = tmp_path / "edge.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (
+                source TEXT PRIMARY KEY,
+                translation TEXT NOT NULL,
+                type TEXT,
+                notes TEXT
+            );
+            """
+        )
+        conn.execute("INSERT INTO meta VALUES ('game', 'azur-promilia')")
+        conn.executemany(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("芽吹の谷へ移動", "芽吹の谷へ移動", None, "hud", 0, "Travel to Sprout Valley", "reviewed", "batch"),
+                ("ショップ", "ショップ", None, "hud", 0, "Shop", "human", "batch"),
+            ],
+        )
+        conn.commit()
+
+    mgr = TranslationDBManager(data_dir=tmp_path / "dbs", config_path=tmp_path / "tr.json")
+    mgr.load_active_db(db_path)
+
+    hit_quest = mgr.lookup("9芽吹の谷へ移動-")
+    assert hit_quest is not None
+    assert hit_quest["translation"] == "Travel to Sprout Valley"
+    assert "trimmed" in hit_quest["match_kind"]
+
+    hit_shop = mgr.lookup("ショップ.")
+    assert hit_shop is not None
+    assert hit_shop["translation"] == "Shop"
+    assert hit_shop["match_kind"] in ("bare", "exact+trimmed") or "trimmed" in hit_shop["match_kind"]
+
+
+def test_sticky_cover_tracker_protects_db_cover_and_expires_on_change() -> None:
+    from overlay_hud import OverlayCover
+    from overlay_stability import StickyCoverTracker
+
+    w, h = 64, 36
+    # Draw a high-contrast text-like stripe inside box (x=0.1..0.4, y=0.2..0.4)
+    buf_same = bytearray([40, 40, 40] * (w * h))
+    for r in range(8, 13):
+        for c in range(8, 24):
+            off = (r * w + c) * 3
+            if (c + r) % 2 == 0:
+                buf_same[off : off + 3] = b"\xf0\xf0\xf0"
+    img_a = SimpleRGBImage((w, h), bytes(buf_same))
+
+    # Slight uniform brightness shift only — contrast-normalized patch should stay alive
+    buf_bright = bytearray([min(255, b + 15) for b in buf_same])
+    img_a_bright = SimpleRGBImage((w, h), bytes(buf_bright))
+
+    # Sharply different pattern inside the patch — sticky cover must expire
+    buf_diff = bytearray([40, 40, 40] * (w * h))
+    for r in range(8, 13):
+        for c in range(8, 24):
+            off = (r * w + c) * 3
+            if r < 10:
+                buf_diff[off : off + 3] = b"\xff\xff\xff"
+            else:
+                buf_diff[off : off + 3] = b"\x00\x00\x00"
+    img_b = SimpleRGBImage((w, h), bytes(buf_diff))
+
+    tracker = StickyCoverTracker(diff_threshold=0.22, max_age_sec=45.0)
+    db_cov = OverlayCover(
+        x=192, y=216, w=576, h=144, text="Shop", source_jp="ショップ",
+        kind="hud", align="left", speaker="",
+        norm_x=0.1, norm_y=0.2, norm_w=0.3, norm_h=0.2,
+    )
+    gloss_cov = OverlayCover(
+        x=192, y=216, w=576, h=144, text="shoppe rough", source_jp="ショップ.",
+        kind="hud", align="left", speaker="",
+        norm_x=0.1, norm_y=0.2, norm_w=0.3, norm_h=0.2,
+    )
+
+    merged1, kept1 = tracker.merge_with_new(img_a, [db_cov], ["db"], now=10.0)
+    assert kept1 == 0
+    assert len(merged1) == 1 and merged1[0].text == "Shop"
+
+    # Overlapping lower-priority gloss cover on unchanged patch -> DB cover stays locked
+    merged2, kept2 = tracker.merge_with_new(img_a_bright, [gloss_cov], ["gloss"], now=12.0)
+    assert kept2 == 1
+    assert len(merged2) == 1 and merged2[0].text == "Shop"
+
+    # Changed patch pixels -> old DB cover expires and new cover replaces it
+    merged3, kept3 = tracker.merge_with_new(img_b, [gloss_cov], ["gloss"], now=14.0)
+    assert kept3 == 0
+    assert len(merged3) == 1 and merged3[0].text == "shoppe rough"
+
+
+def test_menu_recall_cache_restores_menu_without_ocr() -> None:
+    from overlay_hud import OverlayCover
+    from overlay_stability import MenuRecallCache
+
+    w, h = 64, 36
+    buf_menu = bytearray([30, 30, 30] * (w * h))
+    for r in range(6, 28, 6):
+        for c in range(8, 56):
+            off = (r * w + c) * 3
+            buf_menu[off : off + 3] = b"\xd0\xd0\xd0"
+    img_menu = SimpleRGBImage((w, h), bytes(buf_menu))
+
+    # Tiny 1-pixel change -> should recall
+    buf_near = bytearray(buf_menu)
+    buf_near[0:3] = b"\xff\xff\xff"
+    img_near = SimpleRGBImage((w, h), bytes(buf_near))
+
+    # Completely different frame -> should miss
+    img_other = SimpleRGBImage((w, h), bytes([220, 220, 220] * (w * h)))
+
+    cache = MenuRecallCache(max_entries=8, grid_w=32, grid_h=18)
+    covers = [
+        OverlayCover(x=100, y=100, w=200, h=40, text="Shop", source_jp="ショップ", norm_x=0.05, norm_y=0.09, norm_w=0.1, norm_h=0.04),
+        OverlayCover(x=100, y=160, w=200, h=40, text="Bag", source_jp="バッグ", norm_x=0.05, norm_y=0.15, norm_w=0.1, norm_h=0.04),
+        OverlayCover(x=100, y=220, w=200, h=40, text="Party", source_jp="編成", norm_x=0.05, norm_y=0.20, norm_w=0.1, norm_h=0.04),
+    ]
+    blocks = [
+        {"sentence": "ショップ", "display_translation": "Shop", "translation_source": "db"},
+        {"sentence": "バッグ", "display_translation": "Bag", "translation_source": "db"},
+        {"sentence": "編成", "display_translation": "Party", "translation_source": "db"},
+    ]
+
+    # Too few verified blocks (<3) must not be remembered
+    assert cache.remember(img_menu, covers[:2], blocks[:2], 0, {"sentence": "ショップ"}) is False
+    assert cache.count() == 0
+
+    # >=3 verified blocks remembered and recalled
+    assert cache.remember(img_menu, covers, blocks, 0, {"sentence": "ショップ"}) is True
+    assert cache.count() == 1
+
+    recalled = cache.recall(img_near)
+    assert recalled is not None
+    assert len(recalled["covers"]) == 3
+    assert [c.text for c in recalled["covers"]] == ["Shop", "Bag", "Party"]
+
+    assert cache.recall(img_other) is None
+
+
+def test_overlay_db_only_hides_gloss_on_overlay_keeps_companion_blocks(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_bytes = _make_sample_sqlite(tmp_path / "db_only.sqlite")
+    up = hud_client.post(
+        "/api/hud/db/upload",
+        files={"file": ("azur-promilia.en.test.sqlite", db_bytes, "application/octet-stream")},
+    )
+    assert up.status_code == 200
+
+    # Confirm /api/hud/status exposes v1.2.2 stability telemetry fields
+    st_json = hud_client.get("/api/hud/status").json()
+    assert st_json["overlay_db_only"] is True
+    assert "sticky_cover_count" in st_json
+    assert "menu_recall_count" in st_json
+    assert "recall_hits" in st_json
+
+    fake_img = SimpleRGBImage((64, 36), bytes([50, 50, 50] * (64 * 36)))
+    fake_regions = [
+        {"id": 0, "text": "おはよう！", "box": [10, 10, 20, 8], "norm_box": {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.06}},
+        {"id": 1, "text": "未知の文章です", "box": [10, 22, 20, 8], "norm_box": {"x": 0.1, "y": 0.5, "w": 0.3, "h": 0.06}},
+    ]
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {"language": "ja", "text": "", "regions": fake_regions, "region_count": 2, "engine": "mock", "processing_ms": 1.0, "warning": None},
+    )
+    monkeypatch.setattr(main.runtime, "overlay_db_only", True)
+    monkeypatch.setattr(main.runtime.overlay_hud, "show_hud_covers", True)
+
+    # DB-only ON: gloss block omitted from overlay_covers, kept in blocks for Companion Learn
+    res_on = main.runtime.process_image_pipeline(image=fake_img, source="manual")
+    assert len(res_on["blocks"]) == 2
+    assert {b["translation_source"] for b in res_on["blocks"]} == {"db", "gloss"}
+    assert [c["source_jp"] for c in res_on["overlay_covers"]] == ["おはよう！"]
+
+    # DB-only OFF via API: both blocks appear on overlay_covers
+    cfg = hud_client.post("/api/hud/overlay", json={"overlay_db_only": False})
+    assert cfg.status_code == 200
+    assert cfg.json()["overlay_db_only"] is False
+
+    res_off = main.runtime.process_image_pipeline(image=fake_img, source="manual")
+    assert len(res_off["blocks"]) == 2
+    assert len(res_off["overlay_covers"]) == 2
+    assert {c["source_jp"] for c in res_off["overlay_covers"]} == {"おはよう！", "未知の文章です"}

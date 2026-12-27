@@ -106,7 +106,7 @@ echo [%DATE% %TIME%] Installation check complete.>> "%INSTALL_LOG%"
 :launch
 echo.
 echo Launching LexiLens desktop window...
-echo Runtime & OCR logs are saved to: logs\runtime.log
+echo Runtime ^& OCR logs are saved to: logs\runtime.log
 echo Installation logs are saved to:  logs\install.log
 echo.
 "%PY_EXE%" desktop_app.py

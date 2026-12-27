@@ -31,6 +31,11 @@
 - **`✂ Snip (Alt + Q)` & `⟳ Re-Capture (Alt + R)`:** Draw a region box once on Monitor 1 and press `Alt + R` as dialogue advances without stealing game focus.
 - **`🎮 Live Overlay` (Default Tab) → `📖 Companion Learn`:** Opens directly into the Monitor 1 Live Overlay hub with a one-click **`▶ Start Live Overlay`** button that starts both window watching and the overlay together. Click **`📖 Study in Companion →`** on any line in the Live Translated Feed to inspect its furigana, romaji, masked meaning, and word cards.
 - **Smart Window Picker (`[Auto-Detected]` + Manual Override):** Defaults to **Smart (Auto-Detect)** — automatically locks onto Azur Promilia (`AzurPromiliaJP.exe`) and shows it in the picker with `[Auto-Detected]`. Also lists every open desktop window (plus `Entire Monitor 1` fallback) so you can override manually anytime, and **auto-hides the overlay when you Alt+Tab** so it never reads your browser.
+- **Pure-Python Stability Engine (0% GPU / No AI Required):**
+  - **Sticky Pixel-Watched Covers:** Contrast-normalized patch signatures keep verified `DB`/`LIVE` covers locked while the text underneath hasn't changed — never flickering or downgrading on 3D background shifts.
+  - **Menu Recall Cache:** Remembers menus with 3+ verified covers via a compact 32×18 fingerprint and restores them instantly without re-running OCR.
+  - **Overlay: DB / Live Matches Only (Cleaner):** Hides rough word-by-word `GLOSS` boxes on Monitor 1 when a DB is loaded while keeping full breakdowns inside **Companion Learn**.
+  - **Edge-Noise Trimming:** Strips stray leading/trailing OCR digits/bullets/punctuation during DB lookup.
 - **Auto-Fit & Non-Overlapping Overlay Text:** Uses Win32 `DrawTextW(..., DT_CALCRECT)` to expand English cover boxes cleanly, step font size down gracefully for dense lines, and separate colliding HUD boxes vertically.
 - **`HUD Overlay (Alt + O)`:** Transparent, click-through, always-on-top English overlay rendered directly over **Monitor 1** using pure-Python Win32 APIs (`ctypes` + `user32.dll`/`gdi32.dll`, zero unsigned binaries). Excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`) so LexiLens never reads its own English. Works best with the game in **Borderless Windowed** mode.
 - **Game Layout Presets & Translation Database Sync:**
@@ -54,6 +59,7 @@
 ├── main.py                     # FastAPI server + pure-Python Starlette fallback & WebSocket sync
 ├── window_tracker.py           # Pure-Python Win32 window picker, Smart Auto-Detect & Alt+Tab gating
 ├── overlay_hud.py              # Pure-Python Win32 click-through auto-fit HUD overlay (WDA_EXCLUDEFROMCAPTURE)
+├── overlay_stability.py        # Sticky pixel-watched covers & 32x18 menu recall cache (pure Python)
 ├── translation_db.py           # Text normalization, templates, Drive sync, safe SQLite sanitizer & live translator
 ├── game_profiles.py            # Per-game layout presets, HUD clutter filter, speaker split & glossary import
 ├── screen_capture.py           # Windows Per-Monitor DPI V2 awareness, full-monitor & region mss capture

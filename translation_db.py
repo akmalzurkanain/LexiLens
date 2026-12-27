@@ -289,6 +289,26 @@ def strip_count_suffix(text: str) -> Tuple[str, str]:
     return base, f" ×{digits}"
 
 
+_EDGE_NOISE_RE = re.compile(
+    r"^[0-9０-９・、。,.!?\-_=+~〜/\\|:;'\"()\[\]{}]+|[0-9０-９・、。,.!?\-_=+~〜/\\|:;'\"()\[\]{}]+$"
+)
+
+
+def strip_ocr_edge_noise(text: str) -> str:
+    """Strip stray leading/trailing digits, bullets, or punctuation from OCR lines.
+
+    Example: ``"9芽吹の谷へ移動-"`` -> ``"芽吹の谷へ移動"``, ``"ショップ."`` -> ``"ショップ"``.
+    Returns ``""`` when nothing meaningful remains or the string is unchanged.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _EDGE_NOISE_RE.sub("", raw).strip()
+    if not cleaned or cleaned == raw or not _JP_CHAR_RE.search(cleaned):
+        return ""
+    return cleaned
+
+
 def format_key_prompts(text: str) -> str:
     """Convert game input action tokens like ``MainInput/MainEvade`` to ``[Evade]``."""
     if not text or "/" not in text:
@@ -1122,6 +1142,25 @@ class TranslationDBManager:
                                 "translation": f"{base_hit['translation']}{suffix}",
                                 "match_kind": f"{base_hit['match_kind']}+count",
                             }
+                if result is None:
+                    trimmed = strip_ocr_edge_noise(raw)
+                    if trimmed:
+                        trim_hit = self._lookup_single_in_db(trimmed, player_name=player_name)
+                        if trim_hit is not None:
+                            result = {
+                                **trim_hit,
+                                "match_kind": f"{trim_hit['match_kind']}+trimmed",
+                            }
+                        else:
+                            t_base, t_suffix = strip_count_suffix(trimmed)
+                            if t_suffix:
+                                tb_hit = self._lookup_single_in_db(t_base, player_name=player_name)
+                                if tb_hit is not None:
+                                    result = {
+                                        **tb_hit,
+                                        "translation": f"{tb_hit['translation']}{t_suffix}",
+                                        "match_kind": f"{tb_hit['match_kind']}+count+trimmed",
+                                    }
 
             if result is None and self._live_cache_map:
                 lk = normalize_key(raw)

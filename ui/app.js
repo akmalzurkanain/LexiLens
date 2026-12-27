@@ -295,6 +295,7 @@ function applyHudStatus(hud) {
   if ($("hudPlayerNameInput")) $("hudPlayerNameInput").value = hud.player_name || "";
   if ($("hudShowSpeakerCheck")) $("hudShowSpeakerCheck").checked = ov.show_speaker !== false;
   if ($("hudShowHudCoversCheck")) $("hudShowHudCoversCheck").checked = ov.show_hud_covers !== false;
+  if ($("hudDbOnlyCheck")) $("hudDbOnlyCheck").checked = hud.overlay_db_only !== false;
   if ($("pauseOnUnfocusedCheck") && typeof hud.pause_on_unfocused === "boolean") {
     $("pauseOnUnfocusedCheck").checked = hud.pause_on_unfocused;
   }
@@ -1518,6 +1519,7 @@ function bindEvents() {
             player_name: $("hudPlayerNameInput").value.trim(),
             show_speaker: $("hudShowSpeakerCheck").checked,
             show_hud_covers: $("hudShowHudCoversCheck").checked,
+            overlay_db_only: $("hudDbOnlyCheck") ? $("hudDbOnlyCheck").checked : true,
           }),
         });
         applyHudStatus(res);

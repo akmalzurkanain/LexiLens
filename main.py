@@ -63,7 +63,8 @@ from ocr_engine import (
     generate_sample_fullscreen_hud_image,
     open_image_bytes,
 )
-from overlay_hud import OverlayHUDManager, build_overlay_covers
+from overlay_hud import OverlayHUDManager, build_overlay_covers, resolve_cover_overlaps
+from overlay_stability import MenuRecallCache, StickyCoverTracker
 from quiz_manager import QuizManager
 from screen_capture import CaptureRegion, ScreenCaptureManager
 from translation_db import TranslationDBManager, format_key_prompts
@@ -216,6 +217,11 @@ class CompanionRuntime:
         self.selected_window_title: str = ""
         self.selected_window_process: str = ""
         self.pause_on_unfocused: bool = True
+        self.overlay_db_only: bool = True
+        self.sticky_tracker = StickyCoverTracker()
+        self.menu_recall = MenuRecallCache()
+        self._recall_hits: int = 0
+        self._sticky_preserved: int = 0
         self.recent_live_lines: List[Dict[str, Any]] = []
         self._last_logged_windows_sig: str = ""
         self._load_hud_settings()
@@ -250,6 +256,7 @@ class CompanionRuntime:
             self.selected_window_title = str(data.get("selected_window_title") or "")
             self.selected_window_process = str(data.get("selected_window_process") or "")
             self.pause_on_unfocused = bool(data.get("pause_on_unfocused", True))
+            self.overlay_db_only = bool(data.get("overlay_db_only", True))
             self.overlay_hud.configure(
                 style=data.get("overlay_style"),
                 font_scale=data.get("font_scale"),
@@ -272,6 +279,7 @@ class CompanionRuntime:
                 "selected_window_title": self.selected_window_title,
                 "selected_window_process": self.selected_window_process,
                 "pause_on_unfocused": self.pause_on_unfocused,
+                "overlay_db_only": self.overlay_db_only,
                 "overlay_style": ov["style"],
                 "font_scale": ov["font_scale"],
                 "monitor_index": ov["monitor_index"],
@@ -322,8 +330,9 @@ class CompanionRuntime:
     def _resolve_auto_watch_region(self) -> Any:
         target = self.resolve_window_state()
         if target["mode"] != "monitor" and not target["active"]:
-            # Hide overlay cleanly when waiting for game or Alt+Tabbed away
+            # Hide overlay cleanly and clear stale sticky covers when waiting or Alt+Tabbed away
             self.overlay_hud.set_temporarily_hidden(True)
+            self.sticky_tracker.clear()
             return {"region": None, "skip": True, "reason": target["status"]}
 
         self.overlay_hud.set_temporarily_hidden(False)
@@ -456,6 +465,48 @@ class CompanionRuntime:
         reveal_flag = self.reveal_all_default if reveal_all is None else bool(reveal_all)
         mon = self._get_target_monitor(capture_region.monitor_index if capture_region else None)
 
+        # Menu Recall fast path: restore verified DB/Live covers in <5ms without OCR
+        if source == "auto_watch":
+            recalled = self.menu_recall.recall(image)
+            if recalled is not None:
+                with self._lock:
+                    self._recall_hits += 1
+                    hit_num = self._recall_hits
+                rec_covers = recalled["covers"]
+                rec_dicts = [c.to_dict() for c in rec_covers]
+                self.overlay_hud.update_covers(rec_covers)
+                _LOG.info(
+                    "Menu Recall hit #%d (diff=%.2f%%, %d cover(s)) — skipped OCR.",
+                    hit_num,
+                    recalled["diff_ratio"] * 100.0,
+                    len(rec_covers),
+                )
+                payload = {
+                    "capture_id": uuid.uuid4().hex[:10],
+                    "timestamp": time.time(),
+                    "source": source,
+                    "image_data_url": image_data_url or encode_image_data_url(image),
+                    "ocr": {
+                        "language": DEFAULT_LANGUAGE,
+                        "text": "\n".join(str(b.get("sentence") or "") for b in recalled["blocks"]),
+                        "regions": [],
+                        "region_count": len(recalled["blocks"]),
+                        "engine": "menu-recall",
+                        "processing_ms": 1.0,
+                        "warning": None,
+                    },
+                    "analysis": recalled["primary_analysis"],
+                    "primary_block_index": recalled["primary_block_index"],
+                    "blocks": recalled["blocks"],
+                    "block_count": len(recalled["blocks"]),
+                    "overlay_covers": rec_dicts,
+                }
+                with self._lock:
+                    self.latest_capture = payload
+                    self._last_capture_region = capture_region
+                self.schedule_broadcast({"type": "capture_update", "payload": payload})
+                return payload
+
         ocr_result = self.ocr_engine.extract_regions(image)
         raw_regions = ocr_result.get("regions") or []
         norm_offset = self._compute_capture_norm_offset(capture_region, mon)
@@ -583,16 +634,79 @@ class CompanionRuntime:
             primary_analysis.setdefault("translation_source", "gloss")
 
         cap_dict = capture_region.to_dict() if capture_region is not None else None
-        covers = build_overlay_covers(
-            blocks=blocks,
+        if capture_region is not None and capture_region.mode in ("window", "dialogue_band"):
+            overlay_rect = self.overlay_hud.get_monitor()
+        else:
+            overlay_rect = mon
+
+        db_loaded = bool(self.translation_db.get_status().get("loaded"))
+        cover_blocks: List[Dict[str, Any]] = []
+        for blk in blocks:
+            src_kind = str(blk.get("translation_source") or "gloss").lower()
+            if db_loaded and self.overlay_db_only:
+                if src_kind not in ("db", "live", "live_cache"):
+                    continue
+            elif db_loaded and src_kind == "gloss":
+                if len(re.findall(r"[A-Za-z]", str(blk.get("display_translation") or ""))) < 2:
+                    continue
+            cover_blocks.append(blk)
+
+        raw_covers = build_overlay_covers(
+            blocks=cover_blocks,
             capture_region=cap_dict,
-            monitor=mon,
+            monitor=overlay_rect,
             show_hud_covers=self.overlay_hud.show_hud_covers,
             show_speaker=self.overlay_hud.show_speaker,
             font_scale=self.overlay_hud.font_scale,
         )
+        cover_sources: List[str] = []
+        src_by_jp = {
+            str(b.get("sentence") or ""): str(b.get("translation_source") or "gloss").lower()
+            for b in cover_blocks
+        }
+        for cov in raw_covers:
+            cover_sources.append(src_by_jp.get(cov.source_jp, "gloss"))
+
+        if source == "auto_watch":
+            mon_size = (
+                int(overlay_rect.get("width", 1920)),
+                int(overlay_rect.get("height", 1080)),
+            )
+            covers, preserved = self.sticky_tracker.merge_with_new(
+                image=image,
+                new_covers=raw_covers,
+                new_sources=cover_sources,
+                monitor_size=mon_size,
+            )
+            if preserved:
+                with self._lock:
+                    self._sticky_preserved += preserved
+        else:
+            self.sticky_tracker.clear()
+            covers = raw_covers
+            preserved = 0
+
         cover_dicts = [c.to_dict() for c in covers]
         self.overlay_hud.update_covers(covers)
+
+        if source == "auto_watch" and covers:
+            self.menu_recall.remember(image, covers, blocks, primary_idx, primary_analysis)
+
+        if covers:
+            cov_preview = " | ".join(
+                f"({c.x},{c.y},{c.w}x{c.h}):{c.text[:18]}" for c in covers[:3]
+            )
+            _LOG.info(
+                "Overlay covers=%d (sticky_kept=%d, db_only=%s) rect=(%s,%s,%sx%s) [%s].",
+                len(covers),
+                preserved,
+                self.overlay_db_only,
+                overlay_rect.get("left", 0),
+                overlay_rect.get("top", 0),
+                overlay_rect.get("width", 0),
+                overlay_rect.get("height", 0),
+                cov_preview,
+            )
 
         payload = {
             "capture_id": uuid.uuid4().hex[:10],
@@ -683,6 +797,7 @@ class CompanionRuntime:
         ov_status = self.overlay_hud.get_status()
         with self._lock:
             feed = list(self.recent_live_lines)
+            recall_hits = self._recall_hits
         return {
             "overlay": ov_status,
             "game_preset": self.hud_game_preset,
@@ -690,6 +805,10 @@ class CompanionRuntime:
             "player_name": self.player_name,
             "window_mode": self.window_mode,
             "pause_on_unfocused": self.pause_on_unfocused,
+            "overlay_db_only": self.overlay_db_only,
+            "sticky_cover_count": self.sticky_tracker.count(),
+            "menu_recall_count": self.menu_recall.count(),
+            "recall_hits": recall_hits,
             "window_target": target,
             "live_session_active": bool(ov_status["enabled"] or cap_status["auto_watch_enabled"]),
             "auto_watch_enabled": bool(cap_status["auto_watch_enabled"]),
@@ -744,6 +863,8 @@ class CompanionRuntime:
             self.selected_window_hwnd = None
 
         self.capture_manager.reset_change_state()
+        self.sticky_tracker.clear()
+        self.menu_recall.clear()
         self._save_hud_settings()
         target = self.resolve_window_state()
         self.overlay_hud.set_temporarily_hidden(target["mode"] != "monitor" and not target["active"])
@@ -777,6 +898,7 @@ class CompanionRuntime:
         else:
             self.overlay_hud.configure(enabled=False)
             self.capture_manager.set_auto_watch(False)
+            self.sticky_tracker.clear()
             warning = None
 
         self._save_hud_settings()
@@ -787,17 +909,29 @@ class CompanionRuntime:
         return status
 
     def handle_configure_overlay(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        invalidate = False
         if "game_preset" in data and data["game_preset"] is not None:
             preset_id = str(data["game_preset"]).strip()
             get_preset(preset_id)  # validates fallback
             self.hud_game_preset = preset_id if preset_id in ("generic", "azur-promilia") else "generic"
             self.capture_manager.reset_change_state()
+            invalidate = True
         if "scan_mode" in data and data["scan_mode"] is not None:
             mode = str(data["scan_mode"]).strip().lower()
             self.hud_scan_mode = "dialogue" if mode == "dialogue" else "all"
             self.capture_manager.reset_change_state()
+            invalidate = True
+        if "overlay_db_only" in data and data["overlay_db_only"] is not None:
+            self.overlay_db_only = bool(data["overlay_db_only"])
+            invalidate = True
         if "player_name" in data and data["player_name"] is not None:
             self.player_name = str(data["player_name"]).strip()[:32]
+        if "style" in data or "font_scale" in data:
+            invalidate = True
+
+        if invalidate:
+            self.sticky_tracker.clear()
+            self.menu_recall.clear()
 
         target_mon_idx = data.get("monitor_index")
         mon = self._get_target_monitor(int(target_mon_idx) if target_mon_idx is not None else None)
@@ -838,6 +972,8 @@ class CompanionRuntime:
                 game=target_game,
                 lang=(lang or "en").strip(),
             )
+            self.sticky_tracker.clear()
+            self.menu_recall.clear()
             self.schedule_broadcast({"type": "hud_status", "payload": self.handle_hud_status()})
             return result
         except ValueError as exc:
@@ -848,6 +984,8 @@ class CompanionRuntime:
     def handle_db_upload(self, raw_bytes: bytes, filename: str = "custom.sqlite") -> Dict[str, Any]:
         try:
             result = self.translation_db.install_uploaded_db(raw_bytes=raw_bytes, filename=filename)
+            self.sticky_tracker.clear()
+            self.menu_recall.clear()
             self.schedule_broadcast({"type": "hud_status", "payload": self.handle_hud_status()})
             return result
         except ValueError as exc:
@@ -1631,6 +1769,7 @@ if HAS_FASTAPI:
         monitor_index: Optional[int] = Field(default=None, ge=1)
         show_speaker: Optional[bool] = None
         show_hud_covers: Optional[bool] = None
+        overlay_db_only: Optional[bool] = None
         game_preset: Optional[str] = None
         scan_mode: Optional[str] = None
         player_name: Optional[str] = None
@@ -1671,7 +1810,7 @@ def _create_fastapi_app() -> Any:
     fast = FastAPI(
         title="LexiLens API",
         description="Universal Game & Media Active-Recall Companion (Monitor 1 HUD Overlay -> Monitor 2)",
-        version="1.2.0",
+        version="1.2.2",
         lifespan=lifespan,
     )
 
