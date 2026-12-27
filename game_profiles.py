@@ -1,0 +1,426 @@
+"""Per-game screen layout presets, HUD noise filters, speaker-name splitting,
+and opt-in community glossary import for LexiLens.
+
+Azur Promilia 16:9 layout coordinates and curated starter glossary entries are
+adapted from ph1-st/game-translation-hud (MIT License).
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+AZUR_PROMILIA_DRIVE_INDEX = (
+    "https://drive.google.com/drive/folders/1kxJOPALzPs-75gMVhur73Qwe-cMIgiDE?usp=sharing"
+)
+
+GAME_PRESETS: Dict[str, Dict[str, Any]] = {
+    "generic": {
+        "id": "generic",
+        "display_name": "Generic (Full Screen)",
+        "game_slug": "generic",
+        "database_index_url": "",
+        "aspect": 16 / 9,
+        "regions": {},
+        "ignore_zones": [],
+        "has_glossary": False,
+    },
+    "azur-promilia": {
+        "id": "azur-promilia",
+        "display_name": "Azur Promilia (JP)",
+        "game_slug": "azur-promilia",
+        "database_index_url": AZUR_PROMILIA_DRIVE_INDEX,
+        "aspect": 16 / 9,
+        "regions": {
+            "dialogue_band": {"x": 0.14, "y": 0.675, "w": 0.72, "h": 0.305},
+            "dialogue": {"x": 0.15, "y": 0.745, "w": 0.70, "h": 0.23},
+            "speaker": {"x": 0.35, "y": 0.765, "w": 0.30, "h": 0.047},
+            "speaker_npc": {"x": 0.35, "y": 0.685, "w": 0.30, "h": 0.050},
+            "quest_tracker": {"x": 0.0, "y": 0.22, "w": 0.25, "h": 0.11},
+            "interact_prompt": {"x": 0.50, "y": 0.45, "w": 0.32, "h": 0.09},
+            "key_hints": {"x": 0.80, "y": 0.62, "w": 0.19, "h": 0.12},
+        },
+        "ignore_zones": [
+            {"name": "cutscene_controls", "x": 0.83, "y": 0.015, "w": 0.16, "h": 0.05},
+            {"name": "uid_strip", "x": 0.0, "y": 0.955, "w": 0.22, "h": 0.045},
+            {"name": "ping_fps", "x": 0.88, "y": 0.0, "w": 0.12, "h": 0.04},
+        ],
+        "has_glossary": True,
+        "glossary_profile_name": "azur_promilia",
+    },
+}
+
+# MIT-licensed starter glossary from ph1-st/game-translation-hud (games/azur-promilia/glossary.yaml)
+AZUR_PROMILIA_GLOSSARY_TERMS: List[Dict[str, str]] = [
+    {"surface": "テララ", "meaning": "Terara", "pos": "character", "notes": ""},
+    {"surface": "ルルカ", "meaning": "Luluka", "pos": "character", "notes": ""},
+    {"surface": "ルミィ", "meaning": "Lumie", "pos": "character", "notes": ""},
+    {"surface": "シンフォーリア", "meaning": "Symphoria", "pos": "character", "notes": ""},
+    {"surface": "村長", "meaning": "Village Chief", "pos": "character", "notes": ""},
+    {"surface": "アビイ", "meaning": "Abby", "pos": "character", "notes": ""},
+    {"surface": "カタル", "meaning": "Katal", "pos": "character", "notes": ""},
+    {"surface": "リリカ", "meaning": "Lilica", "pos": "character", "notes": ""},
+    {"surface": "ソール", "meaning": "Sol", "pos": "character", "notes": ""},
+    {"surface": "エンカク", "meaning": "Enkaku", "pos": "character", "notes": ""},
+    {"surface": "ティティ", "meaning": "Titi", "pos": "character", "notes": ""},
+    {"surface": "ポーヤ", "meaning": "Poya", "pos": "character", "notes": ""},
+    {"surface": "ウーチ", "meaning": "Uchi", "pos": "character", "notes": ""},
+    {"surface": "ラル", "meaning": "Lal", "pos": "character", "notes": ""},
+    {"surface": "モモ", "meaning": "Momo", "pos": "character", "notes": ""},
+    {"surface": "ティナナ", "meaning": "Tinana", "pos": "character", "notes": ""},
+    {"surface": "ミィティ", "meaning": "Mitty", "pos": "character", "notes": ""},
+    {"surface": "アダイヤ", "meaning": "Adaiya", "pos": "character", "notes": ""},
+    {"surface": "村民たち", "meaning": "Villagers", "pos": "character", "notes": ""},
+    {"surface": "シフォン", "meaning": "Chiffon", "pos": "character", "notes": ""},
+    {"surface": "星臨者", "meaning": "Starfallen One", "pos": "term", "notes": "player character's title"},
+    {"surface": "ソザンカ", "meaning": "Sozanka", "pos": "term", "notes": "deity / honorific 'Lady Sozanka'"},
+    {"surface": "シャルル村", "meaning": "Charles Village", "pos": "place", "notes": ""},
+    {"surface": "芽吹の谷", "meaning": "Budding Valley", "pos": "place", "notes": ""},
+    {"surface": "キボ", "meaning": "Kibo", "pos": "term", "notes": "companion creatures"},
+    {"surface": "スターリンク", "meaning": "Star Link", "pos": "term", "notes": ""},
+    {"surface": "ステラカード", "meaning": "Stella Card", "pos": "item", "notes": ""},
+    {"surface": "満腹度", "meaning": "Satiety", "pos": "term", "notes": ""},
+    {"surface": "パモーラ", "meaning": "Pamora", "pos": "character", "notes": "a great bird of the Winged Folk"},
+    {"surface": "スカイホーク", "meaning": "Skyhawk", "pos": "character", "notes": "the Winged Folk's hawks"},
+    {"surface": "カニア", "meaning": "Kania", "pos": "character", "notes": ""},
+    {"surface": "翼人", "meaning": "Winged Folk", "pos": "faction", "notes": ""},
+    {"surface": "凶獣", "meaning": "fiendbeast", "pos": "term", "notes": "rampaging beasts plaguing the valley"},
+    {"surface": "鷹主", "meaning": "Hawkmaster", "pos": "term", "notes": "a title"},
+    {"surface": "パミー族", "meaning": "Pami", "pos": "faction", "notes": ""},
+    {"surface": "ボアラーガ", "meaning": "Boaraga", "pos": "term", "notes": "a creature"},
+    {"surface": "タキトビ", "meaning": "takitobi", "pos": "item", "notes": "a fish the Skyhawks love"},
+    {"surface": "風隠れ岩", "meaning": "Windveil Rock", "pos": "place", "notes": ""},
+    {"surface": "タナの火祭り", "meaning": "Tana Fire Festival", "pos": "term", "notes": ""},
+]
+
+# Noise regexes for game HUD clutter (HP counters, UID, ping, FPS, damage numbers)
+_NOISE_PATTERNS = [
+    re.compile(r"^UID[:\s]*\d+$", re.I),
+    re.compile(r"^\d+\s*ms$", re.I),
+    re.compile(r"^\d+\s*fps$", re.I),
+    re.compile(r"^\d+\s*/\s*\d+$"),
+    re.compile(r"^(?:Lv\.?)?\d+[kKmM%]?$", re.I),
+    re.compile(r"^(?:AUTO|SKIP|x?\d(?:\.\d)?)$", re.I),
+]
+
+
+def get_preset(preset_id: str) -> Dict[str, Any]:
+    return GAME_PRESETS.get(preset_id or "generic", GAME_PRESETS["generic"])
+
+
+def list_presets_summary() -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": p["id"],
+            "display_name": p["display_name"],
+            "database_index_url": p["database_index_url"],
+            "has_dialogue_band": "dialogue_band" in p.get("regions", {}),
+            "has_glossary": bool(p.get("has_glossary")),
+        }
+        for p in GAME_PRESETS.values()
+    ]
+
+
+def _in_rect(cx: float, cy: float, rect: Dict[str, float], pad: float = 0.0) -> bool:
+    x = rect["x"] - pad
+    y = rect["y"] - pad
+    w = rect["w"] + pad * 2
+    h = rect["h"] + pad * 2
+    return x <= cx <= x + w and y <= cy <= y + h
+
+
+def is_hud_noise(
+    text: str,
+    norm_box: Optional[Dict[str, float]],
+    preset_id: str = "generic",
+) -> bool:
+    """Return True if an OCR region looks like HUD clutter (UID, ping, FPS, HP bar, etc.)."""
+    clean = re.sub(r"\s+", "", str(text or "").strip())
+    if not clean:
+        return True
+    for pat in _NOISE_PATTERNS:
+        if pat.fullmatch(clean):
+            return True
+
+    preset = get_preset(preset_id)
+    if norm_box and preset.get("ignore_zones"):
+        cx = float(norm_box.get("x", 0.0)) + float(norm_box.get("w", 0.0)) / 2.0
+        cy = float(norm_box.get("y", 0.0)) + float(norm_box.get("h", 0.0)) / 2.0
+        for zone in preset["ignore_zones"]:
+            if _in_rect(cx, cy, zone):
+                return True
+    return False
+
+
+def _union_boxes(items: List[Dict[str, Any]]) -> Tuple[Optional[List[int]], Optional[Dict[str, float]]]:
+    boxes = [r["box"] for r in items if isinstance(r.get("box"), list) and len(r["box"]) >= 4]
+    norm_boxes = [r["norm_box"] for r in items if isinstance(r.get("norm_box"), dict)]
+
+    union_box: Optional[List[int]] = None
+    if boxes:
+        x1 = min(int(b[0]) for b in boxes)
+        y1 = min(int(b[1]) for b in boxes)
+        x2 = max(int(b[0]) + int(b[2]) for b in boxes)
+        y2 = max(int(b[1]) + int(b[3]) for b in boxes)
+        union_box = [x1, y1, max(1, x2 - x1), max(1, y2 - y1)]
+
+    union_norm: Optional[Dict[str, float]] = None
+    if norm_boxes:
+        nx1 = min(float(b["x"]) for b in norm_boxes)
+        ny1 = min(float(b["y"]) for b in norm_boxes)
+        nx2 = max(float(b["x"]) + float(b["w"]) for b in norm_boxes)
+        ny2 = max(float(b["y"]) + float(b["h"]) for b in norm_boxes)
+        union_norm = {
+            "x": round(nx1, 4),
+            "y": round(ny1, 4),
+            "w": round(max(0.01, nx2 - nx1), 4),
+            "h": round(max(0.01, ny2 - ny1), 4),
+        }
+    return union_box, union_norm
+
+
+def _guess_alignment(cx: float, preset_id: str, cy: float) -> str:
+    if preset_id == "azur-promilia":
+        key_hints = GAME_PRESETS["azur-promilia"]["regions"].get("key_hints")
+        if key_hints and _in_rect(cx, cy, key_hints, pad=0.04):
+            return "right"
+        quest = GAME_PRESETS["azur-promilia"]["regions"].get("quest_tracker")
+        if quest and _in_rect(cx, cy, quest, pad=0.04):
+            return "left"
+    if cx >= 0.72:
+        return "right"
+    if 0.30 <= cx <= 0.70 and cy >= 0.68:
+        return "center"
+    return "left"
+
+
+def filter_and_group_regions(
+    regions: List[Dict[str, Any]],
+    preset_id: str = "generic",
+    scan_mode: str = "all",
+    capture_norm_offset: Optional[Dict[str, float]] = None,
+) -> List[Dict[str, Any]]:
+    """Filter HUD clutter, optionally restrict to the dialogue band, and merge dialogue
+    rows + speaker name lines into clean structured regions.
+    """
+    if not regions:
+        return []
+
+    preset = get_preset(preset_id)
+    preset_regions = preset.get("regions") or {}
+    dialogue_band = preset_regions.get("dialogue_band")
+
+    def _to_screen_norm(nb: Optional[Dict[str, float]]) -> Optional[Dict[str, float]]:
+        if not nb:
+            return None
+        if not capture_norm_offset:
+            return nb
+        ox = float(capture_norm_offset.get("x", 0.0))
+        oy = float(capture_norm_offset.get("y", 0.0))
+        ow = float(capture_norm_offset.get("w", 1.0))
+        oh = float(capture_norm_offset.get("h", 1.0))
+        return {
+            "x": ox + float(nb.get("x", 0.0)) * ow,
+            "y": oy + float(nb.get("y", 0.0)) * oh,
+            "w": float(nb.get("w", 0.0)) * ow,
+            "h": float(nb.get("h", 0.0)) * oh,
+        }
+
+    kept: List[Tuple[Dict[str, Any], Optional[Dict[str, float]]]] = []
+    for reg in regions:
+        text = str(reg.get("text") or "").strip()
+        screen_norm = _to_screen_norm(reg.get("norm_box"))
+        if is_hud_noise(text, screen_norm, preset_id=preset_id):
+            continue
+        if scan_mode == "dialogue" and dialogue_band and screen_norm:
+            cx = screen_norm["x"] + screen_norm["w"] / 2.0
+            cy = screen_norm["y"] + screen_norm["h"] / 2.0
+            if not _in_rect(cx, cy, dialogue_band, pad=0.025):
+                continue
+        kept.append((reg, screen_norm))
+
+    if not kept:
+        return []
+
+    # In generic mode with scan_mode != "dialogue", keep regions flat with clean kind/align tags
+    if preset_id != "azur-promilia":
+        out: List[Dict[str, Any]] = []
+        for idx, (reg, snb) in enumerate(kept):
+            cx = (snb["x"] + snb["w"] / 2.0) if snb else 0.1
+            cy = (snb["y"] + snb["h"] / 2.0) if snb else 0.1
+            item = dict(reg)
+            item["id"] = idx
+            item.setdefault("kind", "hud")
+            item.setdefault("align", _guess_alignment(cx, preset_id, cy))
+            out.append(item)
+        return out
+
+    # Azur Promilia layout: separate dialogue rows + speaker name from HUD elements
+    dialogue_rect = preset_regions.get("dialogue", {"x": 0.15, "y": 0.745, "w": 0.70, "h": 0.23})
+    speaker_rect = preset_regions.get("speaker", {"x": 0.35, "y": 0.765, "w": 0.30, "h": 0.047})
+    speaker_npc_rect = preset_regions.get("speaker_npc", {"x": 0.35, "y": 0.685, "w": 0.30, "h": 0.050})
+
+    speaker_candidates: List[Tuple[Dict[str, Any], Dict[str, float]]] = []
+    dialogue_rows: List[Tuple[Dict[str, Any], Dict[str, float]]] = []
+    hud_items: List[Dict[str, Any]] = []
+
+    for reg, snb in kept:
+        if not snb:
+            item = dict(reg)
+            item["kind"] = "hud"
+            item["align"] = "left"
+            hud_items.append(item)
+            continue
+
+        cx = snb["x"] + snb["w"] / 2.0
+        cy = snb["y"] + snb["h"] / 2.0
+        text = str(reg.get("text") or "").strip()
+
+        is_centered_short = (
+            len(text) <= 16
+            and 0.30 <= cx <= 0.70
+            and not any(p in text for p in ("。", "！", "？", "…", "、"))
+        )
+        in_spk_band = _in_rect(cx, cy, speaker_npc_rect, pad=0.015) or _in_rect(
+            cx, cy, speaker_rect, pad=0.015
+        )
+        in_dlg_band = _in_rect(cx, cy, dialogue_rect, pad=0.02)
+
+        if is_centered_short and in_spk_band:
+            speaker_candidates.append((reg, snb))
+        elif in_dlg_band and 0.20 <= cx <= 0.80:
+            dialogue_rows.append((reg, snb))
+        else:
+            item = dict(reg)
+            item["kind"] = "hud"
+            item["align"] = _guess_alignment(cx, preset_id, cy)
+            hud_items.append(item)
+
+    result: List[Dict[str, Any]] = []
+
+    # Pair speaker name with dialogue rows strictly below it
+    speaker_text = ""
+    if speaker_candidates and dialogue_rows:
+        speaker_candidates.sort(key=lambda pair: pair[1]["y"])
+        spk_reg, spk_snb = speaker_candidates[0]
+        min_dlg_y = min(p[1]["y"] for p in dialogue_rows)
+        if spk_snb["y"] < min_dlg_y + 0.015:
+            speaker_text = str(spk_reg.get("text") or "").strip()
+            for extra_reg, extra_snb in speaker_candidates[1:]:
+                dialogue_rows.append((extra_reg, extra_snb))
+        else:
+            dialogue_rows.extend(speaker_candidates)
+    elif speaker_candidates and not dialogue_rows:
+        # Standalone short centered text in dialogue area is just a 1-line dialogue row
+        dialogue_rows.extend(speaker_candidates)
+
+    if dialogue_rows:
+        dialogue_rows.sort(key=lambda pair: (round(pair[1]["y"] / 0.025), pair[1]["x"]))
+        regs_only = [p[0] for p in dialogue_rows]
+        union_box, union_norm = _union_boxes(regs_only)
+        merged_text = "".join(str(r.get("text") or "").strip() for r in regs_only)
+        entry: Dict[str, Any] = {
+            "id": 0,
+            "text": merged_text,
+            "zone": "Dialogue",
+            "kind": "dialogue",
+            "align": "center",
+            "box": union_box,
+            "norm_box": union_norm,
+        }
+        if speaker_text:
+            entry["speaker"] = speaker_text
+        result.append(entry)
+
+    for item in hud_items:
+        item["id"] = len(result)
+        result.append(item)
+
+    return result
+
+
+def compute_dialogue_capture_region(
+    monitor: Dict[str, Any],
+    preset_id: str = "azur-promilia",
+) -> Optional[Dict[str, Any]]:
+    """Convert the preset's dialogue band into monitor pixel coords (16:9 letterbox-aware)."""
+    preset = get_preset(preset_id)
+    band = (preset.get("regions") or {}).get("dialogue_band")
+    if not band:
+        return None
+
+    mon_left = int(monitor.get("left", 0))
+    mon_top = int(monitor.get("top", 0))
+    mon_w = max(1, int(monitor.get("width", 1920)))
+    mon_h = max(1, int(monitor.get("height", 1080)))
+    target_aspect = float(preset.get("aspect", 16 / 9))
+
+    actual_aspect = mon_w / mon_h
+    if actual_aspect > target_aspect + 0.02:
+        pic_h = mon_h
+        pic_w = int(round(pic_h * target_aspect))
+        pic_x = mon_left + (mon_w - pic_w) // 2
+        pic_y = mon_top
+    elif actual_aspect < target_aspect - 0.02:
+        pic_w = mon_w
+        pic_h = int(round(pic_w / target_aspect))
+        pic_x = mon_left
+        pic_y = mon_top + (mon_h - pic_h) // 2
+    else:
+        pic_x, pic_y, pic_w, pic_h = mon_left, mon_top, mon_w, mon_h
+
+    x = int(round(pic_x + band["x"] * pic_w))
+    y = int(round(pic_y + band["y"] * pic_h))
+    w = max(16, int(round(band["w"] * pic_w)))
+    h = max(16, int(round(band["h"] * pic_h)))
+    return {
+        "left": x,
+        "top": y,
+        "width": w,
+        "height": h,
+        "monitor_index": int(monitor.get("index", 1)),
+        "norm_offset": {
+            "x": round((x - mon_left) / mon_w, 4),
+            "y": round((y - mon_top) / mon_h, 4),
+            "w": round(w / mon_w, 4),
+            "h": round(h / mon_h, 4),
+        },
+    }
+
+
+def import_preset_glossary(
+    preset_id: str,
+    glossary_manager: Any,
+    romaji_fn: Optional[Callable[[str], str]] = None,
+) -> Dict[str, Any]:
+    """Import a game preset's curated MIT-licensed glossary into ``glossary_manager``."""
+    preset = get_preset(preset_id)
+    if preset_id != "azur-promilia" or not preset.get("has_glossary"):
+        raise ValueError(f"No built-in glossary available for preset '{preset_id}'.")
+
+    profile_name = preset.get("glossary_profile_name", "azur_promilia")
+    try:
+        glossary_manager.create_profile(
+            profile_name=profile_name,
+            display_name="Azur Promilia (JP)",
+            description="Curated community terms adapted from ph1-st/game-translation-hud (MIT License).",
+        )
+    except FileExistsError:
+        pass
+
+    added = 0
+    for term in AZUR_PROMILIA_GLOSSARY_TERMS:
+        surface = term["surface"]
+        romaji = romaji_fn(surface) if romaji_fn else ""
+        glossary_manager.add_term(
+            profile_name=profile_name,
+            surface=surface,
+            reading=surface,
+            meaning=term["meaning"],
+            romaji=romaji,
+            pos=term.get("pos", "glossary"),
+            notes=term.get("notes", ""),
+        )
+        added += 1
+
+    return {"profile_name": profile_name, "imported_count": added}

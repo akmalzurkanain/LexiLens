@@ -27,6 +27,10 @@ data/tts_cache/
 data/app_window_profile/
 data/last_region.json
 data/saved_vocab.csv
+data/jamdict.db
+data/translation_dbs/
+data/hud_settings.json
+data/translator_config.json
 logs/
 *.tmp
 LexiLens-Windows.zip

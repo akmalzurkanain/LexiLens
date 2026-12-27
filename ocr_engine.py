@@ -339,6 +339,69 @@ def hamming_distance(hash_a: int, hash_b: int) -> int:
     return (hash_a ^ hash_b).bit_count()
 
 
+def compute_luma_grid(image: Any, grid_w: int = 64, grid_h: int = 36) -> List[int]:
+    """Compute a compact grayscale luminance grid (pure Python, works with PIL or SimpleRGBImage)."""
+    if Image is not None and not isinstance(image, SimpleRGBImage):
+        gray = image.convert("L").resize((grid_w, grid_h), Image.Resampling.BILINEAR)
+        data = gray.get_flattened_data() if hasattr(gray, "get_flattened_data") else gray.getdata()
+        return [int(v) for v in data]
+
+    w, h = getattr(image, "size", (0, 0))
+    rgb = getattr(image, "rgb_bytes", b"")
+    if w <= 0 or h <= 0 or not rgb:
+        return []
+    out: List[int] = []
+    for row in range(grid_h):
+        sy = min(h - 1, int(((row + 0.5) / grid_h) * h))
+        row_off = sy * w * 3
+        for col in range(grid_w):
+            sx = min(w - 1, int(((col + 0.5) / grid_w) * w))
+            off = row_off + sx * 3
+            lum = (rgb[off] * 77 + rgb[off + 1] * 150 + rgb[off + 2] * 29) >> 8
+            out.append(lum)
+    return out
+
+
+def compute_grid_change_ratio(
+    prev_grid: Optional[List[int]],
+    cur_grid: List[int],
+    grid_w: int = 64,
+    grid_h: int = 36,
+    luma_threshold: int = 24,
+) -> float:
+    """Return fraction of cells that changed with >=1 changed 4-connected neighbor.
+
+    Mirrors the speckle-filtering idea from game-translation-hud's capture/change.py:
+    isolated cursor blinks or compression specks are suppressed.
+    """
+    if not prev_grid or not cur_grid or len(prev_grid) != len(cur_grid):
+        return 1.0
+    total = grid_w * grid_h
+    if len(cur_grid) != total:
+        return 1.0
+
+    raw_changed = [abs(a - b) >= luma_threshold for a, b in zip(prev_grid, cur_grid)]
+    if not any(raw_changed):
+        return 0.0
+
+    solid_count = 0
+    for r in range(grid_h):
+        base = r * grid_w
+        for c in range(grid_w):
+            idx = base + c
+            if not raw_changed[idx]:
+                continue
+            if (
+                (c > 0 and raw_changed[idx - 1])
+                or (c + 1 < grid_w and raw_changed[idx + 1])
+                or (r > 0 and raw_changed[idx - grid_w])
+                or (r + 1 < grid_h and raw_changed[idx + grid_w])
+            ):
+                solid_count += 1
+    return solid_count / total
+
+
+
 def _find_japanese_font(size: int = 24) -> Any:
     if ImageFont is None:
         return None

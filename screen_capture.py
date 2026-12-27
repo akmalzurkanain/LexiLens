@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from logger_utils import get_logger
-from ocr_engine import compute_dhash, hamming_distance, open_image_from_rgb
+from ocr_engine import (
+    compute_dhash,
+    compute_grid_change_ratio,
+    compute_luma_grid,
+    hamming_distance,
+    open_image_from_rgb,
+)
 
 _LOG = get_logger("capture")
 
@@ -77,15 +83,19 @@ class ScreenCaptureManager:
         region_file: Path | str = "data/last_region.json",
         snip_hotkey: str = "<alt>+q",
         recapture_hotkey: str = "<alt>+r",
+        overlay_hotkey: str = "<alt>+o",
     ) -> None:
         self.dpi_mode = enable_windows_dpi_awareness()
         self.region_file = Path(region_file)
         self.region_file.parent.mkdir(parents=True, exist_ok=True)
         self.snip_hotkey = snip_hotkey
         self.recapture_hotkey = recapture_hotkey
+        self.overlay_hotkey = overlay_hotkey
         self._lock = threading.RLock()
 
         self._on_capture_callback: Optional[Callable[[Any, CaptureRegion, str], None]] = None
+        self._on_toggle_overlay_callback: Optional[Callable[[], None]] = None
+        self._capture_region_provider: Optional[Callable[[], Optional[CaptureRegion]]] = None
         self._hotkey_listener: Any = None
         self._hotkey_error: Optional[str] = None
 
@@ -94,6 +104,7 @@ class ScreenCaptureManager:
         self._auto_watch_thread: Optional[threading.Thread] = None
         self._auto_watch_stop = threading.Event()
         self._last_dhash: Optional[int] = None
+        self._last_luma_grid: Optional[List[int]] = None
         self._last_error: Optional[str] = None
 
     def has_display(self) -> bool:
@@ -294,8 +305,24 @@ class ScreenCaptureManager:
     ) -> None:
         self._on_capture_callback = callback
 
+    def set_overlay_toggle_callback(
+        self, callback: Optional[Callable[[], None]]
+    ) -> None:
+        self._on_toggle_overlay_callback = callback
+
+    def set_capture_region_provider(
+        self, provider: Optional[Callable[[], Optional[CaptureRegion]]]
+    ) -> None:
+        self._capture_region_provider = provider
+
+    def reset_change_state(self) -> None:
+        """Force the next Auto-Watch frame to run OCR even if pixels look similar."""
+        with self._lock:
+            self._last_dhash = None
+            self._last_luma_grid = None
+
     def start_hotkeys(self) -> bool:
-        """Register global Alt+Q / Alt+R hotkeys if a desktop display session is active."""
+        """Register global Alt+Q / Alt+R / Alt+O hotkeys if a desktop display session is active."""
         if not self.has_display():
             self._hotkey_error = "Headless environment (no DISPLAY); hotkeys inactive."
             return False
@@ -314,10 +341,15 @@ class ScreenCaptureManager:
                     daemon=True,
                 ).start()
 
+            def _trigger_overlay() -> None:
+                if self._on_toggle_overlay_callback is not None:
+                    threading.Thread(target=self._on_toggle_overlay_callback, daemon=True).start()
+
             listener = keyboard.GlobalHotKeys(
                 {
                     self.snip_hotkey: _trigger_snip,
                     self.recapture_hotkey: _trigger_recapture,
+                    self.overlay_hotkey: _trigger_overlay,
                 }
             )
             listener.start()
@@ -370,28 +402,39 @@ class ScreenCaptureManager:
         _LOG.info("Auto-Watch started (interval=%.2fs).", self._auto_watch_interval)
         while not self._auto_watch_stop.is_set() and self._auto_watch_enabled:
             try:
-                region = self.load_last_region()
+                provided = self._capture_region_provider() if self._capture_region_provider else None
+                region = provided or self.load_last_region()
                 if region is None:
                     _LOG.info("Auto-Watch capturing full Monitor 1 screen (no saved region).")
                     img, region = self.capture_full_monitor(monitor_index=1, source="auto_watch")
-                    self._last_dhash = compute_dhash(img)
-                    self._last_error = None
+                    with self._lock:
+                        self._last_dhash = compute_dhash(img)
+                        self._last_luma_grid = compute_luma_grid(img)
+                        self._last_error = None
                 else:
                     img = self.capture_region(region)
                     current_hash = compute_dhash(img)
-                    diff = 999 if self._last_dhash is None else hamming_distance(self._last_dhash, current_hash)
-                    threshold = 10 if region.mode == "fullscreen" else 6
-                    if diff > threshold:
+                    current_grid = compute_luma_grid(img)
+                    with self._lock:
+                        prev_grid = self._last_luma_grid
+                        prev_hash = self._last_dhash
+                    change_ratio = compute_grid_change_ratio(prev_grid, current_grid)
+                    diff = 999 if prev_hash is None else hamming_distance(prev_hash, current_hash)
+                    ratio_threshold = 0.008 if region.mode == "fullscreen" else 0.005
+                    if prev_grid is None or change_ratio >= ratio_threshold:
                         _LOG.info(
-                            "Auto-Watch detected screen change (hamming=%d, threshold=%d, mode=%s, %dx%d).",
+                            "Auto-Watch detected screen change (grid=%.2f%%, thr=%.2f%%, hamming=%d, mode=%s, %dx%d).",
+                            change_ratio * 100.0,
+                            ratio_threshold * 100.0,
                             diff,
-                            threshold,
                             region.mode,
                             region.width,
                             region.height,
                         )
-                        self._last_dhash = current_hash
-                        self._last_error = None
+                        with self._lock:
+                            self._last_dhash = current_hash
+                            self._last_luma_grid = current_grid
+                            self._last_error = None
                         if self._on_capture_callback is not None:
                             self._on_capture_callback(img, region, "auto_watch")
             except Exception as exc:
@@ -408,6 +451,7 @@ class ScreenCaptureManager:
             "hotkeys_active": self._hotkey_listener is not None,
             "hotkey_snip": "Alt + Q",
             "hotkey_recapture": "Alt + R",
+            "hotkey_overlay": "Alt + O",
             "hotkey_error": self._hotkey_error,
             "auto_watch_enabled": self._auto_watch_enabled,
             "auto_watch_interval": self._auto_watch_interval,

@@ -104,8 +104,62 @@ async function loadStatus() {
     $("monitorTopologyInfo").textContent =
       `DPI: ${cap.dpi_mode || "auto"} · ` +
       monitors.map((m) => `#${m.index} (${m.width}x${m.height})`).join("  ");
+
+    if (status.hud) applyHudStatus(status.hud);
   } catch (err) {
     showToast(`Status error: ${err.message}`);
+  }
+}
+
+function applyHudStatus(hud) {
+  if (!hud) return;
+  const ov = hud.overlay || {};
+  state.hudEnabled = Boolean(ov.enabled);
+  const btn = $("hudOverlayBtn");
+  const lbl = $("hudOverlayLabel");
+  if (btn && lbl) {
+    btn.classList.toggle("active", state.hudEnabled);
+    btn.setAttribute("aria-pressed", String(state.hudEnabled));
+    lbl.textContent = state.hudEnabled ? "ON" : "OFF";
+  }
+
+  if ($("hudPresetSelect")) $("hudPresetSelect").value = hud.game_preset || "generic";
+  if ($("hudScanModeSelect")) $("hudScanModeSelect").value = hud.scan_mode || "all";
+  if ($("hudStyleSelect")) $("hudStyleSelect").value = ov.style || "dark_box";
+  if ($("hudMonitorInput")) $("hudMonitorInput").value = ov.monitor_index || 1;
+  if ($("hudFontScaleRange")) {
+    const scale = Number(ov.font_scale || 1.0);
+    $("hudFontScaleRange").value = String(scale);
+    if ($("hudFontScaleVal")) $("hudFontScaleVal").textContent = `${Math.round(scale * 100)}%`;
+  }
+  if ($("hudPlayerNameInput")) $("hudPlayerNameInput").value = hud.player_name || "";
+  if ($("hudShowSpeakerCheck")) $("hudShowSpeakerCheck").checked = ov.show_speaker !== false;
+  if ($("hudShowHudCoversCheck")) $("hudShowHudCoversCheck").checked = ov.show_hud_covers !== false;
+
+  const db = hud.translation_db || {};
+  const badge = $("hudDbStatusBadge");
+  if (badge) {
+    if (db.loaded) {
+      badge.textContent = `${db.active_db} · ${Number(db.line_count || 0).toLocaleString()} lines`;
+    } else if (db.live_cache_count > 0) {
+      badge.textContent = `Live cache: ${db.live_cache_count} lines`;
+    } else {
+      badge.textContent = "Not loaded";
+    }
+  }
+
+  const tr = db.translator || {};
+  if ($("trProviderSelect")) $("trProviderSelect").value = tr.provider || "none";
+  if ($("trModelInput")) $("trModelInput").value = tr.model || "gemma3:4b";
+  if ($("trBaseUrlInput")) $("trBaseUrlInput").value = tr.base_url || "http://127.0.0.1:11434/v1";
+  if ($("trApiKeyInput")) {
+    $("trApiKeyInput").value = "";
+    $("trApiKeyInput").placeholder = tr.has_api_key ? "Saved (leave blank to keep)" : "Optional API key";
+  }
+  if ($("trStatusText")) {
+    $("trStatusText").textContent = tr.provider && tr.provider !== "none"
+      ? `Active: ${tr.provider}${tr.has_api_key ? " (key set)" : ""}`
+      : "Disabled";
   }
 }
 
@@ -155,6 +209,8 @@ function connectWebSocket() {
           return;
         }
         applyCapturePayload(msg.payload);
+      } else if (msg.type === "hud_status" && msg.payload) {
+        applyHudStatus(msg.payload);
       }
     } catch (_) {}
   };
@@ -332,6 +388,30 @@ function renderAnalysis(analysis) {
   $("sentenceHiragana").textContent = analysis.sentence_hiragana || "—";
   $("sentenceRomaji").textContent = analysis.sentence_romaji || "—";
   $("sentenceTranslationText").textContent = analysis.sentence_translation || "—";
+
+  const spkEl = $("speakerBadge");
+  if (spkEl) {
+    const spkJp = analysis.speaker || "";
+    const spkEn = analysis.speaker_en || "";
+    if (spkJp || spkEn) {
+      spkEl.textContent = spkJp && spkEn && spkJp !== spkEn ? `${spkJp} · ${spkEn}` : (spkEn || spkJp);
+      spkEl.classList.remove("hidden");
+    } else {
+      spkEl.classList.add("hidden");
+    }
+  }
+
+  const srcBadge = $("translationSourceBadge");
+  if (srcBadge) {
+    const src = analysis.translation_source || "";
+    if (src === "db" || src === "live" || src === "live_cache" || src === "gloss") {
+      srcBadge.textContent = src === "live_cache" ? "LIVE" : src.toUpperCase();
+      srcBadge.className = `source-pill src-${src === "live_cache" ? "live" : src}`;
+      srcBadge.classList.remove("hidden");
+    } else {
+      srcBadge.classList.add("hidden");
+    }
+  }
 
   const transBox = $("sentenceTranslationBox");
   const isMasked = Boolean(analysis.sentence_masked);
@@ -1145,6 +1225,156 @@ function bindEvents() {
       showToast("Could not access clipboard");
     }
   });
+
+  // HUD Overlay & Translation Database modal
+  if ($("hudOverlayBtn")) {
+    $("hudOverlayBtn").addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/hud/overlay", {
+          method: "POST",
+          body: JSON.stringify({ enabled: !state.hudEnabled }),
+        });
+        applyHudStatus(res);
+        showToast(res.overlay.enabled ? "Monitor 1 HUD Overlay ON (Alt+O)" : "HUD Overlay OFF");
+      } catch (err) {
+        showToast(`Overlay error: ${err.message}`);
+      }
+    });
+  }
+
+  if ($("hudSettingsBtn")) {
+    $("hudSettingsBtn").addEventListener("click", async () => {
+      $("hudModal").classList.remove("hidden");
+      try {
+        const st = await apiJson("/api/hud/status");
+        applyHudStatus(st);
+      } catch (_) {}
+    });
+  }
+
+  if ($("hudFontScaleRange")) {
+    $("hudFontScaleRange").addEventListener("input", (e) => {
+      const val = Number(e.target.value || 1.0);
+      if ($("hudFontScaleVal")) $("hudFontScaleVal").textContent = `${Math.round(val * 100)}%`;
+    });
+  }
+
+  if ($("saveHudSettingsBtn")) {
+    $("saveHudSettingsBtn").addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/hud/overlay", {
+          method: "POST",
+          body: JSON.stringify({
+            game_preset: $("hudPresetSelect").value,
+            scan_mode: $("hudScanModeSelect").value,
+            style: $("hudStyleSelect").value,
+            monitor_index: Number($("hudMonitorInput").value || 1),
+            font_scale: Number($("hudFontScaleRange").value || 1.0),
+            player_name: $("hudPlayerNameInput").value.trim(),
+            show_speaker: $("hudShowSpeakerCheck").checked,
+            show_hud_covers: $("hudShowHudCoversCheck").checked,
+          }),
+        });
+        applyHudStatus(res);
+        showToast("Overlay & layout settings saved");
+      } catch (err) {
+        showToast(`Save failed: ${err.message}`);
+      }
+    });
+  }
+
+  async function runDbSync(customUrl) {
+    const btn = customUrl ? $("syncCustomDbBtn") : $("syncAzurDbBtn");
+    if (btn) btn.disabled = true;
+    showToast("Downloading & verifying translation database...", 4000);
+    try {
+      const res = await apiJson("/api/hud/db/sync", {
+        method: "POST",
+        body: JSON.stringify({ url: customUrl || null, game: "azur-promilia", lang: "en" }),
+      });
+      const st = await apiJson("/api/hud/status");
+      applyHudStatus(st);
+      showToast(`Loaded ${res.active_db} (${Number(res.line_count || 0).toLocaleString()} lines)`);
+    } catch (err) {
+      showToast(`DB download failed: ${err.message}`, 4500);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  if ($("syncAzurDbBtn")) {
+    $("syncAzurDbBtn").addEventListener("click", () => runDbSync(""));
+  }
+  if ($("syncCustomDbBtn")) {
+    $("syncCustomDbBtn").addEventListener("click", () => {
+      const url = ($("customDbUrlInput").value || "").trim();
+      if (!url) return showToast("Paste a Google Drive or .sqlite URL first");
+      runDbSync(url);
+    });
+  }
+
+  if ($("uploadDbBtn") && $("dbFileInput")) {
+    $("uploadDbBtn").addEventListener("click", () => $("dbFileInput").click());
+    $("dbFileInput").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      showToast("Verifying & importing SQLite database...");
+      try {
+        const res = await fetch("/api/hud/db/upload", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        const st = await apiJson("/api/hud/status");
+        applyHudStatus(st);
+        showToast(`Imported ${data.active_db} (${Number(data.line_count || 0).toLocaleString()} lines)`);
+      } catch (err) {
+        showToast(`Import failed: ${err.message}`, 4000);
+      } finally {
+        e.target.value = "";
+      }
+    });
+  }
+
+  if ($("importAzurGlossaryBtn")) {
+    $("importAzurGlossaryBtn").addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/hud/import-game-glossary", {
+          method: "POST",
+          body: JSON.stringify({ preset_id: "azur-promilia", activate: true }),
+        });
+        state.profiles = res.profiles || state.profiles;
+        state.activeProfile = res.active_profile || state.activeProfile;
+        renderProfileDropdowns();
+        showToast(`Imported ${res.imported_count} Azur Promilia terms`);
+        await analyzeCurrentText();
+      } catch (err) {
+        showToast(`Glossary import failed: ${err.message}`);
+      }
+    });
+  }
+
+  if ($("saveTranslatorBtn")) {
+    $("saveTranslatorBtn").addEventListener("click", async () => {
+      try {
+        const keyVal = $("trApiKeyInput").value;
+        const payload = {
+          provider: $("trProviderSelect").value,
+          model: $("trModelInput").value.trim() || "gemma3:4b",
+          base_url: $("trBaseUrlInput").value.trim() || "http://127.0.0.1:11434/v1",
+        };
+        if (keyVal) payload.api_key = keyVal;
+        const res = await apiJson("/api/hud/translator", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (res.hud) applyHudStatus(res.hud);
+        showToast("Live translator settings saved");
+      } catch (err) {
+        showToast(`Translator save failed: ${err.message}`);
+      }
+    });
+  }
 }
 
 document.addEventListener("DOMContentLoaded", initApp);

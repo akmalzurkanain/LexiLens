@@ -41,11 +41,20 @@
       </button>
 
       <select id="autoWatchIntervalSelect" class="select-input select-compact" title="Auto-Watch scan speed">
+        <option value="0.8">0.8s</option>
+        <option value="1.5">1.5s</option>
         <option value="2.5">2.5s</option>
         <option value="3.5" selected>3.5s</option>
         <option value="5">5s</option>
         <option value="8">8s</option>
       </select>
+
+      <button id="hudOverlayBtn" class="btn btn-toggle btn-sm" aria-pressed="false" title="Show English overlay on Monitor 1 (Alt + O)">
+        <span class="watch-indicator"></span>
+        <span>HUD Overlay: <strong id="hudOverlayLabel">OFF</strong></span>
+      </button>
+
+      <button id="hudSettingsBtn" class="btn btn-ghost btn-sm" title="Overlay, Game Layout &amp; Translation DB Settings">⚙ HUD</button>
 
       <button id="pauseLiveBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Freeze or resume live updates while reading">⏸ Freeze</button>
 
@@ -122,6 +131,7 @@
 
       <!-- Hero Sentence Card -->
       <section class="panel hero-card">
+        <div id="speakerBadge" class="speaker-badge hidden"></div>
         <div class="hero-top">
           <div class="hero-sentence-wrap">
             <textarea
@@ -161,7 +171,7 @@
         <!-- Click-to-Reveal English Translation Bar -->
         <div id="sentenceTranslationBox" class="translation-bar masked" title="Click to reveal or hide translation">
           <div class="translation-bar-head">
-            <span class="line-label">English Meaning</span>
+            <span class="line-label">English Meaning <span id="translationSourceBadge" class="source-pill hidden"></span></span>
             <span id="translationMaskBadge" class="mask-pill">Click to reveal</span>
           </div>
           <div id="sentenceTranslationText" class="translation-text blur-target">—</div>
@@ -370,6 +380,109 @@
           <span id="installLogPath" class="log-path"></span>
         </div>
         <pre id="installLogContent" class="log-box"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Monitor 1 HUD Overlay, Game Layout & Translation DB -->
+  <div id="hudModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3>HUD Overlay &amp; Translation Database</h3>
+        <button class="icon-close" data-close="hudModal">✕</button>
+      </div>
+
+      <div class="hud-modal-body">
+        <div class="hud-section">
+          <h4>Game Layout &amp; Overlay</h4>
+          <div class="hud-grid">
+            <label>Game Preset
+              <select id="hudPresetSelect" class="select-input">
+                <option value="generic">Generic (Full Screen)</option>
+                <option value="azur-promilia">Azur Promilia (JP)</option>
+              </select>
+            </label>
+            <label>Scan Mode
+              <select id="hudScanModeSelect" class="select-input">
+                <option value="all">All Screen Text</option>
+                <option value="dialogue">Dialogue Only (Faster)</option>
+              </select>
+            </label>
+            <label>Overlay Style
+              <select id="hudStyleSelect" class="select-input">
+                <option value="dark_box">Dark Box</option>
+                <option value="outlined_text">White Text + Outline</option>
+              </select>
+            </label>
+            <label>Monitor #
+              <input type="number" id="hudMonitorInput" min="1" value="1" class="num-input" />
+            </label>
+            <label>Text Size (<span id="hudFontScaleVal">100%</span>)
+              <input type="range" id="hudFontScaleRange" min="0.7" max="1.5" step="0.05" value="1.0" />
+            </label>
+            <label>Player Name (optional)
+              <input type="text" id="hudPlayerNameInput" class="text-input" placeholder="For {player} lines" />
+            </label>
+          </div>
+          <div class="hud-checks">
+            <label class="switch-label">
+              <input type="checkbox" id="hudShowSpeakerCheck" checked />
+              <span>Show speaker name</span>
+            </label>
+            <label class="switch-label">
+              <input type="checkbox" id="hudShowHudCoversCheck" checked />
+              <span>Show HUD labels (quests/prompts)</span>
+            </label>
+          </div>
+          <div class="hud-row-actions">
+            <button id="saveHudSettingsBtn" type="button" class="btn btn-primary btn-sm">Save Overlay Settings</button>
+            <a href="/overlay" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Open OBS / Browser Overlay</a>
+          </div>
+          <p class="hud-tip">Tip: Run your game in Borderless Windowed mode on Monitor 1 so the overlay renders cleanly on top. Press <strong>Alt+O</strong> anytime to toggle.</p>
+        </div>
+
+        <div class="hud-section">
+          <div class="log-section-head">
+            <h4>Translation Database</h4>
+            <span id="hudDbStatusBadge" class="muted-tag">Not loaded</span>
+          </div>
+          <div class="hud-row-actions">
+            <button id="syncAzurDbBtn" type="button" class="btn btn-secondary btn-sm">⬇ Download Azur Promilia (EN) DB</button>
+            <button id="importAzurGlossaryBtn" type="button" class="btn btn-secondary btn-sm">📚 Import Azur Promilia Glossary</button>
+            <button id="uploadDbBtn" type="button" class="btn btn-ghost btn-sm">📁 Upload .sqlite</button>
+            <input type="file" id="dbFileInput" accept=".sqlite,.db" hidden />
+          </div>
+          <div class="hud-inline-form">
+            <input type="url" id="customDbUrlInput" class="text-input" placeholder="Paste Google Drive folder/file or direct .sqlite URL..." />
+            <button id="syncCustomDbBtn" type="button" class="btn btn-ghost btn-sm">Download</button>
+          </div>
+        </div>
+
+        <details class="hud-section hud-details">
+          <summary>Optional Live Translator (Fallback for missing lines)</summary>
+          <div class="hud-grid" style="margin-top: 10px;">
+            <label>Provider
+              <select id="trProviderSelect" class="select-input">
+                <option value="none">Off (DB / Gloss only)</option>
+                <option value="openai_compatible">Ollama / OpenAI-Compatible</option>
+                <option value="deepl">DeepL API</option>
+              </select>
+            </label>
+            <label>Model (for Ollama / OpenAI)
+              <input type="text" id="trModelInput" class="text-input" placeholder="gemma3:4b" />
+            </label>
+            <label>Base URL
+              <input type="text" id="trBaseUrlInput" class="text-input" placeholder="http://127.0.0.1:11434/v1" />
+            </label>
+            <label>API Key (stored locally, never logged)
+              <input type="password" id="trApiKeyInput" class="text-input" placeholder="Leave blank to keep existing" />
+            </label>
+          </div>
+          <div class="hud-row-actions" style="margin-top: 8px;">
+            <button id="saveTranslatorBtn" type="button" class="btn btn-secondary btn-sm">Save Translator</button>
+            <span id="trStatusText" class="muted"></span>
+          </div>
+        </details>
       </div>
     </div>
   </div>

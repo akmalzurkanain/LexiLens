@@ -29,7 +29,15 @@
 
 - **`🖥 Capture Full Screen`:** Captures all visible text across Monitor 1 (top-left quests, top-right HUD, bottom-right prompts, dialogue) and displays clickable boxes + per-region English translations.
 - **`✂ Snip (Alt + Q)` & `⟳ Re-Capture (Alt + R)`:** Draw a region box once on Monitor 1 and press `Alt + R` as dialogue advances without stealing game focus.
-- **`Auto-Watch`:** Silently polls Monitor 1 using perceptual frame hashing (`dhash`) and pushes new translations to Monitor 2 automatically.
+- **`HUD Overlay (Alt + O)`:** Optional transparent, click-through, always-on-top English overlay rendered directly over **Monitor 1** using pure-Python Win32 APIs (`ctypes` + `user32.dll`/`gdi32.dll`, zero unsigned binaries). Excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`) so LexiLens never reads its own English. Works best with the game in **Borderless Windowed** mode.
+- **`⚙ HUD` Settings Modal:**
+  - **Game Layout Preset:** `Generic (Full Screen)` or `Azur Promilia (JP)` (16:9 dialogue band, speaker-name separation, HUD noise filtering).
+  - **Scan Mode:** `All Screen Text` or `Dialogue Only (Faster)`.
+  - **Translation Database Sync:** 1-click download from a public Google Drive folder (validated & sanitized into a clean SQLite DB) or local `.sqlite` upload, with normalization, `{n}`/`{player}` templates, `×N` counts, key-prompt labels, and pure-Python fuzzy matching.
+  - **1-Click Starter Glossary:** Import the curated MIT-licensed Azur Promilia character/term glossary on demand (`glossaries/general.json` stays the sole default).
+  - **Optional Live Translator Fallback:** Off by default; optionally configure local Ollama / OpenAI-compatible endpoints or DeepL for lines missing from the DB (cached locally).
+- **`/overlay` Browser Source:** Transparent web overlay page (add `?obs=1` for OBS Browser Source streaming).
+- **`Auto-Watch`:** Silently polls Monitor 1 using speckle-filtered luminance-grid change detection (`compute_luma_grid`) and perceptual hashing, pushing updates to Monitor 2 and the HUD overlay automatically.
 - **`Always reveal on new capture (hands-free)`:** Unmasks English translations automatically for controller play.
 
 ---
@@ -40,15 +48,18 @@
 ├── Start-LexiLens.bat          # One-click Windows launcher (auto-setup + desktop window)
 ├── Build-Windows-Exe.bat       # One-click standalone LexiLens.exe PyInstaller builder
 ├── desktop_app.py              # Native desktop window wrapper (pywebview / Edge --app mode)
-├── main.py                     # FastAPI server, REST/WebSocket live sync routes, PyInstaller bundle support
+├── main.py                     # FastAPI server + pure-Python Starlette fallback & WebSocket sync
+├── overlay_hud.py              # Pure-Python Win32 click-through Monitor 1 HUD overlay (WDA_EXCLUDEFROMCAPTURE)
+├── translation_db.py           # Text normalization, templates, Drive sync, safe SQLite sanitizer & live translator
+├── game_profiles.py            # Per-game layout presets, HUD clutter filter, speaker split & glossary import
 ├── screen_capture.py           # Windows Per-Monitor DPI V2 awareness, full-monitor & region mss capture
-├── ocr_engine.py               # BaseOCREngine + RapidOCR scene detector + manga-ocr/Tesseract recognition
+├── ocr_engine.py               # BaseOCREngine + WinRT OCR / RapidOCR + luma-grid change detector
 ├── glossary_manager.py         # Per-game JSON profile CRUD + greedy longest-match pre-tokenization
-├── nlp_analyzer.py             # BaseLanguageAnalyzer + JapaneseNLPAnalyzer (fugashi, pykakasi, jamdict)
+├── nlp_analyzer.py             # BaseLanguageAnalyzer + JapaneseNLPAnalyzer (pykakasi, jamdict)
 ├── tts_engine.py               # BaseTTSEngine + JapaneseTTSEngine (edge-tts cached + pyttsx3 fallback)
 ├── quiz_manager.py             # saved_vocab.csv persistence, SM-2 spaced repetition, Anki CSV export
 ├── glossaries/general.json     # Default shared gaming & media glossary
-├── ui/                         # Monitor 2 dark-mode companion UI
+├── ui/                         # Monitor 2 companion UI + transparent /overlay browser source
 └── tests/                      # Automated pytest suite
 ```
 
@@ -63,3 +74,9 @@ Run tests:
 ```bash
 pytest -v
 ```
+
+---
+
+## Attribution
+- Text normalization rules, template key conventions, Google Drive folder indexing format, Azur Promilia (JP) 16:9 layout coordinates, and curated starter glossary entries were adapted from [`ph1-st/game-translation-hud`](https://github.com/ph1-st/game-translation-hud) (MIT License).
+

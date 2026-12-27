@@ -1,0 +1,350 @@
+"""Offline tests for LexiLens v1.1.0 Monitor 1 HUD Overlay, Translation DB,
+Game Layout Presets, Luminance-Grid Change Detector, and Starlette/FastAPI HUD routes.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from pathlib import Path
+
+os.environ["LEXILENS_DISABLE_MANGA_OCR"] = "1"
+os.environ["LEXILENS_ENABLE_HOTKEYS"] = "0"
+
+import pytest
+from fastapi.testclient import TestClient
+
+import main
+from game_profiles import (
+    compute_dialogue_capture_region,
+    filter_and_group_regions,
+    import_preset_glossary,
+)
+from glossary_manager import GlossaryManager
+from nlp_analyzer import LanguageAnalyzerRegistry
+from ocr_engine import SimpleRGBImage, compute_grid_change_ratio, compute_luma_grid
+from overlay_hud import OverlayHUDManager, build_overlay_covers
+from quiz_manager import QuizManager
+from screen_capture import ScreenCaptureManager
+from translation_db import (
+    TranslationDBManager,
+    bare_key,
+    fill_template,
+    fold_key,
+    format_key_prompts,
+    normalize_key,
+    parse_drive_folder_html,
+    sanitize_sqlite_file,
+    strip_count_suffix,
+    templatize,
+)
+
+
+def _make_sample_sqlite(path: Path, include_evil_trigger: bool = False) -> bytes:
+    """Create a minimal valid translation SQLite database for testing."""
+    with sqlite3.connect(str(path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (
+                source TEXT PRIMARY KEY,
+                translation TEXT NOT NULL,
+                type TEXT,
+                notes TEXT
+            );
+            """
+        )
+        if include_evil_trigger:
+            conn.executescript(
+                """
+                CREATE TABLE evil_audit (msg TEXT);
+                CREATE TRIGGER evil_trig AFTER INSERT ON lines
+                BEGIN
+                    INSERT INTO evil_audit VALUES ('pwned');
+                END;
+                CREATE VIEW evil_view AS SELECT * FROM lines;
+                """
+            )
+        conn.execute("INSERT INTO meta VALUES ('game', 'azur-promilia')")
+        conn.executemany(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("おはよう！", "おはよう！", "テララ", "dialogue", 0, "Good morning!", "human", "batch"),
+                ("レベルが{n}に上がった！", "レベルが10に上がった！", None, "hud", 1, "Reached Level {n}!", "reviewed", "batch"),
+                ("繊維", "繊維", None, "hud", 0, "Fiber", "reviewed", "batch"),
+                ("回避する", "回避する", None, "hud", 0, "Press MainInput/MainEvade to dodge", "machine", "batch"),
+                ("キボと一緒に冒険しよう！", "キボと一緒に冒険しよう！", "ルルカ", "dialogue", 0, "Let's adventure with Kibo!", "reviewed", "batch"),
+                ("{player}、こっちへ！", "アキラ、こっちへ！", "テララ", "dialogue", 1, "Over here, {player}!", "human", "batch"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO names VALUES (?, ?, ?, ?)",
+            [
+                ("テララ", "Terara", "character", ""),
+                ("ルルカ", "Luluka", "character", ""),
+            ],
+        )
+        conn.commit()
+    return path.read_bytes()
+
+
+def test_normalization_templates_counts_and_key_prompts() -> None:
+    assert normalize_key("『おはよう!!』…") == "「おはよう！！」…"
+    assert normalize_key("ちょっと待ってー") == "ちよつと待つてー"
+    assert fold_key("ゾンド") == "ンント"
+    assert bare_key("「おはよう！」") == "おはよう"
+
+    t = templatize("アキラは1,250ゴールドを手に入れた！", player_name="アキラ")
+    assert "{player}" in t.key and "{n}" in t.key
+    assert t.values == ["1250"]
+    assert fill_template("{player} got {n} gold!", t) == "アキラ got 1250 gold!"
+
+    base, suffix = strip_count_suffix("繊維×2")
+    assert base == "繊維"
+    assert suffix == " ×2"
+    assert strip_count_suffix("剣+5") == ("剣", " +5")
+
+    assert format_key_prompts("Press MainInput/MainEvade or UI/Submit!") == "Press [Evade] or [Submit]!"
+    assert format_key_prompts("Move GamepadUI/Common_RStickMove") == "Move [R Stick Move]"
+
+
+def test_drive_folder_html_parsing_picks_newest_version() -> None:
+    sample_html = """
+    <div id="entry-old_id_1"><div class="flip-entry-title">azur-promilia.en.2026.11.20.sqlite</div></div>
+    <div id="entry-new_id_2"><div class="flip-entry-title">azur-promilia.en.2026.11.30.sqlite</div></div>
+    <div id="entry-es_id_3"><div class="flip-entry-title">azur-promilia.es.2026.12.01.sqlite</div></div>
+    """
+    picked = parse_drive_folder_html(sample_html, game="azur-promilia", lang="en")
+    assert picked["file_id"] == "new_id_2"
+    assert picked["version"] == "2026.11.30"
+    assert "new_id_2" in picked["download_url"]
+
+    with pytest.raises(ValueError):
+        parse_drive_folder_html("<html>login page</html>")
+
+
+def test_sqlite_sanitizer_and_multi_tier_lookup(tmp_path: Path) -> None:
+    # Reject non-SQLite bytes
+    bad_file = tmp_path / "bad.sqlite"
+    bad_file.write_bytes(b"<html>not a db</html>")
+    with pytest.raises(ValueError):
+        sanitize_sqlite_file(bad_file, tmp_path / "out_bad.sqlite")
+
+    # Sanitize DB and ensure foreign triggers/views are dropped
+    raw_path = tmp_path / "raw.sqlite"
+    _make_sample_sqlite(raw_path, include_evil_trigger=True)
+    clean_path = tmp_path / "clean.sqlite"
+    stats = sanitize_sqlite_file(raw_path, clean_path)
+    assert stats["lines"] == 6
+    assert stats["names"] == 2
+
+    with sqlite3.connect(str(clean_path)) as conn:
+        objs = {r[0] for r in conn.execute("SELECT type FROM sqlite_master").fetchall()}
+        assert "trigger" not in objs
+        assert "view" not in objs
+
+    mgr = TranslationDBManager(data_dir=tmp_path / "dbs", config_path=tmp_path / "tr.json")
+    mgr.load_active_db(clean_path)
+
+    # Exact
+    assert mgr.lookup("おはよう！")["translation"] == "Good morning!"
+    # Folded (voiced/punctuation mismatch)
+    assert mgr.lookup("おはよう")["translation"] == "Good morning!"
+    # Template {n}
+    assert mgr.lookup("レベルが42に上がった！")["translation"] == "Reached Level 42!"
+    # Template {player}
+    assert mgr.lookup("ケン、こっちへ！", player_name="ケン")["translation"] == "Over here, ケン!"
+    # Count suffix
+    assert mgr.lookup("繊維×3")["translation"] == "Fiber ×3"
+    # Key prompt formatting
+    assert mgr.lookup("回避する")["translation"] == "Press [Evade] to dodge"
+    # Fuzzy match (1 wrong char inside a longer sentence)
+    fuzzy_hit = mgr.lookup("キボと一緒に冒険しよう!")
+    assert fuzzy_hit is not None and fuzzy_hit["translation"] == "Let's adventure with Kibo!"
+    # Speaker name lookup
+    assert mgr.lookup_name("テララ") == "Terara"
+
+
+def test_game_profiles_noise_filter_dialogue_merge_and_cover_projection() -> None:
+    regions = [
+        {"id": 0, "text": "UID: 12345678", "box": [10, 1050, 120, 20], "norm_box": {"x": 0.01, "y": 0.97, "w": 0.08, "h": 0.02}},
+        {"id": 1, "text": "42ms", "box": [1800, 10, 50, 20], "norm_box": {"x": 0.94, "y": 0.01, "w": 0.03, "h": 0.02}},
+        {"id": 2, "text": "1200/3000", "box": [200, 900, 100, 20], "norm_box": {"x": 0.10, "y": 0.83, "w": 0.06, "h": 0.02}},
+        {"id": 3, "text": "テララ", "box": [900, 835, 120, 32], "norm_box": {"x": 0.46, "y": 0.77, "w": 0.06, "h": 0.03}},
+        {"id": 4, "text": "おはよう！", "box": [780, 900, 360, 38], "norm_box": {"x": 0.40, "y": 0.83, "w": 0.20, "h": 0.035}},
+        {"id": 5, "text": "今日もいい天気だね。", "box": [720, 945, 480, 38], "norm_box": {"x": 0.37, "y": 0.875, "w": 0.26, "h": 0.035}},
+        {"id": 6, "text": "芽吹の谷へ向かう", "box": [60, 260, 240, 30], "norm_box": {"x": 0.03, "y": 0.24, "w": 0.13, "h": 0.028}},
+    ]
+
+    grouped = filter_and_group_regions(regions, preset_id="azur-promilia", scan_mode="all")
+    assert len(grouped) == 2
+    dlg = grouped[0]
+    assert dlg["kind"] == "dialogue"
+    assert dlg["speaker"] == "テララ"
+    assert dlg["text"] == "おはよう！今日もいい天気だね。"
+    assert grouped[1]["text"] == "芽吹の谷へ向かう"
+
+    dlg_only = filter_and_group_regions(regions, preset_id="azur-promilia", scan_mode="dialogue")
+    assert len(dlg_only) == 1
+    assert dlg_only[0]["kind"] == "dialogue"
+
+    mon = {"left": 0, "top": 0, "width": 1920, "height": 1080, "index": 1}
+    band = compute_dialogue_capture_region(mon, "azur-promilia")
+    assert band is not None and band["width"] > 1000 and band["top"] > 700
+
+    # Test cover projection onto Monitor 1 from a dialogue-band capture
+    covers = build_overlay_covers(
+        blocks=[
+            {
+                "sentence": "おはよう！",
+                "display_translation": "Good morning!",
+                "speaker_en": "Terara",
+                "kind": "dialogue",
+                "align": "center",
+                "norm_box": {"x": 0.25, "y": 0.5, "w": 0.5, "h": 0.15},
+            }
+        ],
+        capture_region=band,
+        monitor=mon,
+    )
+    assert len(covers) == 1
+    assert covers[0].speaker == "Terara"
+    assert covers[0].y > 700
+    assert 0.65 < covers[0].norm_y < 0.98
+
+    # Headless overlay manager stays safe on Linux
+    ov = OverlayHUDManager()
+    st = ov.configure(enabled=True, style="outlined_text", font_scale=1.2, monitor=mon)
+    assert st["style"] == "outlined_text"
+    assert st["font_scale"] == 1.2
+
+
+def test_luma_grid_suppresses_single_cell_speckle() -> None:
+    w, h = 64, 36
+    base = SimpleRGBImage((w, h), bytes([80, 80, 80] * (w * h)))
+    g1 = compute_luma_grid(base, grid_w=w, grid_h=h)
+
+    # Single bright pixel speckle -> ratio should stay 0.0
+    speck_buf = bytearray([80, 80, 80] * (w * h))
+    idx = (10 * w + 10) * 3
+    speck_buf[idx : idx + 3] = b"\xff\xff\xff"
+    g_speck = compute_luma_grid(SimpleRGBImage((w, h), bytes(speck_buf)), grid_w=w, grid_h=h)
+    assert compute_grid_change_ratio(g1, g_speck, grid_w=w, grid_h=h) == 0.0
+
+    # Contiguous block change (like a new dialogue line) -> detected
+    blk_buf = bytearray([80, 80, 80] * (w * h))
+    for r in range(28, 33):
+        for c in range(12, 40):
+            off = (r * w + c) * 3
+            blk_buf[off : off + 3] = b"\xf0\xf0\xf0"
+    g_blk = compute_luma_grid(SimpleRGBImage((w, h), bytes(blk_buf)), grid_w=w, grid_h=h)
+    assert compute_grid_change_ratio(g1, g_blk, grid_w=w, grid_h=h) > 0.05
+
+
+@pytest.fixture()
+def hud_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    gm = GlossaryManager(tmp_path / "glossaries")
+    monkeypatch.setattr(main.runtime, "glossary_manager", gm)
+    monkeypatch.setattr(
+        main.runtime,
+        "nlp_analyzer",
+        LanguageAnalyzerRegistry.get_analyzer("ja", glossary_manager=gm),
+    )
+    monkeypatch.setattr(main.runtime, "quiz_manager", QuizManager(tmp_path / "saved_vocab.csv"))
+    monkeypatch.setattr(
+        main.runtime,
+        "capture_manager",
+        ScreenCaptureManager(region_file=tmp_path / "last_region.json"),
+    )
+    monkeypatch.setattr(
+        main.runtime,
+        "translation_db",
+        TranslationDBManager(
+            data_dir=tmp_path / "translation_dbs",
+            config_path=tmp_path / "translator_config.json",
+        ),
+    )
+    monkeypatch.setattr(main.runtime, "overlay_hud", OverlayHUDManager())
+    monkeypatch.setattr(main.runtime, "_hud_settings_path", tmp_path / "hud_settings.json")
+    monkeypatch.setattr(main.runtime, "hud_game_preset", "generic")
+    monkeypatch.setattr(main.runtime, "hud_scan_mode", "all")
+    monkeypatch.setattr(main.runtime, "active_profile", "general")
+    return TestClient(main.app)
+
+
+def test_hud_api_routes_and_starlette_parity(hud_client: TestClient, tmp_path: Path) -> None:
+    # /overlay HTML route
+    ov_res = hud_client.get("/overlay")
+    assert ov_res.status_code == 200
+    assert "LexiLens HUD Overlay" in ov_res.text
+
+    # Status route
+    st = hud_client.get("/api/hud/status")
+    assert st.status_code == 200
+    assert st.json()["game_preset"] == "generic"
+
+    # Configure overlay
+    cfg = hud_client.post(
+        "/api/hud/overlay",
+        json={
+            "enabled": True,
+            "game_preset": "azur-promilia",
+            "scan_mode": "dialogue",
+            "style": "outlined_text",
+            "font_scale": 1.25,
+            "player_name": "Akira",
+        },
+    )
+    assert cfg.status_code == 200
+    data = cfg.json()
+    assert data["game_preset"] == "azur-promilia"
+    assert data["scan_mode"] == "dialogue"
+    assert data["overlay"]["enabled"] is True
+    assert data["overlay"]["style"] == "outlined_text"
+
+    # Upload SQLite translation DB
+    db_bytes = _make_sample_sqlite(tmp_path / "up.sqlite")
+    up = hud_client.post(
+        "/api/hud/db/upload",
+        files={"file": ("azur-promilia.en.test.sqlite", db_bytes, "application/octet-stream")},
+    )
+    assert up.status_code == 200
+    assert up.json()["line_count"] == 6
+
+    # Configure live translator & verify API key is masked
+    tr = hud_client.post(
+        "/api/hud/translator",
+        json={
+            "provider": "openai_compatible",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "model": "gemma3:4b",
+            "api_key": "super-secret-token-123",
+        },
+    )
+    assert tr.status_code == 200
+    assert "super-secret-token-123" not in tr.text
+    assert tr.json()["translator"]["api_key_masked"] == "***"
+    assert tr.json()["translator"]["has_api_key"] is True
+
+    # Import Azur Promilia glossary on demand
+    gl = hud_client.post("/api/hud/import-game-glossary", json={"preset_id": "azur-promilia", "activate": True})
+    assert gl.status_code == 200
+    assert gl.json()["profile_name"] == "azur_promilia"
+    assert gl.json()["imported_count"] >= 35
+
+    # Verify Starlette fallback parity too
+    star_app = main._create_starlette_app()
+    star_client = TestClient(star_app)
+    assert star_client.get("/overlay").status_code == 200
+    assert star_client.get("/api/hud/status").status_code == 200
+    assert star_client.post("/api/hud/overlay", json={"style": "dark_box"}).status_code == 200

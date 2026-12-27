@@ -40,6 +40,13 @@ except (ImportError, OSError):
     FastAPI = None  # type: ignore
     HAS_FASTAPI = False
 
+from game_profiles import (
+    compute_dialogue_capture_region,
+    filter_and_group_regions,
+    get_preset,
+    import_preset_glossary,
+    list_presets_summary,
+)
 from glossary_manager import GlossaryManager
 from logger_utils import get_logger, read_logs
 from nlp_analyzer import (
@@ -55,8 +62,10 @@ from ocr_engine import (
     generate_sample_fullscreen_hud_image,
     open_image_bytes,
 )
+from overlay_hud import OverlayHUDManager, build_overlay_covers
 from quiz_manager import QuizManager
 from screen_capture import CaptureRegion, ScreenCaptureManager
+from translation_db import TranslationDBManager, format_key_prompts
 from tts_engine import TTSEngineRegistry
 
 _LOG = get_logger("server")
@@ -190,17 +199,156 @@ class CompanionRuntime:
         self.capture_manager = ScreenCaptureManager(
             region_file=BASE_DIR / "data" / "last_region.json"
         )
+        self.translation_db = TranslationDBManager(
+            data_dir=BASE_DIR / "data" / "translation_dbs",
+            config_path=BASE_DIR / "data" / "translator_config.json",
+        )
+        self.translation_db.load_active_db()
+        self.overlay_hud = OverlayHUDManager()
+        self._hud_settings_path = BASE_DIR / "data" / "hud_settings.json"
+        self.hud_game_preset = "generic"
+        self.hud_scan_mode = "all"  # "all" | "dialogue"
+        self.player_name = ""
+        self._load_hud_settings()
+
         self._kakasi = pykakasi.kakasi()
         self._lock = threading.RLock()
         self.active_profile = "general"
         self.reveal_all_default = False
         self.latest_capture: Optional[Dict[str, Any]] = None
+        self._last_capture_region: Optional[CaptureRegion] = None
         self._last_autowatch_signature: str = ""
         self._last_autowatch_sentences: Set[str] = set()
         self.ws_clients: Set[WebSocket] = set()
         self.event_loop: Optional[asyncio.AbstractEventLoop] = None
 
         self.capture_manager.set_capture_callback(self._on_desktop_capture)
+        self.capture_manager.set_capture_region_provider(self._resolve_auto_watch_region)
+        self.capture_manager.set_overlay_toggle_callback(self._toggle_overlay_from_hotkey)
+
+    def _load_hud_settings(self) -> None:
+        if not self._hud_settings_path.exists():
+            return
+        try:
+            data = json.loads(self._hud_settings_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            self.hud_game_preset = str(data.get("game_preset") or "generic")
+            self.hud_scan_mode = "dialogue" if data.get("scan_mode") == "dialogue" else "all"
+            self.player_name = str(data.get("player_name") or "")
+            self.overlay_hud.configure(
+                style=data.get("overlay_style"),
+                font_scale=data.get("font_scale"),
+                monitor_index=data.get("monitor_index"),
+                show_speaker=data.get("show_speaker"),
+                show_hud_covers=data.get("show_hud_covers"),
+            )
+        except Exception as exc:
+            _LOG.warning("Failed to load HUD settings: %s", exc)
+
+    def _save_hud_settings(self) -> None:
+        try:
+            self._hud_settings_path.parent.mkdir(parents=True, exist_ok=True)
+            ov = self.overlay_hud.get_status()
+            payload = {
+                "game_preset": self.hud_game_preset,
+                "scan_mode": self.hud_scan_mode,
+                "player_name": self.player_name,
+                "overlay_style": ov["style"],
+                "font_scale": ov["font_scale"],
+                "monitor_index": ov["monitor_index"],
+                "show_speaker": ov["show_speaker"],
+                "show_hud_covers": ov["show_hud_covers"],
+            }
+            self._hud_settings_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception as exc:
+            _LOG.warning("Failed to save HUD settings: %s", exc)
+
+    def _get_target_monitor(self, monitor_index: Optional[int] = None) -> Dict[str, Any]:
+        idx = monitor_index or self.overlay_hud.monitor_index or 1
+        monitors = self.capture_manager.get_monitors()
+        return next((m for m in monitors if int(m.get("index", 1)) == int(idx)), monitors[0])
+
+    def _resolve_auto_watch_region(self) -> Optional[CaptureRegion]:
+        if self.hud_scan_mode != "dialogue":
+            return None
+        mon = self._get_target_monitor()
+        band = compute_dialogue_capture_region(mon, preset_id=self.hud_game_preset)
+        if not band:
+            return None
+        return CaptureRegion(
+            left=int(band["left"]),
+            top=int(band["top"]),
+            width=int(band["width"]),
+            height=int(band["height"]),
+            monitor_index=int(band["monitor_index"]),
+            mode="dialogue_band",
+        )
+
+    def _toggle_overlay_from_hotkey(self) -> None:
+        new_state = not self.overlay_hud.enabled
+        mon = self._get_target_monitor()
+        self.overlay_hud.configure(enabled=new_state, monitor=mon)
+        if new_state:
+            self._reproject_latest_covers()
+        self.schedule_broadcast({"type": "hud_status", "payload": self.handle_hud_status()})
+
+    def _lookup_speaker_en(self, speaker_jp: str, profile_name: str) -> str:
+        clean = (speaker_jp or "").strip()
+        if not clean:
+            return ""
+        from_db = self.translation_db.lookup_name(clean)
+        if from_db:
+            return from_db
+        try:
+            merged = self.glossary_manager.get_merged_terms(profile_name)
+            entry = merged.get(clean)
+            if entry and entry.meaning:
+                return str(entry.meaning)
+        except Exception:
+            pass
+        romaji = self._to_romaji(clean).strip()
+        return romaji.title() if romaji else ""
+
+    def _compute_capture_norm_offset(
+        self,
+        capture_region: Optional[CaptureRegion],
+        monitor: Dict[str, Any],
+    ) -> Optional[Dict[str, float]]:
+        if capture_region is None or capture_region.mode == "fullscreen":
+            return None
+        mon_w = max(1, int(monitor.get("width", 1920)))
+        mon_h = max(1, int(monitor.get("height", 1080)))
+        return {
+            "x": (capture_region.left - int(monitor.get("left", 0))) / mon_w,
+            "y": (capture_region.top - int(monitor.get("top", 0))) / mon_h,
+            "w": capture_region.width / mon_w,
+            "h": capture_region.height / mon_h,
+        }
+
+    def _reproject_latest_covers(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            latest = self.latest_capture
+            cap_reg = self._last_capture_region
+        if not latest:
+            return []
+        mon = self._get_target_monitor()
+        cap_dict = cap_reg.to_dict() if cap_reg is not None else None
+        covers = build_overlay_covers(
+            blocks=latest.get("blocks") or [],
+            capture_region=cap_dict,
+            monitor=mon,
+            show_hud_covers=self.overlay_hud.show_hud_covers,
+            show_speaker=self.overlay_hud.show_speaker,
+        )
+        cover_dicts = [c.to_dict() for c in covers]
+        self.overlay_hud.update_covers(covers)
+        with self._lock:
+            if self.latest_capture is not None:
+                self.latest_capture["overlay_covers"] = cover_dicts
+        return cover_dicts
 
     def _to_romaji(self, text: str) -> str:
         if not text:
@@ -225,21 +373,33 @@ class CompanionRuntime:
         reveal_all: Optional[bool] = None,
         source: str = "upload",
         image_data_url: Optional[str] = None,
+        capture_region: Optional[CaptureRegion] = None,
     ) -> Dict[str, Any]:
         active_profile = profile or self.active_profile
         reveal_flag = self.reveal_all_default if reveal_all is None else bool(reveal_all)
+        mon = self._get_target_monitor(capture_region.monitor_index if capture_region else None)
 
         ocr_result = self.ocr_engine.extract_regions(image)
-        regions = ocr_result.get("regions") or []
+        raw_regions = ocr_result.get("regions") or []
+        norm_offset = self._compute_capture_norm_offset(capture_region, mon)
+        regions = filter_and_group_regions(
+            raw_regions,
+            preset_id=self.hud_game_preset,
+            scan_mode=self.hud_scan_mode,
+            capture_norm_offset=norm_offset,
+        )
         if ocr_result.get("warning"):
             _LOG.warning("OCR (%s) warning: %s", source, ocr_result["warning"])
         else:
             preview_txt = " | ".join(str(r.get("text") or "") for r in regions[:5])[:140]
             _LOG.info(
-                "Processed %s via %s -> %d region(s) in %sms [%s].",
+                "Processed %s via %s -> %d region(s) (raw=%d, preset=%s, mode=%s) in %sms [%s].",
                 source,
                 ocr_result.get("engine"),
                 len(regions),
+                len(raw_regions),
+                self.hud_game_preset,
+                self.hud_scan_mode,
                 ocr_result.get("processing_ms"),
                 preview_txt,
             )
@@ -250,6 +410,15 @@ class CompanionRuntime:
         )
 
         blocks = blocks_result["blocks"]
+        # Attach game-layout metadata (kind/align/speaker) from grouped regions onto blocks
+        for idx, blk in enumerate(blocks):
+            if idx < len(regions):
+                reg = regions[idx]
+                blk["kind"] = reg.get("kind", "hud")
+                blk["align"] = reg.get("align", "left")
+                if reg.get("speaker"):
+                    blk["speaker"] = reg["speaker"]
+
         sig, sentence_set = self._compute_blocks_signature(blocks)
         new_primary = re.sub(
             r"\s+",
@@ -292,19 +461,76 @@ class CompanionRuntime:
                     )
                     return self.latest_capture
 
+        # Enrich blocks with speaker English + DB / Live translation (fallback: gloss)
+        live_calls = 0
+        primary_idx = int(blocks_result.get("primary_block_index", 0))
+        for blk in blocks:
+            sentence = str(blk.get("sentence") or "")
+            gloss_tr = format_key_prompts(str(blk.get("sentence_translation") or ""))
+            blk["gloss_translation"] = gloss_tr
+
+            speaker_jp = str(blk.get("speaker") or "").strip()
+            speaker_en = self._lookup_speaker_en(speaker_jp, active_profile) if speaker_jp else ""
+            blk["speaker"] = speaker_jp
+            blk["speaker_en"] = speaker_en
+
+            db_hit = self.translation_db.lookup(sentence, player_name=self.player_name)
+            if db_hit:
+                blk["display_translation"] = db_hit["translation"]
+                blk["translation_source"] = db_hit["source"]
+                blk["match_kind"] = db_hit["match_kind"]
+            elif self.translation_db.is_live_enabled() and live_calls < 3:
+                live_calls += 1
+                live_tr = self.translation_db.translate_live(sentence, speaker=speaker_en or speaker_jp)
+                if live_tr:
+                    blk["display_translation"] = format_key_prompts(live_tr)
+                    blk["translation_source"] = "live"
+                else:
+                    blk["display_translation"] = gloss_tr
+                    blk["translation_source"] = "gloss"
+            else:
+                blk["display_translation"] = gloss_tr
+                blk["translation_source"] = "gloss"
+            blk["sentence_translation"] = blk["display_translation"]
+
+        primary_analysis = dict(blocks_result["primary_analysis"])
+        if 0 <= primary_idx < len(blocks):
+            pb = blocks[primary_idx]
+            primary_analysis["speaker"] = pb.get("speaker", "")
+            primary_analysis["speaker_en"] = pb.get("speaker_en", "")
+            primary_analysis["display_translation"] = pb.get("display_translation", "")
+            primary_analysis["sentence_translation"] = pb.get("display_translation", "")
+            primary_analysis["gloss_translation"] = pb.get("gloss_translation", "")
+            primary_analysis["translation_source"] = pb.get("translation_source", "gloss")
+        else:
+            primary_analysis.setdefault("translation_source", "gloss")
+
+        cap_dict = capture_region.to_dict() if capture_region is not None else None
+        covers = build_overlay_covers(
+            blocks=blocks,
+            capture_region=cap_dict,
+            monitor=mon,
+            show_hud_covers=self.overlay_hud.show_hud_covers,
+            show_speaker=self.overlay_hud.show_speaker,
+        )
+        cover_dicts = [c.to_dict() for c in covers]
+        self.overlay_hud.update_covers(covers)
+
         payload = {
             "capture_id": uuid.uuid4().hex[:10],
             "timestamp": time.time(),
             "source": source,
             "image_data_url": image_data_url or encode_image_data_url(image),
             "ocr": ocr_result,
-            "analysis": blocks_result["primary_analysis"],
-            "primary_block_index": blocks_result.get("primary_block_index", 0),
+            "analysis": primary_analysis,
+            "primary_block_index": primary_idx,
             "blocks": blocks,
             "block_count": blocks_result["block_count"],
+            "overlay_covers": cover_dicts,
         }
         with self._lock:
             self.latest_capture = payload
+            self._last_capture_region = capture_region
             if sig:
                 self._last_autowatch_signature = sig
                 self._last_autowatch_sentences = sentence_set
@@ -312,7 +538,7 @@ class CompanionRuntime:
         return payload
 
     def _on_desktop_capture(self, image: Any, region: CaptureRegion, source: str) -> None:
-        self.process_image_pipeline(image=image, source=source)
+        self.process_image_pipeline(image=image, source=source, capture_region=region)
 
     def schedule_broadcast(self, message: Dict[str, Any]) -> None:
         if self.event_loop is None or not self.ws_clients:
@@ -344,11 +570,130 @@ class CompanionRuntime:
             "capture": self.capture_manager.get_status(),
             "ocr": self.ocr_engine.get_engine_status(),
             "profiles": self.glossary_manager.list_profiles(),
+            "hud": self.handle_hud_status(),
             "simulator_presets": {
                 key: {"label": val["label"], "profile": val["profile"], "text": val["text"]}
                 for key, val in SIMULATOR_PRESETS.items()
             },
         }
+
+    def handle_hud_status(self) -> Dict[str, Any]:
+        return {
+            "overlay": self.overlay_hud.get_status(),
+            "game_preset": self.hud_game_preset,
+            "scan_mode": self.hud_scan_mode,
+            "player_name": self.player_name,
+            "presets": list_presets_summary(),
+            "translation_db": self.translation_db.get_status(),
+            "monitors": self.capture_manager.get_monitors(),
+        }
+
+    def handle_configure_overlay(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        if "game_preset" in data and data["game_preset"] is not None:
+            preset_id = str(data["game_preset"]).strip()
+            get_preset(preset_id)  # validates fallback
+            self.hud_game_preset = preset_id if preset_id in ("generic", "azur-promilia") else "generic"
+            self.capture_manager.reset_change_state()
+        if "scan_mode" in data and data["scan_mode"] is not None:
+            mode = str(data["scan_mode"]).strip().lower()
+            self.hud_scan_mode = "dialogue" if mode == "dialogue" else "all"
+            self.capture_manager.reset_change_state()
+        if "player_name" in data and data["player_name"] is not None:
+            self.player_name = str(data["player_name"]).strip()[:32]
+
+        target_mon_idx = data.get("monitor_index")
+        mon = self._get_target_monitor(int(target_mon_idx) if target_mon_idx is not None else None)
+
+        self.overlay_hud.configure(
+            enabled=data.get("enabled"),
+            style=data.get("style"),
+            font_scale=data.get("font_scale"),
+            monitor_index=int(target_mon_idx) if target_mon_idx is not None else None,
+            show_speaker=data.get("show_speaker"),
+            show_hud_covers=data.get("show_hud_covers"),
+            monitor=mon,
+        )
+        self._save_hud_settings()
+        covers = self._reproject_latest_covers()
+        status = self.handle_hud_status()
+        status["overlay_covers"] = covers
+        self.schedule_broadcast({"type": "hud_status", "payload": status})
+        return status
+
+    def handle_db_sync(
+        self,
+        url: Optional[str] = None,
+        game: Optional[str] = None,
+        lang: str = "en",
+    ) -> Dict[str, Any]:
+        preset = get_preset(self.hud_game_preset)
+        target_game = (game or preset.get("game_slug") or "azur-promilia").strip()
+        target_url = (url or "").strip() or str(preset.get("database_index_url") or "")
+        if not target_url:
+            # Default to Azur Promilia official folder if generic preset selected
+            target_url = str(get_preset("azur-promilia").get("database_index_url") or "")
+            if target_game == "generic":
+                target_game = "azur-promilia"
+        try:
+            result = self.translation_db.download_and_install_db(
+                url=target_url,
+                game=target_game,
+                lang=(lang or "en").strip(),
+            )
+            self.schedule_broadcast({"type": "hud_status", "payload": self.handle_hud_status()})
+            return result
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except Exception as exc:
+            raise ApiError(500, f"Translation database sync failed: {exc}") from exc
+
+    def handle_db_upload(self, raw_bytes: bytes, filename: str = "custom.sqlite") -> Dict[str, Any]:
+        try:
+            result = self.translation_db.install_uploaded_db(raw_bytes=raw_bytes, filename=filename)
+            self.schedule_broadcast({"type": "hud_status", "payload": self.handle_hud_status()})
+            return result
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except Exception as exc:
+            raise ApiError(500, f"Failed to import SQLite database: {exc}") from exc
+
+    def handle_configure_translator(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            cfg = self.translation_db.configure_live_translator(
+                provider=str(data.get("provider") or "none"),
+                base_url=str(data.get("base_url") or "http://127.0.0.1:11434/v1"),
+                model=str(data.get("model") or "gemma3:4b"),
+                api_key=data.get("api_key"),
+                timeout_sec=float(data.get("timeout_sec") or 6.0),
+                clear_api_key=bool(data.get("clear_api_key", False)),
+            )
+            return {"translator": cfg, "hud": self.handle_hud_status()}
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+
+    def handle_import_game_glossary(
+        self,
+        preset_id: Optional[str] = None,
+        activate: bool = True,
+    ) -> Dict[str, Any]:
+        target_preset = (preset_id or "").strip() or (
+            self.hud_game_preset if self.hud_game_preset != "generic" else "azur-promilia"
+        )
+        try:
+            result = import_preset_glossary(
+                preset_id=target_preset,
+                glossary_manager=self.glossary_manager,
+                romaji_fn=self._to_romaji,
+            )
+            if activate:
+                self.active_profile = result["profile_name"]
+            return {
+                **result,
+                "active_profile": self.active_profile,
+                "profiles": self.glossary_manager.list_profiles(),
+            }
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
 
     def handle_set_active_profile(self, profile_name: str) -> Dict[str, Any]:
         try:
@@ -423,7 +768,7 @@ class CompanionRuntime:
         profile: Optional[str] = None,
     ) -> Dict[str, Any]:
         try:
-            img, _ = self.capture_manager.capture_full_monitor(
+            img, region = self.capture_manager.capture_full_monitor(
                 monitor_index=monitor_index,
                 source="fullscreen_capture",
                 invoke_callback=False,
@@ -432,15 +777,16 @@ class CompanionRuntime:
                 image=img,
                 profile=profile,
                 source="fullscreen_capture",
+                capture_region=region,
             )
         except RuntimeError as exc:
             raise ApiError(409, str(exc)) from exc
 
     def handle_recapture(self, profile: Optional[str] = None) -> Dict[str, Any]:
         try:
-            region = self.capture_manager.load_last_region()
+            region = self._resolve_auto_watch_region() or self.capture_manager.load_last_region()
             if region is None:
-                img, _ = self.capture_manager.capture_full_monitor(
+                img, region = self.capture_manager.capture_full_monitor(
                     monitor_index=1,
                     source="manual_recapture",
                     invoke_callback=False,
@@ -451,6 +797,7 @@ class CompanionRuntime:
                 image=img,
                 profile=profile,
                 source="manual_recapture",
+                capture_region=region,
             )
         except RuntimeError as exc:
             raise ApiError(409, str(exc)) from exc
@@ -633,6 +980,7 @@ async def lifespan(_app: Any):
     finally:
         runtime.capture_manager.set_auto_watch(False)
         runtime.capture_manager.stop_hotkeys()
+        runtime.overlay_hud.stop()
 
 
 async def _ws_live_endpoint(websocket: WebSocket) -> None:
@@ -889,9 +1237,82 @@ def _create_starlette_app() -> Starlette:
         tail_lines = max(1, min(tail_lines, 2000))
         return JSONResponse(read_logs(tail_lines=tail_lines))
 
+    async def overlay_page(_req: Request) -> Response:
+        ov_path = UI_DIR / "overlay.html"
+        if not ov_path.exists():
+            return JSONResponse({"detail": "UI overlay.html not found."}, status_code=404)
+        return FileResponse(ov_path)
+
+    async def hud_status(_req: Request) -> JSONResponse:
+        return JSONResponse(runtime.handle_hud_status())
+
+    async def hud_overlay(req: Request) -> JSONResponse:
+        body = await req.json()
+        try:
+            return JSONResponse(runtime.handle_configure_overlay(body))
+        except ApiError as exc:
+            return _err(exc)
+
+    async def hud_db_sync(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        try:
+            return JSONResponse(
+                runtime.handle_db_sync(
+                    url=body.get("url"),
+                    game=body.get("game"),
+                    lang=str(body.get("lang") or "en"),
+                )
+            )
+        except ApiError as exc:
+            return _err(exc)
+
+    async def hud_db_upload(req: Request) -> JSONResponse:
+        form = await req.form()
+        upload = form.get("file")
+        if upload is None:
+            return JSONResponse({"detail": "Missing 'file' upload field."}, status_code=400)
+        raw = await upload.read()
+        fname = getattr(upload, "filename", None) or "custom.sqlite"
+        try:
+            return JSONResponse(runtime.handle_db_upload(raw, filename=str(fname)))
+        except ApiError as exc:
+            return _err(exc)
+
+    async def hud_translator(req: Request) -> JSONResponse:
+        body = await req.json()
+        try:
+            return JSONResponse(runtime.handle_configure_translator(body))
+        except ApiError as exc:
+            return _err(exc)
+
+    async def hud_import_glossary(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        try:
+            return JSONResponse(
+                runtime.handle_import_game_glossary(
+                    preset_id=body.get("preset_id"),
+                    activate=bool(body.get("activate", True)),
+                )
+            )
+        except ApiError as exc:
+            return _err(exc)
+
     routes: List[Any] = [
         Route("/", index, methods=["GET"]),
+        Route("/overlay", overlay_page, methods=["GET"]),
         Route("/api/status", status, methods=["GET"]),
+        Route("/api/hud/status", hud_status, methods=["GET"]),
+        Route("/api/hud/overlay", hud_overlay, methods=["POST"]),
+        Route("/api/hud/db/sync", hud_db_sync, methods=["POST"]),
+        Route("/api/hud/db/upload", hud_db_upload, methods=["POST"]),
+        Route("/api/hud/translator", hud_translator, methods=["POST"]),
+        Route("/api/hud/import-game-glossary", hud_import_glossary, methods=["POST"]),
         Route("/api/profile/active", set_profile, methods=["POST"]),
         Route("/api/analyze", analyze, methods=["POST"]),
         Route("/api/ocr/upload", ocr_upload, methods=["POST"]),
@@ -984,12 +1405,40 @@ if HAS_FASTAPI:
     class ActiveProfileRequest(BaseModel):
         profile: str
 
+    class OverlayConfigRequest(BaseModel):
+        enabled: Optional[bool] = None
+        style: Optional[str] = None
+        font_scale: Optional[float] = Field(default=None, ge=0.7, le=1.5)
+        monitor_index: Optional[int] = Field(default=None, ge=1)
+        show_speaker: Optional[bool] = None
+        show_hud_covers: Optional[bool] = None
+        game_preset: Optional[str] = None
+        scan_mode: Optional[str] = None
+        player_name: Optional[str] = None
+
+    class DBSyncRequest(BaseModel):
+        url: Optional[str] = None
+        game: Optional[str] = None
+        lang: str = Field(default="en")
+
+    class TranslatorConfigRequest(BaseModel):
+        provider: str = Field(default="none")
+        base_url: str = Field(default="http://127.0.0.1:11434/v1")
+        model: str = Field(default="gemma3:4b")
+        api_key: Optional[str] = None
+        timeout_sec: float = Field(default=6.0, ge=1.0, le=30.0)
+        clear_api_key: bool = Field(default=False)
+
+    class ImportGlossaryRequest(BaseModel):
+        preset_id: Optional[str] = None
+        activate: bool = Field(default=True)
+
 
 def _create_fastapi_app() -> Any:
     fast = FastAPI(
         title="LexiLens API",
-        description="Universal Game & Media Active-Recall Companion (Monitor 1 -> Monitor 2)",
-        version="1.0.2",
+        description="Universal Game & Media Active-Recall Companion (Monitor 1 HUD Overlay -> Monitor 2)",
+        version="1.1.0",
         lifespan=lifespan,
     )
 
@@ -1184,6 +1633,56 @@ def _create_fastapi_app() -> Any:
     def get_logs(lines: int = 200) -> Dict[str, Any]:
         tail_lines = max(1, min(int(lines), 2000))
         return read_logs(tail_lines=tail_lines)
+
+    @fast.get("/overlay")
+    def serve_overlay() -> Response:
+        ov_path = UI_DIR / "overlay.html"
+        if not ov_path.exists():
+            raise HTTPException(status_code=404, detail="UI overlay.html not found.")
+        return FileResponse(ov_path)
+
+    @fast.get("/api/hud/status")
+    def get_hud_status() -> Dict[str, Any]:
+        return runtime.handle_hud_status()
+
+    @fast.post("/api/hud/overlay")
+    def configure_hud_overlay(req: OverlayConfigRequest) -> Dict[str, Any]:
+        try:
+            return runtime.handle_configure_overlay(req.model_dump(exclude_none=True))
+        except ApiError as exc:
+            _raise_http(exc)
+
+    @fast.post("/api/hud/db/sync")
+    def sync_translation_db(req: DBSyncRequest) -> Dict[str, Any]:
+        try:
+            return runtime.handle_db_sync(url=req.url, game=req.game, lang=req.lang)
+        except ApiError as exc:
+            _raise_http(exc)
+
+    @fast.post("/api/hud/db/upload")
+    async def upload_translation_db(file: UploadFile = File(...)) -> Dict[str, Any]:
+        raw = await file.read()
+        try:
+            return runtime.handle_db_upload(raw, filename=file.filename or "custom.sqlite")
+        except ApiError as exc:
+            _raise_http(exc)
+
+    @fast.post("/api/hud/translator")
+    def configure_live_translator(req: TranslatorConfigRequest) -> Dict[str, Any]:
+        try:
+            return runtime.handle_configure_translator(req.model_dump())
+        except ApiError as exc:
+            _raise_http(exc)
+
+    @fast.post("/api/hud/import-game-glossary")
+    def import_game_glossary(req: ImportGlossaryRequest) -> Dict[str, Any]:
+        try:
+            return runtime.handle_import_game_glossary(
+                preset_id=req.preset_id,
+                activate=req.activate,
+            )
+        except ApiError as exc:
+            _raise_http(exc)
 
     return fast
 
