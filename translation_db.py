@@ -863,15 +863,17 @@ class TranslationDBManager:
         with self._lock:
             return self._translator_config.get("provider", "none") != "none"
 
+    _INTERNAL_DB_FILES = frozenset({"live_cache.sqlite", "learned_memory.sqlite"})
+
     def _find_default_db(self) -> Optional[Path]:
         if self.active_pointer_path.exists():
             name = self.active_pointer_path.read_text(encoding="utf-8").strip()
             if name:
                 p = self.data_dir / name
-                if p.exists() and p.name != "live_cache.sqlite":
+                if p.exists() and p.name.lower() not in self._INTERNAL_DB_FILES:
                     return p
         sqlite_files = sorted(
-            (p for p in self.data_dir.glob("*.sqlite") if p.name != "live_cache.sqlite"),
+            (p for p in self.data_dir.glob("*.sqlite") if p.name.lower() not in self._INTERNAL_DB_FILES),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
@@ -1020,8 +1022,8 @@ class TranslationDBManager:
         clean = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._") or "custom.sqlite"
         if not clean.lower().endswith(".sqlite"):
             clean = f"{clean}.sqlite"
-        if clean.lower() == "live_cache.sqlite":
-            clean = "imported_live.sqlite"
+        if clean.lower() in self._INTERNAL_DB_FILES:
+            clean = f"imported_{clean}"
         return clean
 
     def install_uploaded_db(self, raw_bytes: bytes, filename: str = "custom.sqlite") -> Dict[str, Any]:

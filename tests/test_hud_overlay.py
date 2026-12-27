@@ -1131,6 +1131,11 @@ def test_self_learning_ocr_fix_memory_and_user_override_priority(
     assert del_res.status_code == 200
     assert main.runtime.translation_db.get_status()["user_override_count"] == 0
 
+    # Internal learned_memory.sqlite must never be auto-selected or overwritten by uploads
+    fresh_mgr = TranslationDBManager(data_dir=tmp_path / "empty_dbs", config_path=tmp_path / "tr_empty.json")
+    assert fresh_mgr._find_default_db() is None
+    assert fresh_mgr._safe_filename("learned_memory.sqlite") != "learned_memory.sqlite"
+
 
 def test_persistent_menu_recall_cache_survives_restart(tmp_path: Path) -> None:
     from overlay_hud import OverlayCover

@@ -2036,7 +2036,7 @@ def _create_fastapi_app() -> Any:
     fast = FastAPI(
         title="LexiLens API",
         description="Universal Game & Media Active-Recall Companion (Monitor 1 HUD Overlay -> Monitor 2)",
-        version="1.2.4",
+        version="1.2.5",
         lifespan=lifespan,
     )
 
