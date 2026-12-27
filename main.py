@@ -65,7 +65,7 @@ from ocr_engine import (
 )
 from overlay_hud import OverlayHUDManager, build_overlay_covers, resolve_cover_overlaps
 from overlay_stability import MenuRecallCache, StickyCoverTracker
-from quiz_manager import QuizManager
+from quiz_manager import QuizManager, WordProgressTracker
 from screen_capture import CaptureRegion, ScreenCaptureManager
 from translation_db import TranslationDBManager, format_key_prompts, is_valid_hud_db_query
 from tts_engine import TTSEngineRegistry
@@ -219,9 +219,11 @@ class CompanionRuntime:
         self.pause_on_unfocused: bool = True
         self.overlay_db_only: bool = True
         self.sticky_tracker = StickyCoverTracker()
-        self.menu_recall = MenuRecallCache()
+        self.menu_recall = MenuRecallCache(storage_path=BASE_DIR / "data" / "menu_recall_cache.json")
+        self.word_progress = WordProgressTracker(BASE_DIR / "data" / "learning_progress.json")
         self._recall_hits: int = 0
         self._sticky_preserved: int = 0
+        self.current_screen_lines: List[Dict[str, Any]] = []
         self.recent_live_lines: List[Dict[str, Any]] = []
         self._last_logged_windows_sig: str = ""
         self._load_hud_settings()
@@ -421,8 +423,17 @@ class CompanionRuntime:
         target = self.resolve_window_state()
         mon = dict(target["window"]) if target.get("window") else self._get_target_monitor()
         cap_dict = cap_reg.to_dict() if cap_reg is not None else None
+        db_loaded = bool(self.translation_db.get_status().get("loaded"))
+        cover_blocks: List[Dict[str, Any]] = []
+        for blk in latest.get("blocks") or []:
+            src_kind = str(blk.get("translation_source") or "gloss").lower()
+            if src_kind == "noise":
+                continue
+            if db_loaded and self.overlay_db_only and src_kind not in ("override", "db", "live", "live_cache"):
+                continue
+            cover_blocks.append(blk)
         covers = build_overlay_covers(
-            blocks=latest.get("blocks") or [],
+            blocks=cover_blocks,
             capture_region=cap_dict,
             monitor=mon,
             show_hud_covers=self.overlay_hud.show_hud_covers,
@@ -452,6 +463,109 @@ class CompanionRuntime:
         ordered_unique = sorted(set(sentences))
         return "|".join(ordered_unique), set(sentences)
 
+    def _build_feed_entry(
+        self,
+        blk: Dict[str, Any],
+        capture_id: str,
+        timestamp: float,
+    ) -> Dict[str, Any]:
+        sentence = str(blk.get("sentence") or "").strip()
+        romaji = str(blk.get("sentence_romaji") or "").strip()
+        if not romaji and sentence:
+            romaji = self._to_romaji(sentence).strip()
+        kind = str(blk.get("kind") or "hud").lower()
+        zone = str(blk.get("zone") or ("Dialogue" if kind == "dialogue" else "HUD"))
+        return {
+            "id": f"{capture_id}:{hash(sentence) & 0xFFFF:04x}",
+            "timestamp": timestamp,
+            "kind": kind,
+            "zone": zone,
+            "speaker": str(blk.get("speaker") or ""),
+            "speaker_en": str(blk.get("speaker_en") or ""),
+            "sentence": sentence,
+            "sentence_hiragana": str(blk.get("sentence_hiragana") or ""),
+            "sentence_romaji": romaji,
+            "display_translation": str(blk.get("display_translation") or blk.get("sentence_translation") or ""),
+            "translation_source": str(blk.get("translation_source") or "gloss").lower(),
+            "match_kind": str(blk.get("match_kind") or ""),
+            "tokens": list(blk.get("tokens") or []),
+            "block": blk,
+        }
+
+    def _update_live_feeds(
+        self,
+        blocks: List[Dict[str, Any]],
+        covered_sentences: Set[str],
+        capture_id: str,
+        timestamp: float,
+    ) -> List[Dict[str, Any]]:
+        db_loaded = bool(self.translation_db.get_status().get("loaded"))
+        verified_srcs = ("override", "db", "live", "live_cache")
+        norm_covered = {re.sub(r"\s+", "", s) for s in covered_sentences if s}
+
+        def _is_eligible(blk: Dict[str, Any]) -> bool:
+            src = str(blk.get("translation_source") or "gloss").lower()
+            if src == "noise":
+                return False
+            sent_norm = re.sub(r"\s+", "", str(blk.get("sentence") or ""))
+            if not sent_norm:
+                return False
+            if not db_loaded:
+                return True
+            return (
+                sent_norm in norm_covered
+                or src in verified_srcs
+                or str(blk.get("kind") or "").lower() == "dialogue"
+            )
+
+        selected: List[Dict[str, Any]] = []
+        seen_norm: Set[str] = set()
+        for blk in blocks:
+            if not _is_eligible(blk):
+                continue
+            sn = re.sub(r"\s+", "", str(blk.get("sentence") or ""))
+            if sn in seen_norm:
+                continue
+            seen_norm.add(sn)
+            selected.append(self._build_feed_entry(blk, capture_id, timestamp))
+
+        def _sort_key(item: Dict[str, Any]) -> Tuple[int, int, str]:
+            kind = item.get("kind", "hud")
+            zone_l = str(item.get("zone") or "").lower()
+            if kind == "dialogue":
+                return (0, 0, item.get("sentence", ""))
+            if "quest" in zone_l or "top-left" in zone_l:
+                return (1, 0, item.get("sentence", ""))
+            return (2, 0, item.get("sentence", ""))
+
+        selected.sort(key=_sort_key)
+
+        new_entries_for_progress: List[Dict[str, Any]] = []
+        with self._lock:
+            self.current_screen_lines = list(selected)
+            existing_idx: Dict[str, int] = {
+                re.sub(r"\s+", "", str(e.get("sentence") or "")): i
+                for i, e in enumerate(self.recent_live_lines)
+            }
+            to_insert: List[Dict[str, Any]] = []
+            for item in selected:
+                sn = re.sub(r"\s+", "", str(item.get("sentence") or ""))
+                if sn in existing_idx:
+                    idx = existing_idx[sn]
+                    self.recent_live_lines[idx] = item
+                else:
+                    to_insert.append(item)
+                    new_entries_for_progress.append(item)
+            if to_insert:
+                self.recent_live_lines = (to_insert + self.recent_live_lines)[:60]
+
+        for entry in new_entries_for_progress:
+            toks = entry.get("tokens") or []
+            if toks:
+                self.word_progress.record_seen_tokens(toks)
+
+        return selected
+
     def process_image_pipeline(
         self,
         image: Any,
@@ -470,7 +584,7 @@ class CompanionRuntime:
             else 1.0
         )
 
-        # Menu Recall fast path: restore verified DB/Live covers in <5ms without OCR
+        # Menu Recall fast path: restore verified DB/Live/Override covers in <5ms without OCR
         if source == "auto_watch":
             recalled = self.menu_recall.recall(image)
             if recalled is not None:
@@ -486,9 +600,17 @@ class CompanionRuntime:
                     recalled["diff_ratio"] * 100.0,
                     len(rec_covers),
                 )
+                cap_id = uuid.uuid4().hex[:10]
+                ts = time.time()
+                current_lines = self._update_live_feeds(
+                    recalled["blocks"],
+                    {c.source_jp for c in rec_covers},
+                    cap_id,
+                    ts,
+                )
                 payload = {
-                    "capture_id": uuid.uuid4().hex[:10],
-                    "timestamp": time.time(),
+                    "capture_id": cap_id,
+                    "timestamp": ts,
                     "source": source,
                     "image_data_url": image_data_url or encode_image_data_url(image),
                     "ocr": {
@@ -505,6 +627,7 @@ class CompanionRuntime:
                     "blocks": recalled["blocks"],
                     "block_count": len(recalled["blocks"]),
                     "overlay_covers": rec_dicts,
+                    "current_screen_lines": current_lines,
                 }
                 with self._lock:
                     self.latest_capture = payload
@@ -564,6 +687,7 @@ class CompanionRuntime:
                 if not blocks and self.latest_capture is not None:
                     if frame_change >= 0.35:
                         self.sticky_tracker.clear()
+                        self.current_screen_lines = []
                         self.overlay_hud.update_covers([])
                         _LOG.info(
                             "Auto-Watch cleared stale overlay covers on empty scene transition (grid=%.2f%%).",
@@ -665,7 +789,7 @@ class CompanionRuntime:
             if src_kind == "noise":
                 continue
             if db_loaded and self.overlay_db_only:
-                if src_kind not in ("db", "live", "live_cache"):
+                if src_kind not in ("override", "db", "live", "live_cache"):
                     continue
             elif db_loaded and src_kind == "gloss":
                 if len(re.findall(r"[A-Za-z]", str(blk.get("display_translation") or ""))) < 2:
@@ -731,9 +855,17 @@ class CompanionRuntime:
                 cov_preview,
             )
 
+        cap_id = uuid.uuid4().hex[:10]
+        ts = time.time()
+        current_lines = self._update_live_feeds(
+            blocks,
+            {c.source_jp for c in covers},
+            cap_id,
+            ts,
+        )
         payload = {
-            "capture_id": uuid.uuid4().hex[:10],
-            "timestamp": time.time(),
+            "capture_id": cap_id,
+            "timestamp": ts,
             "source": source,
             "image_data_url": image_data_url or encode_image_data_url(image),
             "ocr": ocr_result,
@@ -742,6 +874,7 @@ class CompanionRuntime:
             "blocks": blocks,
             "block_count": blocks_result["block_count"],
             "overlay_covers": cover_dicts,
+            "current_screen_lines": current_lines,
         }
         with self._lock:
             self.latest_capture = payload
@@ -749,28 +882,6 @@ class CompanionRuntime:
             if sig:
                 self._last_autowatch_signature = sig
                 self._last_autowatch_sentences = sentence_set
-            # Append primary/dialogue lines to recent Live Overlay feed (deduped at head)
-            if blocks:
-                pb = blocks[primary_idx] if 0 <= primary_idx < len(blocks) else blocks[0]
-                sent_txt = str(pb.get("sentence") or "").strip()
-                if sent_txt and (
-                    not self.recent_live_lines
-                    or self.recent_live_lines[0].get("sentence") != sent_txt
-                ):
-                    self.recent_live_lines.insert(
-                        0,
-                        {
-                            "id": payload["capture_id"],
-                            "timestamp": payload["timestamp"],
-                            "speaker": pb.get("speaker", ""),
-                            "speaker_en": pb.get("speaker_en", ""),
-                            "sentence": sent_txt,
-                            "display_translation": pb.get("display_translation", ""),
-                            "translation_source": pb.get("translation_source", "gloss"),
-                            "block": pb,
-                        },
-                    )
-                    del self.recent_live_lines[25:]
         self.schedule_broadcast({"type": "capture_update", "payload": payload})
         return payload
 
@@ -819,6 +930,7 @@ class CompanionRuntime:
         cap_status = self.capture_manager.get_status()
         ov_status = self.overlay_hud.get_status()
         with self._lock:
+            current_lines = list(self.current_screen_lines)
             feed = list(self.recent_live_lines)
             recall_hits = self._recall_hits
         return {
@@ -836,7 +948,9 @@ class CompanionRuntime:
             "live_session_active": bool(ov_status["enabled"] or cap_status["auto_watch_enabled"]),
             "auto_watch_enabled": bool(cap_status["auto_watch_enabled"]),
             "auto_watch_interval": cap_status["auto_watch_interval"],
+            "current_screen_lines": current_lines,
             "recent_live_lines": feed,
+            "learning": self.word_progress.get_summary(),
             "presets": list_presets_summary(),
             "translation_db": self.translation_db.get_status(),
             "monitors": self.capture_manager.get_monitors(),
@@ -1053,6 +1167,66 @@ class CompanionRuntime:
             }
         except ValueError as exc:
             raise ApiError(400, str(exc)) from exc
+
+    def handle_save_override(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        src = str(data.get("source_text") or "").strip()
+        if not src:
+            raise ApiError(400, "source_text is required.")
+        delete_flag = bool(data.get("delete", False))
+        try:
+            if delete_flag:
+                self.translation_db.delete_user_override(src)
+                new_hit = self.translation_db.lookup(src, player_name=self.player_name)
+                new_tr = new_hit["translation"] if new_hit else ""
+                new_src = new_hit["source"] if new_hit else "gloss"
+            else:
+                tr = str(data.get("translation") or "").strip()
+                if not tr:
+                    raise ApiError(400, "translation is required when saving an override.")
+                self.translation_db.save_user_override(src, tr)
+                new_tr = format_key_prompts(tr)
+                new_src = "override"
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+
+        self.sticky_tracker.clear()
+        self.menu_recall.clear()
+
+        norm_target = re.sub(r"\s+", "", src)
+        with self._lock:
+            for coll in (self.current_screen_lines, self.recent_live_lines):
+                for entry in coll:
+                    if re.sub(r"\s+", "", str(entry.get("sentence") or "")) == norm_target:
+                        entry["display_translation"] = new_tr or str((entry.get("block") or {}).get("gloss_translation") or "")
+                        entry["translation_source"] = new_src
+                        entry["match_kind"] = "override" if new_src == "override" else ""
+                        if isinstance(entry.get("block"), dict):
+                            entry["block"]["display_translation"] = entry["display_translation"]
+                            entry["block"]["translation_source"] = new_src
+            if self.latest_capture and isinstance(self.latest_capture.get("blocks"), list):
+                for blk in self.latest_capture["blocks"]:
+                    if re.sub(r"\s+", "", str(blk.get("sentence") or "")) == norm_target:
+                        blk["display_translation"] = new_tr or str(blk.get("gloss_translation") or "")
+                        blk["sentence_translation"] = blk["display_translation"]
+                        blk["translation_source"] = new_src
+        self._reproject_latest_covers()
+        hud = self.handle_hud_status()
+        self.schedule_broadcast({"type": "hud_status", "payload": hud})
+        return {"ok": True, "source_text": src, "hud": hud}
+
+    def handle_learning_progress(self) -> Dict[str, Any]:
+        return self.word_progress.get_summary()
+
+    def handle_set_known_word(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        word = str(data.get("word") or "").strip()
+        if not word:
+            raise ApiError(400, "word is required.")
+        known = bool(data.get("known", True))
+        try:
+            summary = self.word_progress.set_known(word, known=known)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        return summary
 
     def handle_set_active_profile(self, profile_name: str) -> Dict[str, Any]:
         try:
@@ -1680,6 +1854,23 @@ def _create_starlette_app() -> Starlette:
         except ApiError as exc:
             return _err(exc)
 
+    async def hud_save_override(req: Request) -> JSONResponse:
+        body = await req.json()
+        try:
+            return JSONResponse(runtime.handle_save_override(body))
+        except ApiError as exc:
+            return _err(exc)
+
+    async def learning_progress(_req: Request) -> JSONResponse:
+        return JSONResponse(runtime.handle_learning_progress())
+
+    async def learning_set_known(req: Request) -> JSONResponse:
+        body = await req.json()
+        try:
+            return JSONResponse(runtime.handle_set_known_word(body))
+        except ApiError as exc:
+            return _err(exc)
+
     routes: List[Any] = [
         Route("/", index, methods=["GET"]),
         Route("/overlay", overlay_page, methods=["GET"]),
@@ -1689,10 +1880,13 @@ def _create_starlette_app() -> Starlette:
         Route("/api/hud/window", hud_set_window, methods=["POST"]),
         Route("/api/hud/live-session", hud_live_session, methods=["POST"]),
         Route("/api/hud/overlay", hud_overlay, methods=["POST"]),
+        Route("/api/hud/override", hud_save_override, methods=["POST"]),
         Route("/api/hud/db/sync", hud_db_sync, methods=["POST"]),
         Route("/api/hud/db/upload", hud_db_upload, methods=["POST"]),
         Route("/api/hud/translator", hud_translator, methods=["POST"]),
         Route("/api/hud/import-game-glossary", hud_import_glossary, methods=["POST"]),
+        Route("/api/learning/progress", learning_progress, methods=["GET"]),
+        Route("/api/learning/known", learning_set_known, methods=["POST"]),
         Route("/api/profile/active", set_profile, methods=["POST"]),
         Route("/api/analyze", analyze, methods=["POST"]),
         Route("/api/ocr/upload", ocr_upload, methods=["POST"]),
@@ -1828,12 +2022,21 @@ if HAS_FASTAPI:
         scan_mode: Optional[str] = None
         window_mode: Optional[str] = None
 
+    class OverrideRequest(BaseModel):
+        source_text: str
+        translation: str = Field(default="")
+        delete: bool = Field(default=False)
+
+    class KnownWordRequest(BaseModel):
+        word: str
+        known: bool = Field(default=True)
+
 
 def _create_fastapi_app() -> Any:
     fast = FastAPI(
         title="LexiLens API",
         description="Universal Game & Media Active-Recall Companion (Monitor 1 HUD Overlay -> Monitor 2)",
-        version="1.2.3",
+        version="1.2.4",
         lifespan=lifespan,
     )
 
@@ -2094,6 +2297,24 @@ def _create_fastapi_app() -> Any:
                 preset_id=req.preset_id,
                 activate=req.activate,
             )
+        except ApiError as exc:
+            _raise_http(exc)
+
+    @fast.post("/api/hud/override")
+    def save_hud_override(req: OverrideRequest) -> Dict[str, Any]:
+        try:
+            return runtime.handle_save_override(req.model_dump())
+        except ApiError as exc:
+            _raise_http(exc)
+
+    @fast.get("/api/learning/progress")
+    def get_learning_progress() -> Dict[str, Any]:
+        return runtime.handle_learning_progress()
+
+    @fast.post("/api/learning/known")
+    def set_known_word(req: KnownWordRequest) -> Dict[str, Any]:
+        try:
+            return runtime.handle_set_known_word(req.model_dump())
         except ApiError as exc:
             _raise_http(exc)
 

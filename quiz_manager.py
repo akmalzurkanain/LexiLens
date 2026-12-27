@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 VOCAB_FIELDS = [
     "id",
@@ -339,3 +340,112 @@ class QuizManager:
                 ]
             )
         return output.getvalue()
+
+
+_TRACKED_SKIP_POS = {"punctuation", "symbol", "other", "particle"}
+MAX_TRACKED_WORDS = 5000
+
+
+class WordProgressTracker:
+    """Persists mastered ('Known') Japanese words and in-game word encounter counts."""
+
+    def __init__(self, progress_path: Path | str = "data/learning_progress.json") -> None:
+        self.progress_path = Path(progress_path)
+        self._lock = threading.RLock()
+        self._known_words: Set[str] = set()
+        self._seen_counts: Dict[str, int] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.progress_path.exists():
+            return
+        try:
+            raw = json.loads(self.progress_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            known = raw.get("known_words") or []
+            seen = raw.get("seen_counts") or {}
+            with self._lock:
+                self._known_words = {str(w).strip() for w in known if str(w).strip()}
+                self._seen_counts = {
+                    str(k).strip(): max(1, int(v))
+                    for k, v in seen.items()
+                    if str(k).strip()
+                }
+        except Exception:
+            pass
+
+    def _save_locked(self) -> None:
+        try:
+            self.progress_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "known_words": sorted(self._known_words),
+                "seen_counts": self._seen_counts,
+            }
+            tmp = self.progress_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.progress_path)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _token_key(tok: Dict[str, Any]) -> str:
+        pos = str(tok.get("pos") or "").lower()
+        if pos in _TRACKED_SKIP_POS:
+            return ""
+        base = str(tok.get("base_form") or "").strip()
+        surf = str(tok.get("surface") or "").strip()
+        key = base or surf
+        if not key or len(key) > 32:
+            return ""
+        if not any("\u3040" <= ch <= "\u9fff" for ch in key):
+            return ""
+        return key
+
+    def record_seen_tokens(self, tokens: List[Dict[str, Any]]) -> int:
+        """Increment seen counts for unique content tokens in one line; returns count updated."""
+        if not tokens:
+            return 0
+        keys: Set[str] = set()
+        for tok in tokens:
+            if not isinstance(tok, dict):
+                continue
+            key = self._token_key(tok)
+            if key:
+                keys.add(key)
+        if not keys:
+            return 0
+        with self._lock:
+            for key in keys:
+                self._seen_counts[key] = self._seen_counts.get(key, 0) + 1
+            if len(self._seen_counts) > MAX_TRACKED_WORDS:
+                # Retain the most frequently seen words (plus any marked known)
+                ordered = sorted(
+                    self._seen_counts.items(),
+                    key=lambda kv: (kv[0] in self._known_words, kv[1]),
+                    reverse=True,
+                )[:MAX_TRACKED_WORDS]
+                self._seen_counts = dict(ordered)
+            self._save_locked()
+        return len(keys)
+
+    def set_known(self, word: str, known: bool = True) -> Dict[str, Any]:
+        clean = str(word or "").strip()
+        if not clean:
+            raise ValueError("Word cannot be empty.")
+        with self._lock:
+            if known:
+                self._known_words.add(clean)
+            else:
+                self._known_words.discard(clean)
+            self._save_locked()
+        return self.get_summary()
+
+    def get_summary(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "known_words": sorted(self._known_words),
+                "known_count": len(self._known_words),
+                "seen_unique_count": len(self._seen_counts),
+                "seen_counts": dict(self._seen_counts),
+            }

@@ -274,7 +274,15 @@ def hud_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
             config_path=tmp_path / "translator_config.json",
         ),
     )
+    from overlay_stability import MenuRecallCache, StickyCoverTracker
+    from quiz_manager import WordProgressTracker
+
     monkeypatch.setattr(main.runtime, "overlay_hud", OverlayHUDManager())
+    monkeypatch.setattr(main.runtime, "sticky_tracker", StickyCoverTracker())
+    monkeypatch.setattr(main.runtime, "menu_recall", MenuRecallCache(storage_path=tmp_path / "menu_recall.json"))
+    monkeypatch.setattr(main.runtime, "word_progress", WordProgressTracker(tmp_path / "learning_progress.json"))
+    monkeypatch.setattr(main.runtime, "current_screen_lines", [])
+    monkeypatch.setattr(main.runtime, "recent_live_lines", [])
     monkeypatch.setattr(main.runtime, "_hud_settings_path", tmp_path / "hud_settings.json")
     monkeypatch.setattr(main.runtime, "hud_game_preset", "generic")
     monkeypatch.setattr(main.runtime, "hud_scan_mode", "all")
@@ -1057,4 +1065,189 @@ def test_azur_quest_tracker_merges_wrapped_continuation_line() -> None:
     assert len(grouped) == 2
     assert grouped[0]["text"] == "・農園でキボの食堂を建設し、配置する"
     assert grouped[1]["text"] == "◆テララと話す"
+
+
+def test_self_learning_ocr_fix_memory_and_user_override_priority(
+    hud_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "learn.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (
+                source TEXT PRIMARY KEY,
+                translation TEXT NOT NULL,
+                type TEXT,
+                notes TEXT
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("はじめての芽吹の谷", "はじめての芽吹の谷", None, "hud", 0, "First Time in Sprout Valley", "human", "batch"),
+        )
+        conn.commit()
+    main.runtime.translation_db.load_active_db(db_path)
+
+    # First lookup hits trigram and auto-learns the OCR quirk
+    hit_first = main.runtime.translation_db.lookup(":十ュレめての芽吹の谷")
+    assert hit_first is not None and hit_first["match_kind"] == "trigram"
+    # Second lookup hits learned_ocr memory directly
+    hit_second = main.runtime.translation_db.lookup(":十ュレめての芽吹の谷")
+    assert hit_second is not None and hit_second["match_kind"] == "learned_ocr"
+    assert hit_second["translation"] == "First Time in Sprout Valley"
+    assert main.runtime.translation_db.get_status()["learned_ocr_count"] == 1
+
+    # Save a user override via FastAPI route -> takes #1 priority
+    ov = hud_client.post(
+        "/api/hud/override",
+        json={"source_text": "はじめての芽吹の谷", "translation": "My Custom Valley Title"},
+    )
+    assert ov.status_code == 200
+    assert ov.json()["hud"]["translation_db"]["user_override_count"] == 1
+    ov_hit = main.runtime.translation_db.lookup("はじめての芽吹の谷")
+    assert ov_hit is not None
+    assert ov_hit["source"] == "override"
+    assert ov_hit["translation"] == "My Custom Valley Title"
+
+    # Starlette fallback parity for /api/hud/override
+    star_client = TestClient(main._create_starlette_app())
+    del_res = star_client.post(
+        "/api/hud/override",
+        json={"source_text": "はじめての芽吹の谷", "delete": True},
+    )
+    assert del_res.status_code == 200
+    assert main.runtime.translation_db.get_status()["user_override_count"] == 0
+
+
+def test_persistent_menu_recall_cache_survives_restart(tmp_path: Path) -> None:
+    from overlay_hud import OverlayCover
+    from overlay_stability import MenuRecallCache
+
+    cache_file = tmp_path / "menu_recall_cache.json"
+    w, h = 64, 36
+    buf_menu = bytearray([35, 35, 35] * (w * h))
+    for r in range(6, 28, 6):
+        for c in range(8, 56):
+            off = (r * w + c) * 3
+            buf_menu[off : off + 3] = b"\xd8\xd8\xd8"
+    img_menu = SimpleRGBImage((w, h), bytes(buf_menu))
+
+    covers = [
+        OverlayCover(x=100, y=100, w=200, h=40, text="Shop", source_jp="ショップ", norm_x=0.05, norm_y=0.09, norm_w=0.1, norm_h=0.04),
+        OverlayCover(x=100, y=160, w=200, h=40, text="Bag", source_jp="バッグ", norm_x=0.05, norm_y=0.15, norm_w=0.1, norm_h=0.04),
+        OverlayCover(x=100, y=220, w=200, h=40, text="Party", source_jp="編成", norm_x=0.05, norm_y=0.20, norm_w=0.1, norm_h=0.04),
+    ]
+    blocks = [
+        {"sentence": "ショップ", "sentence_romaji": "shoppu", "display_translation": "Shop", "translation_source": "db"},
+        {"sentence": "バッグ", "sentence_romaji": "baggu", "display_translation": "Bag", "translation_source": "db"},
+        {"sentence": "編成", "sentence_romaji": "hensei", "display_translation": "Party", "translation_source": "db"},
+    ]
+
+    cache1 = MenuRecallCache(max_entries=8, storage_path=cache_file)
+    assert cache1.remember(img_menu, covers, blocks, 0, {"sentence": "ショップ"}) is True
+    assert cache_file.exists()
+
+    # Simulate app restart with a fresh cache instance pointing at the same file
+    cache2 = MenuRecallCache(max_entries=8, storage_path=cache_file)
+    assert cache2.count() == 1
+    recalled = cache2.recall(img_menu)
+    assert recalled is not None
+    assert [c.text for c in recalled["covers"]] == ["Shop", "Bag", "Party"]
+    assert recalled["blocks"][0]["sentence_romaji"] == "shoppu"
+
+
+def test_word_progress_known_words_and_seen_counts_api(hud_client: TestClient) -> None:
+    # Seed seen counts
+    updated = main.runtime.word_progress.record_seen_tokens(
+        [
+            {"surface": "農園", "base_form": "農園", "pos": "noun"},
+            {"surface": "話す", "base_form": "話す", "pos": "verb"},
+            {"surface": "の", "base_form": "の", "pos": "particle"},
+        ]
+    )
+    assert updated == 2
+
+    prog = hud_client.get("/api/learning/progress")
+    assert prog.status_code == 200
+    assert prog.json()["seen_counts"]["農園"] == 1
+    assert "の" not in prog.json()["seen_counts"]
+
+    # Mark known via FastAPI
+    mk = hud_client.post("/api/learning/known", json={"word": "農園", "known": True})
+    assert mk.status_code == 200
+    assert "農園" in mk.json()["known_words"]
+
+    # Starlette fallback parity
+    star_client = TestClient(main._create_starlette_app())
+    assert star_client.get("/api/learning/progress").status_code == 200
+    unmk = star_client.post("/api/learning/known", json={"word": "農園", "known": False})
+    assert unmk.status_code == 200
+    assert "農園" not in unmk.json()["known_words"]
+
+
+def test_live_feed_syncs_all_covered_items_with_romaji_and_deduped_history(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_bytes = _make_sample_sqlite(tmp_path / "feed.sqlite")
+    hud_client.post(
+        "/api/hud/db/upload",
+        files={"file": ("azur-promilia.en.test.sqlite", db_bytes, "application/octet-stream")},
+    )
+    monkeypatch.setattr(main.runtime, "hud_game_preset", "azur-promilia")
+
+    fake_img = SimpleRGBImage((64, 36), bytes([50, 50, 50] * (64 * 36)))
+    fake_regions = [
+        {"id": 0, "text": "繊維", "box": [76, 120, 80, 28], "norm_box": {"x": 0.04, "y": 0.11, "w": 0.05, "h": 0.03}},
+        {"id": 1, "text": "おはよう！", "box": [780, 900, 320, 38], "norm_box": {"x": 0.41, "y": 0.83, "w": 0.17, "h": 0.04}},
+    ]
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {"language": "ja", "text": "", "regions": fake_regions, "region_count": 2, "engine": "mock", "processing_ms": 1.0, "warning": None},
+    )
+
+    res1 = main.runtime.process_image_pipeline(image=fake_img, source="manual")
+    cur = res1["current_screen_lines"]
+    assert len(cur) == 2
+    # Dialogue pinned first with romaji and tokens populated
+    assert cur[0]["kind"] == "dialogue"
+    assert cur[0]["sentence"] == "おはよう！"
+    assert cur[0]["sentence_romaji"]
+    assert isinstance(cur[0]["tokens"], list) and len(cur[0]["tokens"]) >= 1
+    assert cur[1]["sentence"] == "繊維"
+
+    # Re-processing same screen deduplicates History (still 2 entries, not 4)
+    main.runtime.process_image_pipeline(image=fake_img, source="manual")
+    st = hud_client.get("/api/hud/status").json()
+    assert len(st["current_screen_lines"]) == 2
+    assert len(st["recent_live_lines"]) == 2
+
+
+def test_v124_live_feed_ui_controls_present(hud_client: TestClient) -> None:
+    home = hud_client.get("/")
+    assert home.status_code == 200
+    for elem_id in (
+        'id="feedTabNowBtn"',
+        'id="feedTabHistoryBtn"',
+        'id="feedRomajiCheck"',
+        'id="feedFuriganaCheck"',
+        'id="feedLearningStats"',
+    ):
+        assert elem_id in home.text
+
 

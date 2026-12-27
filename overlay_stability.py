@@ -10,10 +10,12 @@ Python stdlib so LexiLens stays 100% Smart App Control safe on Windows 11.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ocr_engine import SimpleRGBImage, compute_grid_change_ratio, compute_luma_grid
@@ -24,7 +26,7 @@ try:
 except ImportError:
     Image = None  # type: ignore
 
-_SOURCE_PRIORITY = {"db": 3, "live": 2, "live_cache": 2, "gloss": 1}
+_SOURCE_PRIORITY = {"override": 4, "db": 3, "live": 2, "live_cache": 2, "gloss": 1}
 
 
 def compute_patch_stats(
@@ -295,20 +297,141 @@ class StickyCoverTracker:
         return out_covers, preserved
 
 
-class MenuRecallCache:
-    """Remembers menus with >=3 verified DB/Live covers and restores them without OCR."""
+_RECALL_BLOCK_KEYS = (
+    "sentence",
+    "sentence_hiragana",
+    "sentence_romaji",
+    "sentence_translation",
+    "display_translation",
+    "gloss_translation",
+    "translation_source",
+    "match_kind",
+    "kind",
+    "align",
+    "zone",
+    "speaker",
+    "speaker_en",
+    "box",
+    "norm_box",
+    "tokens",
+)
+_COVER_FIELDS = (
+    "x",
+    "y",
+    "w",
+    "h",
+    "text",
+    "speaker",
+    "source_jp",
+    "kind",
+    "align",
+    "norm_x",
+    "norm_y",
+    "norm_w",
+    "norm_h",
+)
 
-    def __init__(self, max_entries: int = 32, grid_w: int = 32, grid_h: int = 18) -> None:
+
+class MenuRecallCache:
+    """Remembers menus with >=3 verified DB/Live/Override covers and restores them without OCR."""
+
+    def __init__(
+        self,
+        max_entries: int = 32,
+        grid_w: int = 32,
+        grid_h: int = 18,
+        storage_path: Optional[Path | str] = None,
+    ) -> None:
         self.max_entries = max(1, int(max_entries))
         self.grid_w = int(grid_w)
         self.grid_h = int(grid_h)
+        self.storage_path = Path(storage_path) if storage_path else None
         self._lock = threading.RLock()
         self._seq = 0
         self._entries: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
+        if self.storage_path is not None:
+            self._load_from_disk()
+
+    @staticmethod
+    def _trim_block(blk: Dict[str, Any]) -> Dict[str, Any]:
+        return {k: blk[k] for k in _RECALL_BLOCK_KEYS if k in blk}
+
+    def _save_to_disk_locked(self) -> None:
+        if self.storage_path is None:
+            return
+        try:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            serialized = []
+            for entry in self._entries.values():
+                serialized.append(
+                    {
+                        "grid": entry["grid"],
+                        "covers": [c.to_dict() for c in entry["covers"]],
+                        "blocks": [self._trim_block(b) for b in entry["blocks"]],
+                        "primary_block_index": int(entry["primary_block_index"]),
+                        "primary_analysis": self._trim_block(entry["primary_analysis"] or {}),
+                    }
+                )
+            payload = {
+                "grid_w": self.grid_w,
+                "grid_h": self.grid_h,
+                "entries": serialized,
+            }
+            tmp_path = self.storage_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp_path.replace(self.storage_path)
+        except Exception:
+            pass
+
+    def _load_from_disk(self) -> None:
+        if self.storage_path is None or not self.storage_path.exists():
+            return
+        try:
+            raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            if int(raw.get("grid_w", 0)) != self.grid_w or int(raw.get("grid_h", 0)) != self.grid_h:
+                return
+            loaded: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
+            seq = 0
+            for item in (raw.get("entries") or [])[-self.max_entries :]:
+                grid = item.get("grid")
+                cov_dicts = item.get("covers")
+                if not isinstance(grid, list) or len(grid) != self.grid_w * self.grid_h:
+                    continue
+                if not isinstance(cov_dicts, list) or not cov_dicts:
+                    continue
+                covers: List[OverlayCover] = []
+                for cd in cov_dicts:
+                    if not isinstance(cd, dict):
+                        continue
+                    kwargs = {k: cd[k] for k in _COVER_FIELDS if k in cd}
+                    covers.append(OverlayCover(**kwargs))
+                if not covers:
+                    continue
+                seq += 1
+                loaded[seq] = {
+                    "grid": [int(v) for v in grid],
+                    "covers": covers,
+                    "blocks": list(item.get("blocks") or []),
+                    "primary_block_index": int(item.get("primary_block_index", 0)),
+                    "primary_analysis": dict(item.get("primary_analysis") or {}),
+                    "saved_at": time.monotonic(),
+                }
+            with self._lock:
+                self._entries = loaded
+                self._seq = seq
+        except Exception:
+            pass
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            if self.storage_path is not None and self.storage_path.exists():
+                try:
+                    self.storage_path.unlink()
+                except Exception:
+                    pass
 
     def count(self) -> int:
         with self._lock:
@@ -329,7 +452,7 @@ class MenuRecallCache:
         verified_count = sum(
             1
             for b in (blocks or [])
-            if str(b.get("translation_source") or "").lower() in ("db", "live", "live_cache")
+            if str(b.get("translation_source") or "").lower() in ("override", "db", "live", "live_cache")
         )
         if verified_count < min_verified:
             return False
@@ -341,7 +464,7 @@ class MenuRecallCache:
         entry = {
             "grid": grid,
             "covers": list(covers),
-            "blocks": list(blocks),
+            "blocks": [self._trim_block(b) for b in blocks],
             "primary_block_index": int(primary_idx),
             "primary_analysis": dict(primary_analysis or {}),
             "saved_at": time.monotonic(),
@@ -355,6 +478,7 @@ class MenuRecallCache:
                 if diff <= dedupe_diff_ratio:
                     self._entries[eid] = entry
                     self._entries.move_to_end(eid)
+                    self._save_to_disk_locked()
                     return True
 
             self._seq += 1
@@ -362,6 +486,7 @@ class MenuRecallCache:
             self._entries.move_to_end(self._seq)
             while len(self._entries) > self.max_entries:
                 self._entries.popitem(last=False)
+            self._save_to_disk_locked()
             return True
 
     def recall(

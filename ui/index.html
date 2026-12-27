@@ -196,9 +196,32 @@
 
       <!-- Live Translated Feed -->
       <section class="panel live-feed-panel">
-        <div class="log-section-head">
-          <h4>Live Translated Feed</h4>
-          <span class="muted">Click any line's button to study its breakdown in Companion Learn</span>
+        <div class="feed-header-row">
+          <div class="feed-subtabs" role="tablist" aria-label="Live feed view">
+            <button id="feedTabNowBtn" type="button" class="feed-subtab active" role="tab" aria-selected="true">
+              On Screen Now (<span id="feedNowCount">0</span>)
+            </button>
+            <button id="feedTabHistoryBtn" type="button" class="feed-subtab" role="tab" aria-selected="false">
+              History (<span id="feedHistoryCount">0</span>)
+            </button>
+          </div>
+          <div class="feed-controls">
+            <label class="feed-check-label">
+              <input type="checkbox" id="feedRomajiCheck" checked />
+              <span>Romaji</span>
+            </label>
+            <label class="feed-check-label">
+              <input type="checkbox" id="feedFuriganaCheck" checked />
+              <span>Furigana</span>
+            </label>
+            <button id="feedFreezePill" type="button" class="feed-freeze-pill" title="Freeze or resume feed updates (also auto-pauses on hover)">
+              ⏸ Freeze
+            </button>
+          </div>
+        </div>
+        <div class="feed-stats-bar">
+          <span id="feedLearningStats" class="muted">Learned: 0 OCR fixes · 0 overrides · 0 menus · 0 known</span>
+          <span class="muted">Click any card to inspect words, save vocab, or fix translation</span>
         </div>
         <div id="liveFeedList" class="live-feed-list">
           <div class="empty-state">No game lines captured yet. Launch your game, select it above (or use Smart Auto-Detect), and press <strong>Start Live Overlay</strong>.</div>

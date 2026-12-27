@@ -22,6 +22,19 @@ const state = {
   quizCards: [],
   quizIndex: 0,
   ws: null,
+  // v1.2.4 upgraded Tab 1 Live Feed + Self-Learning + Known Words
+  liveFeedTab: "now",
+  currentScreenLines: [],
+  liveFeed: [],
+  feedShowRomaji: localStorage.getItem("lexilens_feed_romaji") !== "0",
+  feedShowFurigana: localStorage.getItem("lexilens_feed_furigana") !== "0",
+  feedFrozen: false,
+  feedHoverFrozen: false,
+  expandedFeedKey: null,
+  selectedFeedTokenIdx: 0,
+  editingOverrideKey: null,
+  knownWords: new Set(),
+  seenCounts: {},
 };
 
 const $ = (id) => document.getElementById(id);
@@ -181,35 +194,197 @@ function updateLiveSessionStatusPill(target) {
   }
 }
 
-function renderLiveFeed(items) {
+function _feedTokenKey(tok) {
+  return String((tok && (tok.base_form || tok.surface)) || "").trim();
+}
+
+function _buildFeedJapaneseHtml(item) {
+  const tokens = Array.isArray(item.tokens) ? item.tokens : [];
+  const raw = item.sentence || "";
+  if (!tokens.length) return escapeHtml(raw);
+  return tokens
+    .map((tok) => {
+      const surf = String(tok.surface || "");
+      const read = String(tok.reading || "");
+      const key = _feedTokenKey(tok);
+      const isKnown = key && state.knownWords.has(key);
+      const hasKanji = /[\u4e00-\u9fff]/.test(surf);
+      const showRt = state.feedShowFurigana && !isKnown && hasKanji && read && read !== surf;
+      const cls = isKnown ? " class=\"live-feed-known-tok\"" : "";
+      if (showRt) {
+        return `<ruby${cls}>${escapeHtml(surf)}<rt>${escapeHtml(read)}</rt></ruby>`;
+      }
+      return `<span${cls}>${escapeHtml(surf)}</span>`;
+    })
+    .join("");
+}
+
+function _buildFeedRomajiText(item) {
+  const tokens = Array.isArray(item.tokens) ? item.tokens : [];
+  if (!tokens.length) return item.sentence_romaji || "";
+  const parts = [];
+  for (const tok of tokens) {
+    const rom = String(tok.romaji || "").trim();
+    if (!rom) continue;
+    const key = _feedTokenKey(tok);
+    const isKnown = key && state.knownWords.has(key);
+    parts.push(isKnown ? `<span class="live-feed-known-tok">${escapeHtml(rom)}</span>` : escapeHtml(rom));
+  }
+  return parts.join(" ");
+}
+
+function _updateFeedFreezePill() {
+  const pill = $("feedFreezePill");
+  if (!pill) return;
+  const activeFreeze = state.feedFrozen || state.feedHoverFrozen;
+  pill.classList.toggle("frozen", activeFreeze);
+  if (state.feedFrozen) {
+    pill.textContent = "▶ Resume";
+  } else if (state.feedHoverFrozen) {
+    pill.textContent = "⏸ Hover-Paused";
+  } else {
+    pill.textContent = "⏸ Freeze";
+  }
+}
+
+function _updateFeedTabButtons() {
+  const nowBtn = $("feedTabNowBtn");
+  const histBtn = $("feedTabHistoryBtn");
+  if (nowBtn) {
+    nowBtn.classList.toggle("active", state.liveFeedTab === "now");
+    nowBtn.setAttribute("aria-selected", String(state.liveFeedTab === "now"));
+  }
+  if (histBtn) {
+    histBtn.classList.toggle("active", state.liveFeedTab === "history");
+    histBtn.setAttribute("aria-selected", String(state.liveFeedTab === "history"));
+  }
+  if ($("feedNowCount")) $("feedNowCount").textContent = String((state.currentScreenLines || []).length);
+  if ($("feedHistoryCount")) $("feedHistoryCount").textContent = String((state.liveFeed || []).length);
+  if ($("feedRomajiCheck")) $("feedRomajiCheck").checked = Boolean(state.feedShowRomaji);
+  if ($("feedFuriganaCheck")) $("feedFuriganaCheck").checked = Boolean(state.feedShowFurigana);
+}
+
+function renderLiveFeed() {
   const listEl = $("liveFeedList");
   if (!listEl) return;
-  const lines = Array.isArray(items) ? items : [];
-  state.liveFeed = lines;
+  _updateFeedTabButtons();
+  _updateFeedFreezePill();
+
+  const lines = state.liveFeedTab === "history"
+    ? (Array.isArray(state.liveFeed) ? state.liveFeed : [])
+    : (Array.isArray(state.currentScreenLines) ? state.currentScreenLines : []);
+
   if (!lines.length) {
     listEl.innerHTML =
-      `<div class="empty-state">No game lines captured yet. Launch your game, select it above (or use Smart Auto-Detect), and press <strong>Start Live Overlay</strong>.</div>`;
+      state.liveFeedTab === "history"
+        ? `<div class="empty-state">No translated history yet. Lines seen on Monitor 1 will be saved here cleanly (deduplicated).</div>`
+        : `<div class="empty-state">No active lines on screen right now. Launch your game, select it above (or use Smart Auto-Detect), and press <strong>Start Live Overlay</strong>.</div>`;
     return;
   }
+
   listEl.innerHTML = lines
     .map((item, idx) => {
+      const sentence = String(item.sentence || "");
       const spk = item.speaker_en || item.speaker || "";
-      const src = (item.translation_source || "gloss").toLowerCase();
-      const srcLabel = src === "live_cache" ? "LIVE" : src.toUpperCase();
-      const srcCls = src === "live_cache" ? "live" : src;
-      return `
-        <div class="live-feed-item">
-          <div class="live-feed-text">
-            <div class="live-feed-meta">
-              ${spk ? `<span class="live-feed-spk">${escapeHtml(spk)}</span>` : ""}
-              <span class="source-pill src-${escapeHtml(srcCls)}">${escapeHtml(srcLabel)}</span>
+      const kind = String(item.kind || "hud").toLowerCase();
+      const zone = String(item.zone || (kind === "dialogue" ? "Dialogue" : "HUD"));
+      const zoneCls = kind === "dialogue" ? "zone-dialogue" : (zone.toLowerCase().includes("quest") ? "zone-quest" : "");
+      const src = String(item.translation_source || "gloss").toLowerCase();
+      const mk = String(item.match_kind || "").toLowerCase();
+      let srcLabel = src === "live_cache" ? "LIVE" : src.toUpperCase();
+      let srcCls = src === "live_cache" ? "live" : src;
+      if (src === "db" && mk === "learned_ocr") {
+        srcLabel = "LEARNED";
+        srcCls = "learned";
+      } else if (src === "override") {
+        srcLabel = "OVERRIDE";
+        srcCls = "override";
+      }
+
+      const isExpanded = state.expandedFeedKey === sentence;
+      const isEditing = state.editingOverrideKey === sentence;
+      const tokens = Array.isArray(item.tokens) ? item.tokens : [];
+      const enText = item.display_translation || "—";
+      const jpHtml = _buildFeedJapaneseHtml(item);
+      const romajiHtml = state.feedShowRomaji ? _buildFeedRomajiText(item) : "";
+
+      let expandHtml = "";
+      if (isExpanded && tokens.length) {
+        const contentTokens = tokens.filter((t) => String(t.pos || "").toLowerCase() !== "punctuation");
+        const safeList = contentTokens.length ? contentTokens : tokens;
+        const tokIdx = Math.min(state.selectedFeedTokenIdx, safeList.length - 1);
+        const selTok = safeList[tokIdx];
+        const selKey = _feedTokenKey(selTok);
+        const selKnown = selKey && state.knownWords.has(selKey);
+        const selSeen = selKey ? (state.seenCounts[selKey] || 0) : 0;
+        const selSaved = state.savedKeys && state.savedKeys.has(vocabKey(selTok.surface, state.activeProfile));
+
+        const chipsHtml = safeList
+          .map((t, ti) => {
+            const tKey = _feedTokenKey(t);
+            const tKnown = tKey && state.knownWords.has(tKey);
+            const tSeen = tKey ? (state.seenCounts[tKey] || 0) : 0;
+            const sub = state.feedShowRomaji ? (t.romaji || t.reading || "") : (t.reading || "");
+            return `
+              <button type="button" class="feed-tok-chip ${ti === tokIdx ? "active" : ""} ${tKnown ? "is-known" : ""}" data-feed-idx="${idx}" data-tok-idx="${ti}">
+                <span class="feed-tok-surf">${escapeHtml(t.surface || "")}${tKnown ? " ✓" : ""}</span>
+                <span class="feed-tok-sub">${escapeHtml(sub)}${tSeen > 1 ? ` · ×${tSeen}` : ""}</span>
+              </button>`;
+          })
+          .join("");
+
+        expandHtml = `
+          <div class="live-feed-expand">
+            <div class="feed-token-chips">${chipsHtml}</div>
+            <div class="feed-tok-detail">
+              <div class="feed-tok-detail-info">
+                <div><strong>${escapeHtml(selTok.surface || "")}</strong> <span class="muted">${escapeHtml(selTok.reading || "")}${selTok.romaji ? ` · ${escapeHtml(selTok.romaji)}` : ""}${selSeen ? ` · seen ×${selSeen}` : ""}</span></div>
+                <div>${escapeHtml(selTok.meaning || "No definition")}</div>
+                ${selTok.grammar_hint ? `<div class="muted">${escapeHtml(selTok.grammar_hint)}</div>` : ""}
+              </div>
+              <div class="feed-tok-detail-btns">
+                <button type="button" class="btn btn-secondary btn-xs feed-save-word-btn" data-feed-idx="${idx}" data-tok-idx="${tokIdx}">
+                  ${selSaved ? "★ Saved" : "+ Save Word"}
+                </button>
+                <button type="button" class="btn btn-ghost btn-xs feed-known-word-btn" data-word="${escapeHtml(selKey)}" data-known="${selKnown ? "0" : "1"}">
+                  ${selKnown ? "Unmark Known" : "✓ I Know This"}
+                </button>
+              </div>
             </div>
-            <div class="live-feed-jp">${escapeHtml(item.sentence || "")}</div>
-            <div class="live-feed-en">${escapeHtml(item.display_translation || "—")}</div>
+          </div>`;
+      }
+
+      const overrideHtml = isEditing
+        ? `
+          <form class="live-feed-override-form" data-feed-idx="${idx}">
+            <input type="text" class="text-input feed-override-input" value="${escapeHtml(item.display_translation || "")}" placeholder="Enter your better English translation..." />
+            <button type="submit" class="btn btn-primary btn-xs">Save Fix</button>
+            ${src === "override" ? `<button type="button" class="btn btn-ghost btn-xs feed-override-del-btn" data-feed-idx="${idx}">Reset</button>` : ""}
+            <button type="button" class="btn btn-ghost btn-xs feed-override-cancel-btn">Cancel</button>
+          </form>`
+        : "";
+
+      return `
+        <div class="live-feed-item ${kind === "dialogue" ? "is-dialogue" : ""} ${isExpanded ? "is-expanded" : ""}">
+          <div class="live-feed-top">
+            <div class="live-feed-text" data-expand-idx="${idx}">
+              <div class="live-feed-meta">
+                <span class="live-feed-zone ${zoneCls}">${escapeHtml(zone)}</span>
+                ${spk ? `<span class="live-feed-spk">${escapeHtml(spk)}</span>` : ""}
+                <span class="source-pill src-${escapeHtml(srcCls)}">${escapeHtml(srcLabel)}</span>
+              </div>
+              <div class="live-feed-en">${escapeHtml(enText)}</div>
+              <div class="live-feed-jp">${jpHtml}</div>
+              ${romajiHtml ? `<div class="live-feed-romaji">${romajiHtml}</div>` : ""}
+            </div>
+            <div class="live-feed-actions">
+              <button type="button" class="btn btn-ghost btn-xs feed-tts-btn" data-tts-text="${escapeHtml(sentence)}" title="Hear Japanese pronunciation">🔊</button>
+              <button type="button" class="btn btn-ghost btn-xs feed-fix-btn" data-feed-idx="${idx}" title="Save a personal translation override">✎ Fix</button>
+              <button type="button" class="btn btn-secondary btn-xs study-line-btn" data-feed-idx="${idx}">📖 Study →</button>
+            </div>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm study-line-btn" data-feed-idx="${idx}">
-            📖 Study in Companion →
-          </button>
+          ${overrideHtml}
+          ${expandHtml}
         </div>`;
     })
     .join("");
@@ -301,9 +476,33 @@ function applyHudStatus(hud) {
   }
 
   if (hud.window_target) updateLiveSessionStatusPill(hud.window_target);
-  if (Array.isArray(hud.recent_live_lines)) renderLiveFeed(hud.recent_live_lines);
-
   const db = hud.translation_db || {};
+  const learning = hud.learning || {};
+  if (Array.isArray(learning.known_words)) {
+    state.knownWords = new Set(learning.known_words);
+  }
+  if (learning.seen_counts && typeof learning.seen_counts === "object") {
+    state.seenCounts = learning.seen_counts;
+  }
+  if ($("feedLearningStats")) {
+    const ocrFixes = Number(db.learned_ocr_count || 0);
+    const overrides = Number(db.user_override_count || 0);
+    const menus = Number(hud.menu_recall_count || 0);
+    const known = Number(learning.known_count || state.knownWords.size || 0);
+    $("feedLearningStats").textContent =
+      `Learned: ${ocrFixes} OCR fixes · ${overrides} overrides · ${menus} menus · ${known} known`;
+  }
+
+  const freezeActive = state.feedFrozen || state.feedHoverFrozen || Boolean(state.editingOverrideKey);
+  if (Array.isArray(hud.current_screen_lines)) state.currentScreenLines = hud.current_screen_lines;
+  if (Array.isArray(hud.recent_live_lines)) state.liveFeed = hud.recent_live_lines;
+  if (!freezeActive) {
+    renderLiveFeed();
+  } else {
+    _updateFeedTabButtons();
+    _updateFeedFreezePill();
+  }
+
   const badge = $("hudDbStatusBadge");
   if (badge) {
     if (db.loaded) {
@@ -377,7 +576,7 @@ function connectWebSocket() {
         }
         applyCapturePayload(msg.payload);
         apiJson("/api/hud/status").then((h) => {
-          if (h && Array.isArray(h.recent_live_lines)) renderLiveFeed(h.recent_live_lines);
+          if (h) applyHudStatus(h);
         }).catch(() => {});
       } else if (msg.type === "hud_status" && msg.payload) {
         applyHudStatus(msg.payload);
@@ -1481,20 +1680,212 @@ function bindEvents() {
     });
   }
 
+  // v1.2.4 Live Feed controls & inline interactions
+  if ($("feedTabNowBtn")) {
+    $("feedTabNowBtn").addEventListener("click", () => {
+      state.liveFeedTab = "now";
+      state.expandedFeedKey = null;
+      state.editingOverrideKey = null;
+      renderLiveFeed();
+    });
+  }
+  if ($("feedTabHistoryBtn")) {
+    $("feedTabHistoryBtn").addEventListener("click", () => {
+      state.liveFeedTab = "history";
+      state.expandedFeedKey = null;
+      state.editingOverrideKey = null;
+      renderLiveFeed();
+    });
+  }
+  if ($("feedRomajiCheck")) {
+    $("feedRomajiCheck").checked = state.feedShowRomaji;
+    $("feedRomajiCheck").addEventListener("change", (e) => {
+      state.feedShowRomaji = Boolean(e.target.checked);
+      localStorage.setItem("lexilens_feed_romaji", state.feedShowRomaji ? "1" : "0");
+      renderLiveFeed();
+    });
+  }
+  if ($("feedFuriganaCheck")) {
+    $("feedFuriganaCheck").checked = state.feedShowFurigana;
+    $("feedFuriganaCheck").addEventListener("change", (e) => {
+      state.feedShowFurigana = Boolean(e.target.checked);
+      localStorage.setItem("lexilens_feed_furigana", state.feedShowFurigana ? "1" : "0");
+      renderLiveFeed();
+    });
+  }
+  if ($("feedFreezePill")) {
+    $("feedFreezePill").addEventListener("click", () => {
+      state.feedFrozen = !state.feedFrozen;
+      _updateFeedFreezePill();
+      if (!state.feedFrozen) renderLiveFeed();
+    });
+  }
+
+  function _activeFeedArray() {
+    return state.liveFeedTab === "history" ? (state.liveFeed || []) : (state.currentScreenLines || []);
+  }
+
   if ($("liveFeedList")) {
+    $("liveFeedList").addEventListener("mouseenter", () => {
+      state.feedHoverFrozen = true;
+      _updateFeedFreezePill();
+    });
+    $("liveFeedList").addEventListener("mouseleave", () => {
+      state.feedHoverFrozen = false;
+      _updateFeedFreezePill();
+      if (!state.feedFrozen && !state.editingOverrideKey) renderLiveFeed();
+    });
+
     $("liveFeedList").addEventListener("click", async (e) => {
-      const studyBtn = e.target.closest(".study-line-btn");
-      if (!studyBtn) return;
-      const idx = Number(studyBtn.dataset.feedIdx);
-      const item = (state.liveFeed || [])[idx];
-      if (!item) return;
-      $("sentenceInput").value = item.sentence || "";
-      if (item.block && Array.isArray(item.block.tokens)) {
-        renderAnalysis(item.block);
-      } else {
-        await analyzeCurrentText();
+      const ttsBtn = e.target.closest(".feed-tts-btn");
+      if (ttsBtn) {
+        playTTS(ttsBtn.dataset.ttsText);
+        return;
       }
-      switchTab("capture");
+
+      const studyBtn = e.target.closest(".study-line-btn");
+      if (studyBtn) {
+        const item = _activeFeedArray()[Number(studyBtn.dataset.feedIdx)];
+        if (!item) return;
+        $("sentenceInput").value = item.sentence || "";
+        if (item.block && Array.isArray(item.block.tokens)) {
+          renderAnalysis(item.block);
+        } else {
+          await analyzeCurrentText();
+        }
+        switchTab("capture");
+        return;
+      }
+
+      const fixBtn = e.target.closest(".feed-fix-btn");
+      if (fixBtn) {
+        const item = _activeFeedArray()[Number(fixBtn.dataset.feedIdx)];
+        if (!item) return;
+        state.editingOverrideKey = state.editingOverrideKey === item.sentence ? null : item.sentence;
+        renderLiveFeed();
+        return;
+      }
+
+      if (e.target.closest(".feed-override-cancel-btn")) {
+        state.editingOverrideKey = null;
+        renderLiveFeed();
+        return;
+      }
+
+      const delOvBtn = e.target.closest(".feed-override-del-btn");
+      if (delOvBtn) {
+        const item = _activeFeedArray()[Number(delOvBtn.dataset.feedIdx)];
+        if (!item) return;
+        try {
+          const res = await apiJson("/api/hud/override", {
+            method: "POST",
+            body: JSON.stringify({ source_text: item.sentence, delete: true }),
+          });
+          state.editingOverrideKey = null;
+          if (res.hud) applyHudStatus(res.hud);
+          showToast("Reset to default DB translation");
+        } catch (err) {
+          showToast(`Reset failed: ${err.message}`);
+        }
+        return;
+      }
+
+      const chipBtn = e.target.closest(".feed-tok-chip");
+      if (chipBtn) {
+        state.selectedFeedTokenIdx = Number(chipBtn.dataset.tokIdx || 0);
+        renderLiveFeed();
+        return;
+      }
+
+      const saveWordBtn = e.target.closest(".feed-save-word-btn");
+      if (saveWordBtn) {
+        const item = _activeFeedArray()[Number(saveWordBtn.dataset.feedIdx)];
+        if (!item) return;
+        const rawToks = Array.isArray(item.tokens) ? item.tokens : [];
+        const filtered = rawToks.filter((t) => String(t.pos || "").toLowerCase() !== "punctuation");
+        const tok = (filtered.length ? filtered : rawToks)[Number(saveWordBtn.dataset.tokIdx || 0)];
+        if (!tok) return;
+        try {
+          await apiJson("/api/vocab", {
+            method: "POST",
+            body: JSON.stringify({
+              surface: tok.surface || "",
+              base_form: tok.base_form || tok.surface || "",
+              reading: tok.reading || "",
+              romaji: tok.romaji || "",
+              meaning: tok.meaning || "",
+              pos: tok.pos || "other",
+              source_sentence: item.sentence || "",
+              game_profile: state.activeProfile,
+              language: "ja",
+            }),
+          });
+          state.savedKeys.add(vocabKey(tok.surface, state.activeProfile));
+          renderLiveFeed();
+          showToast(`Saved "${tok.surface}" to Vocab Bank`);
+        } catch (err) {
+          showToast(`Save failed: ${err.message}`);
+        }
+        return;
+      }
+
+      const knownBtn = e.target.closest(".feed-known-word-btn");
+      if (knownBtn) {
+        const word = knownBtn.dataset.word || "";
+        const markKnown = knownBtn.dataset.known === "1";
+        if (!word) return;
+        try {
+          const summary = await apiJson("/api/learning/known", {
+            method: "POST",
+            body: JSON.stringify({ word, known: markKnown }),
+          });
+          state.knownWords = new Set(summary.known_words || []);
+          if (summary.seen_counts) state.seenCounts = summary.seen_counts;
+          renderLiveFeed();
+          showToast(markKnown ? `Marked "${word}" as known` : `Unmarked "${word}"`);
+        } catch (err) {
+          showToast(`Update failed: ${err.message}`);
+        }
+        return;
+      }
+
+      const expandEl = e.target.closest("[data-expand-idx]");
+      if (expandEl) {
+        const item = _activeFeedArray()[Number(expandEl.dataset.expandIdx)];
+        if (!item) return;
+        if (state.expandedFeedKey === item.sentence) {
+          state.expandedFeedKey = null;
+        } else {
+          state.expandedFeedKey = item.sentence;
+          state.selectedFeedTokenIdx = 0;
+        }
+        renderLiveFeed();
+      }
+    });
+
+    $("liveFeedList").addEventListener("submit", async (e) => {
+      const form = e.target.closest(".live-feed-override-form");
+      if (!form) return;
+      e.preventDefault();
+      const item = _activeFeedArray()[Number(form.dataset.feedIdx)];
+      if (!item) return;
+      const input = form.querySelector(".feed-override-input");
+      const val = input ? input.value.trim() : "";
+      if (!val) {
+        showToast("Enter a translation before saving");
+        return;
+      }
+      try {
+        const res = await apiJson("/api/hud/override", {
+          method: "POST",
+          body: JSON.stringify({ source_text: item.sentence, translation: val }),
+        });
+        state.editingOverrideKey = null;
+        if (res.hud) applyHudStatus(res.hud);
+        showToast("Saved personal translation override!");
+      } catch (err) {
+        showToast(`Save failed: ${err.message}`);
+      }
     });
   }
 

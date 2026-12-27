@@ -180,6 +180,25 @@ CREATE TABLE IF NOT EXISTS live_cache (
 );
 """
 
+_LEARNED_MEMORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS user_overrides (
+    key TEXT PRIMARY KEY,
+    bare_key TEXT NOT NULL,
+    source_text TEXT NOT NULL,
+    translation TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ocr_fixes (
+    raw_key TEXT PRIMARY KEY,
+    raw_text TEXT NOT NULL,
+    matched_key TEXT NOT NULL,
+    translation TEXT NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL
+);
+"""
+MAX_OCR_FIX_ROWS = 5000
+
 
 def normalize_text(text: str) -> str:
     """Light normalization keeping readable text (NFKC, strip whitespace, collapse ellipses)."""
@@ -705,6 +724,7 @@ class TranslationDBManager:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = Path(config_path) if config_path else (self.data_dir.parent / "translator_config.json")
         self.live_cache_path = self.data_dir / "live_cache.sqlite"
+        self.learned_memory_path = self.data_dir / "learned_memory.sqlite"
         self.active_pointer_path = self.data_dir / "active_db.txt"
 
         self._lock = threading.RLock()
@@ -725,6 +745,11 @@ class TranslationDBManager:
         self._names_map: Dict[str, str] = {}
         self._lru: "OrderedDict[str, Optional[Dict[str, Any]]]" = OrderedDict()
 
+        # Self-learning memory (user overrides + auto-learned OCR rescues)
+        self._user_overrides_map: Dict[str, Tuple[str, str]] = {}
+        self._user_overrides_bare: Dict[str, Tuple[str, str]] = {}
+        self._ocr_fixes_map: Dict[str, Tuple[str, str, int]] = {}
+
         self._live_cache_map: Dict[str, str] = {}
         self._translator_config: Dict[str, Any] = {
             "provider": "none",
@@ -735,6 +760,7 @@ class TranslationDBManager:
         }
 
         self._init_live_cache()
+        self._init_learned_memory()
         self._load_translator_config()
 
     def _init_live_cache(self) -> None:
@@ -746,6 +772,35 @@ class TranslationDBManager:
                     self._live_cache_map = {str(k): str(v) for k, v in rows if k and v}
         except Exception as exc:
             _LOG.warning("Failed to initialize live_cache.sqlite: %s", exc)
+
+    def _init_learned_memory(self) -> None:
+        try:
+            with sqlite3.connect(str(self.learned_memory_path), timeout=5.0) as conn:
+                conn.executescript(_LEARNED_MEMORY_SCHEMA)
+                ov_rows = conn.execute(
+                    "SELECT key, bare_key, source_text, translation FROM user_overrides"
+                ).fetchall()
+                fix_rows = conn.execute(
+                    "SELECT raw_key, matched_key, translation, hit_count FROM ocr_fixes"
+                ).fetchall()
+                with self._lock:
+                    self._user_overrides_map = {
+                        str(k): (str(src), str(tr))
+                        for k, _bk, src, tr in ov_rows
+                        if k and tr
+                    }
+                    self._user_overrides_bare = {
+                        str(bk): (str(src), str(tr))
+                        for _k, bk, src, tr in ov_rows
+                        if bk and tr
+                    }
+                    self._ocr_fixes_map = {
+                        str(rk): (str(mk), str(tr), max(1, int(cnt)))
+                        for rk, mk, tr, cnt in fix_rows
+                        if rk and tr
+                    }
+        except Exception as exc:
+            _LOG.warning("Failed to initialize learned_memory.sqlite: %s", exc)
 
     def _load_translator_config(self) -> None:
         if not self.config_path.exists():
@@ -1232,17 +1287,146 @@ class TranslationDBManager:
             "source": "db",
         }
 
+    def _record_ocr_fix_locked(self, raw_text: str, match_kind: str, translation: str) -> None:
+        raw_key = normalize_key(raw_text)
+        if not raw_key or len(raw_key) < 4 or not translation:
+            return
+        if raw_key in self._user_overrides_map:
+            return
+        prev = self._ocr_fixes_map.get(raw_key)
+        hit_count = (prev[2] + 1) if prev else 1
+        self._ocr_fixes_map[raw_key] = (match_kind, translation, hit_count)
+        now = time.time()
+        try:
+            with sqlite3.connect(str(self.learned_memory_path), timeout=5.0) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO ocr_fixes (raw_key, raw_text, matched_key, translation, hit_count, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (raw_key, raw_text[:MAX_TEXT_LEN], match_kind[:64], translation[:MAX_TEXT_LEN], hit_count, now),
+                )
+                if len(self._ocr_fixes_map) > MAX_OCR_FIX_ROWS:
+                    conn.execute(
+                        "DELETE FROM ocr_fixes WHERE raw_key NOT IN ("
+                        "SELECT raw_key FROM ocr_fixes ORDER BY hit_count DESC, updated_at DESC LIMIT ?"
+                        ")",
+                        (MAX_OCR_FIX_ROWS,),
+                    )
+                    kept = {
+                        str(r[0])
+                        for r in conn.execute("SELECT raw_key FROM ocr_fixes").fetchall()
+                    }
+                    self._ocr_fixes_map = {k: v for k, v in self._ocr_fixes_map.items() if k in kept}
+                conn.commit()
+        except Exception as exc:
+            _LOG.warning("Failed to record learned OCR fix: %s", exc)
+
+    def save_user_override(self, source_text: str, translation: str) -> Dict[str, Any]:
+        """Save or update a permanent personal translation override (highest priority)."""
+        src = (source_text or "").strip()
+        tr = (translation or "").strip()
+        if not src:
+            raise ValueError("Source Japanese text cannot be empty.")
+        if not tr:
+            raise ValueError("Translation text cannot be empty.")
+        nk = normalize_key(src)
+        bk = bare_key(nk)
+        if not nk:
+            raise ValueError("Source text has no usable characters.")
+        now = time.time()
+        with self._lock:
+            self._user_overrides_map[nk] = (src, tr)
+            if bk:
+                self._user_overrides_bare[bk] = (src, tr)
+            self._lru.clear()
+        try:
+            with sqlite3.connect(str(self.learned_memory_path), timeout=5.0) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO user_overrides (key, bare_key, source_text, translation, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (nk, bk, src[:MAX_TEXT_LEN], tr[:MAX_TEXT_LEN], now),
+                )
+                conn.commit()
+        except Exception as exc:
+            _LOG.warning("Failed to save user override: %s", exc)
+        return {
+            "key": nk,
+            "source_text": src,
+            "translation": tr,
+            "updated_at": now,
+        }
+
+    def delete_user_override(self, source_text: str) -> bool:
+        """Delete a personal translation override by source text."""
+        nk = normalize_key(source_text or "")
+        if not nk:
+            return False
+        bk = bare_key(nk)
+        with self._lock:
+            existed = self._user_overrides_map.pop(nk, None) is not None
+            if bk and bk in self._user_overrides_bare:
+                self._user_overrides_bare.pop(bk, None)
+                existed = True
+            self._lru.clear()
+        try:
+            with sqlite3.connect(str(self.learned_memory_path), timeout=5.0) as conn:
+                conn.execute("DELETE FROM user_overrides WHERE key = ? OR (bare_key = ? AND bare_key != '')", (nk, bk))
+                conn.commit()
+        except Exception as exc:
+            _LOG.warning("Failed to delete user override: %s", exc)
+        return existed
+
+    def list_user_overrides(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [
+                {"key": k, "source_text": src, "translation": tr}
+                for k, (src, tr) in sorted(self._user_overrides_map.items())
+            ]
+
     def lookup(self, text: str, player_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Look up a Japanese OCR line in the active translation DB or live cache."""
+        """Look up a Japanese OCR line across overrides, learned OCR fixes, DB, and live cache."""
         raw = (text or "").strip()
         if not raw:
             return None
 
         cache_key = f"{raw}\x00{player_name or ''}"
+        norm_raw = normalize_key(raw)
         with self._lock:
             if cache_key in self._lru:
                 self._lru.move_to_end(cache_key)
                 return self._lru[cache_key]
+
+            # 1. Personal user overrides (highest priority)
+            if norm_raw:
+                ov = self._user_overrides_map.get(norm_raw)
+                if ov is None:
+                    bk_raw = bare_key(norm_raw)
+                    if bk_raw:
+                        ov = self._user_overrides_bare.get(bk_raw)
+                if ov is not None:
+                    ov_res = {
+                        "translation": format_key_prompts(ov[1]),
+                        "match_kind": "override",
+                        "score": 1.0,
+                        "source": "override",
+                    }
+                    self._lru[cache_key] = ov_res
+                    if len(self._lru) > LRU_CACHE_SIZE:
+                        self._lru.popitem(last=False)
+                    return ov_res
+
+            # 2. Auto-learned OCR fix memory (fast exact hit for recurring quirks)
+            if norm_raw and norm_raw in self._ocr_fixes_map:
+                _mk, fix_tr, _cnt = self._ocr_fixes_map[norm_raw]
+                fix_res = {
+                    "translation": format_key_prompts(fix_tr),
+                    "match_kind": "learned_ocr",
+                    "score": 0.99,
+                    "source": "db",
+                }
+                self._lru[cache_key] = fix_res
+                if len(self._lru) > LRU_CACHE_SIZE:
+                    self._lru.popitem(last=False)
+                return fix_res
 
             result: Optional[Dict[str, Any]] = None
             trimmed = ""
@@ -1280,9 +1464,19 @@ class TranslationDBManager:
                 if result is None:
                     result = self._lookup_trigram_in_db(trimmed or raw, player_name=player_name)
 
+            just_learned = False
+            if result is not None and result.get("source") == "db":
+                mk = str(result.get("match_kind") or "")
+                if (
+                    len(norm_raw) >= 4
+                    and (mk in ("trigram", "fuzzy") or "+trimmed" in mk)
+                    and norm_raw not in self._ocr_fixes_map
+                ):
+                    self._record_ocr_fix_locked(raw, mk, result["translation"])
+                    just_learned = True
+
             if result is None and self._live_cache_map:
-                lk = normalize_key(raw)
-                cached = self._live_cache_map.get(lk)
+                cached = self._live_cache_map.get(norm_raw)
                 if cached:
                     result = {
                         "translation": format_key_prompts(cached),
@@ -1291,9 +1485,10 @@ class TranslationDBManager:
                         "source": "live_cache",
                     }
 
-            self._lru[cache_key] = result
-            if len(self._lru) > LRU_CACHE_SIZE:
-                self._lru.popitem(last=False)
+            if not just_learned:
+                self._lru[cache_key] = result
+                if len(self._lru) > LRU_CACHE_SIZE:
+                    self._lru.popitem(last=False)
             return result
 
     def lookup_name(self, speaker: str) -> Optional[str]:
@@ -1427,5 +1622,7 @@ class TranslationDBManager:
                 "line_count": self._line_count,
                 "name_count": self._name_count,
                 "live_cache_count": len(self._live_cache_map),
+                "learned_ocr_count": len(self._ocr_fixes_map),
+                "user_override_count": len(self._user_overrides_map),
                 "translator": self.get_masked_translator_config(),
             }
