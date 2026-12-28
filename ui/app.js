@@ -35,6 +35,11 @@ const state = {
   editingOverrideKey: null,
   knownWords: new Set(),
   seenCounts: {},
+  // v1.3.0 in-app update & auto-restart modal
+  canRestart: false,
+  pendingRestartVersion: null,
+  latestUpdateInfo: null,
+  lastAppliedUpdate: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -416,6 +421,7 @@ async function loadStatus() {
   try {
     const status = await apiJson("/api/status");
     if (status.version) applyAppVersion(status.version);
+    if (typeof status.can_restart === "boolean") state.canRestart = status.can_restart;
     state.activeProfile = status.active_profile || "general";
     state.profiles = status.profiles || [];
     renderProfileDropdowns();
@@ -454,6 +460,7 @@ async function loadStatus() {
 function applyHudStatus(hud) {
   if (!hud) return;
   if (hud.version) applyAppVersion(hud.version);
+  if (typeof hud.can_restart === "boolean") state.canRestart = hud.can_restart;
   const ov = hud.overlay || {};
   state.hudEnabled = Boolean(ov.enabled);
   state.liveSessionActive = Boolean(hud.live_session_active || ov.enabled || hud.auto_watch_enabled);
@@ -1933,8 +1940,284 @@ function bindEvents() {
     });
   }
 
+  function closeUpdateModal() {
+    if ($("updateModal")) $("updateModal").classList.add("hidden");
+  }
+
+  function showPendingRestartPill(ver) {
+    state.pendingRestartVersion = ver;
+    const pill = $("restartPendingBtn");
+    if (pill) {
+      pill.textContent = `⏳ Restart pending · v${ver}`;
+      pill.classList.remove("hidden");
+    }
+    if ($("checkUpdateBtn")) $("checkUpdateBtn").classList.add("hidden");
+  }
+
+  function renderUpdateModal(step, payload = {}) {
+    const modal = $("updateModal");
+    const body = $("updateModalBody");
+    if (!modal || !body) return;
+    modal.classList.remove("hidden");
+
+    if (step === "confirm") {
+      const cur = escapeHtml(payload.current_version || state.appVersion || "");
+      const lat = escapeHtml(payload.latest_version || "");
+      const notes = String(payload.notes_preview || "").trim();
+      body.innerHTML = `
+        <div class="modal-header" style="margin-bottom: 8px;">
+          <div>
+            <h3>Update Available</h3>
+            <p class="update-modal-sub">LexiLens <code>v${cur}</code> → <code>v${lat}</code></p>
+          </div>
+          <button type="button" class="icon-close" data-upd-action="cancel">✕</button>
+        </div>
+        ${notes ? `<div class="update-notes-box">${escapeHtml(notes)}</div>` : ""}
+        <div class="update-safe-box">
+          ✓ Your database, saved words, overrides, learned memory, glossaries, logs &amp; Python runtime will <strong>NOT</strong> be touched.
+        </div>
+        <div class="update-modal-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-upd-action="cancel">Not Now</button>
+          <button type="button" class="btn btn-primary btn-sm" data-upd-action="download">⬇ Download &amp; Install</button>
+        </div>
+      `;
+      return;
+    }
+
+    if (step === "downloading") {
+      const lat = escapeHtml(payload.latest_version || "");
+      body.innerHTML = `
+        <h3>Installing v${lat}…</h3>
+        <p id="updDlMsg" class="update-modal-sub">Downloading release archive from GitHub…</p>
+        <div class="update-progress-track">
+          <div id="updDlBar" class="update-progress-bar" style="width: 28%;"></div>
+        </div>
+        <p class="update-modal-sub" style="font-family: monospace;">Preserving data/, glossaries/, logs/, .tools/</p>
+      `;
+      return;
+    }
+
+    if (step === "prompt") {
+      const lat = escapeHtml(payload.latest_version || state.pendingRestartVersion || "");
+      const count = Number(payload.updated_count || 0);
+      const countTxt = count > 0 ? ` · ${count} files updated` : "";
+      const warnMsg = payload.warning
+        ? `<div class="update-warn-box">${escapeHtml(payload.warning)}</div>`
+        : "";
+      body.innerHTML = `
+        <div class="update-badge-ok">✓ Update Complete${escapeHtml(countTxt)}</div>
+        <h3>Restart LexiLens now to apply v${lat}?</h3>
+        <p class="update-modal-sub">Your database, settings, and learned memory are safe. Choose how you'd like to apply the update:</p>
+        ${warnMsg}
+        <div class="update-choice-stack">
+          <button type="button" class="update-choice-primary" data-upd-action="restart">
+            <strong>🔄 Restart Now (Recommended)</strong>
+            <span>Restarts server cleanly and reloads this window into v${lat}</span>
+          </button>
+          <div class="update-choice-grid">
+            <button type="button" class="btn btn-secondary btn-sm" data-upd-action="close-app">⏻ Close App Now</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-upd-action="later">Later (Keep Playing)</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (step === "restarting") {
+      const lat = escapeHtml(payload.latest_version || "");
+      body.innerHTML = `
+        <div class="restart-head">
+          <div class="restart-spinner"></div>
+          <h3>Restarting LexiLens v${lat}…</h3>
+        </div>
+        <div class="restart-steps">
+          <div id="rsStep1" class="restart-step done">✓ Stopping overlay &amp; Auto-Watch…</div>
+          <div id="rsStep2" class="restart-step">○ Restarting server (exit code 42)…</div>
+          <div id="rsStep3" class="restart-step">○ Waiting for v${lat} on local server…</div>
+          <div id="rsStep4" class="restart-step">○ Reloading this window…</div>
+        </div>
+      `;
+      return;
+    }
+
+    if (step === "closed") {
+      const lat = escapeHtml(payload.latest_version || state.pendingRestartVersion || "");
+      body.innerHTML = `
+        <div class="update-closed-box">
+          <div class="update-closed-icon">⏻</div>
+          <h3>LexiLens Closed Safely</h3>
+          <p class="update-modal-sub" style="margin-top: 6px;">
+            The server and Monitor 1 overlay have stopped cleanly. Double-click <strong>Start-LexiLens.bat</strong> whenever you're ready to launch <strong>v${lat}</strong>!
+          </p>
+        </div>
+      `;
+    }
+  }
+
+  async function waitForRestartAndReload(targetVer) {
+    const cleanTarget = String(targetVer || "").replace(/^v/i, "");
+    const started = Date.now();
+    let sawDisconnect = false;
+    setTimeout(() => {
+      if ($("rsStep2")) {
+        $("rsStep2").classList.add("done");
+        $("rsStep2").textContent = "✓ Restarting server (exit code 42)…";
+      }
+    }, 350);
+
+    const poll = async () => {
+      if (Date.now() - started > 35000) {
+        renderUpdateModal("prompt", {
+          latest_version: cleanTarget,
+          updated_count: (state.lastAppliedUpdate && state.lastAppliedUpdate.updated_count) || 0,
+          warning: "Restart took longer than expected. Please close LexiLens and relaunch Start-LexiLens.bat.",
+        });
+        return;
+      }
+      try {
+        const res = await fetch(`/api/status?_ts=${Date.now()}`, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          const ver = String(data.version || "").replace(/^v/i, "");
+          if (sawDisconnect || (cleanTarget && ver === cleanTarget)) {
+            if ($("rsStep2")) {
+              $("rsStep2").classList.add("done");
+              $("rsStep2").textContent = "✓ Restarting server (exit code 42)…";
+            }
+            if ($("rsStep3")) {
+              $("rsStep3").classList.add("done");
+              $("rsStep3").textContent = `✓ v${ver || cleanTarget} responded (200 OK)!`;
+            }
+            if ($("rsStep4")) {
+              $("rsStep4").classList.add("done");
+              $("rsStep4").textContent = "✓ Reloading window now…";
+            }
+            setTimeout(() => {
+              window.location.replace(`/?v=${encodeURIComponent(ver || cleanTarget || String(Date.now()))}`);
+            }, 350);
+            return;
+          }
+        }
+      } catch (_) {
+        sawDisconnect = true;
+      }
+      setTimeout(poll, 500);
+    };
+    setTimeout(poll, 700);
+  }
+
+  if ($("restartPendingBtn")) {
+    $("restartPendingBtn").addEventListener("click", () => {
+      renderUpdateModal("prompt", {
+        latest_version: state.pendingRestartVersion,
+        updated_count: (state.lastAppliedUpdate && state.lastAppliedUpdate.updated_count) || 0,
+      });
+    });
+  }
+
+  if ($("updateModalBody")) {
+    $("updateModalBody").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-upd-action]");
+      if (!btn) return;
+      const action = btn.dataset.updAction;
+
+      if (action === "cancel") {
+        closeUpdateModal();
+        return;
+      }
+
+      if (action === "later") {
+        const targetVer = (state.lastAppliedUpdate && state.lastAppliedUpdate.latest_version) || state.pendingRestartVersion || "";
+        closeUpdateModal();
+        if (targetVer) showPendingRestartPill(targetVer);
+        showToast("Update ready — click 'Restart pending' anytime to apply.");
+        return;
+      }
+
+      if (action === "download") {
+        const info = state.latestUpdateInfo || {};
+        renderUpdateModal("downloading", info);
+        const progressTimer = setTimeout(() => {
+          if ($("updDlBar")) $("updDlBar").style.width = "72%";
+          if ($("updDlMsg")) $("updDlMsg").textContent = "Updating app code files safely…";
+        }, 650);
+        try {
+          const applied = await apiJson("/api/app/update-apply", { method: "POST" });
+          clearTimeout(progressTimer);
+          if ($("updDlBar")) $("updDlBar").style.width = "100%";
+          state.lastAppliedUpdate = applied;
+          state.pendingRestartVersion = applied.latest_version || info.latest_version || "";
+          setTimeout(() => renderUpdateModal("prompt", applied), 250);
+        } catch (err) {
+          clearTimeout(progressTimer);
+          closeUpdateModal();
+          showToast(`Update failed: ${err.message}`, 4800);
+        }
+        return;
+      }
+
+      if (action === "restart") {
+        const targetVer = (state.lastAppliedUpdate && state.lastAppliedUpdate.latest_version) || state.pendingRestartVersion || "";
+        try {
+          const res = await apiJson("/api/app/restart", {
+            method: "POST",
+            body: JSON.stringify({ mode: "restart" }),
+          });
+          if (!res.supported) {
+            renderUpdateModal("prompt", {
+              latest_version: targetVer,
+              updated_count: (state.lastAppliedUpdate && state.lastAppliedUpdate.updated_count) || 0,
+              warning: res.detail || "Auto-restart is unavailable here. Please close LexiLens and relaunch Start-LexiLens.bat.",
+            });
+            return;
+          }
+          renderUpdateModal("restarting", { latest_version: targetVer });
+          waitForRestartAndReload(targetVer);
+        } catch (err) {
+          renderUpdateModal("prompt", {
+            latest_version: targetVer,
+            updated_count: (state.lastAppliedUpdate && state.lastAppliedUpdate.updated_count) || 0,
+            warning: `Restart request failed: ${err.message}`,
+          });
+        }
+        return;
+      }
+
+      if (action === "close-app") {
+        const targetVer = (state.lastAppliedUpdate && state.lastAppliedUpdate.latest_version) || state.pendingRestartVersion || "";
+        try {
+          const res = await apiJson("/api/app/restart", {
+            method: "POST",
+            body: JSON.stringify({ mode: "close" }),
+          });
+          if (!res.supported) {
+            renderUpdateModal("prompt", {
+              latest_version: targetVer,
+              updated_count: (state.lastAppliedUpdate && state.lastAppliedUpdate.updated_count) || 0,
+              warning: res.detail || "Auto-close is unavailable here. Please close the LexiLens window manually.",
+            });
+            return;
+          }
+          renderUpdateModal("closed", { latest_version: targetVer });
+          setTimeout(() => {
+            try { window.close(); } catch (_) {}
+          }, 450);
+        } catch (err) {
+          showToast(`Close request failed: ${err.message}`, 4200);
+        }
+      }
+    });
+  }
+
   if ($("checkUpdateBtn")) {
     $("checkUpdateBtn").addEventListener("click", async () => {
+      if (state.pendingRestartVersion) {
+        renderUpdateModal("prompt", {
+          latest_version: state.pendingRestartVersion,
+          updated_count: (state.lastAppliedUpdate && state.lastAppliedUpdate.updated_count) || 0,
+        });
+        return;
+      }
       const btn = $("checkUpdateBtn");
       btn.disabled = true;
       try {
@@ -1947,19 +2230,10 @@ function bindEvents() {
           showToast(`LexiLens v${info.current_version} is up to date!`);
           return;
         }
-        const ok = window.confirm(
-          `LexiLens v${info.latest_version} is available (you have v${info.current_version}).\n\n` +
-          `Update app code in place now? Your database, saved words, overrides, learned memory, glossaries, logs, and Python runtime will NOT be touched.`
-        );
-        if (!ok) return;
-        showToast("Downloading and applying update...", 4500);
-        const applied = await apiJson("/api/app/update-apply", { method: "POST" });
-        showToast(
-          `Updated to v${applied.latest_version} (${applied.updated_count} files)! Close LexiLens and re-run Start-LexiLens.bat.`,
-          6500
-        );
+        state.latestUpdateInfo = info;
+        renderUpdateModal("confirm", info);
       } catch (err) {
-        showToast(`Update failed: ${err.message}`, 4500);
+        showToast(`Update check failed: ${err.message}`, 4500);
       } finally {
         btn.disabled = false;
       }

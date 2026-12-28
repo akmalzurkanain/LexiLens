@@ -15,7 +15,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 if sys.platform == "win32":
     try:
@@ -254,6 +254,7 @@ class CompanionRuntime:
         self._last_autowatch_sentences: Set[str] = set()
         self.ws_clients: Set[WebSocket] = set()
         self.event_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lifecycle_callback: Optional[Callable[[str], None]] = None
 
         self.capture_manager.set_capture_callback(self._on_desktop_capture)
         self.capture_manager.set_capture_region_provider(self._resolve_auto_watch_region)
@@ -964,6 +965,7 @@ class CompanionRuntime:
         return {
             "app": "LexiLens",
             "version": APP_VERSION,
+            "can_restart": self.supports_app_lifecycle(),
             "language": DEFAULT_LANGUAGE,
             "supported_languages": list(SUPPORTED_LANGUAGES),
             "active_profile": self.active_profile,
@@ -988,6 +990,7 @@ class CompanionRuntime:
             recall_hits = self._recall_hits
         return {
             "version": APP_VERSION,
+            "can_restart": self.supports_app_lifecycle(),
             "overlay": ov_status,
             "game_preset": self.hud_game_preset,
             "scan_mode": self.hud_scan_mode,
@@ -1303,6 +1306,29 @@ class CompanionRuntime:
             raise ApiError(400, str(exc)) from exc
         except Exception as exc:
             raise ApiError(500, f"In-place update failed: {exc}") from exc
+
+    def set_lifecycle_callback(self, callback: Optional[Callable[[str], None]]) -> None:
+        self._lifecycle_callback = callback
+
+    def supports_app_lifecycle(self) -> bool:
+        return self._lifecycle_callback is not None
+
+    def handle_app_restart(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        mode = str(data.get("mode") or "restart").strip().lower()
+        if mode not in ("restart", "close"):
+            raise ApiError(400, "mode must be 'restart' or 'close'.")
+        cb = self._lifecycle_callback
+        if cb is None:
+            return {
+                "ok": False,
+                "supported": False,
+                "mode": mode,
+                "detail": "Auto-restart/close is available when launched via Start-LexiLens.bat or desktop_app.py.",
+            }
+        timer = threading.Timer(0.25, cb, args=(mode,))
+        timer.daemon = True
+        timer.start()
+        return {"ok": True, "supported": True, "mode": mode}
 
     def handle_set_active_profile(self, profile_name: str) -> Dict[str, Any]:
         try:
@@ -1956,12 +1982,23 @@ def _create_starlette_app() -> Starlette:
         except ApiError as exc:
             return _err(exc)
 
+    async def app_restart(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        try:
+            return JSONResponse(runtime.handle_app_restart(body))
+        except ApiError as exc:
+            return _err(exc)
+
     routes: List[Any] = [
         Route("/", index, methods=["GET"]),
         Route("/overlay", overlay_page, methods=["GET"]),
         Route("/api/status", status, methods=["GET"]),
         Route("/api/app/update-check", app_update_check, methods=["GET"]),
         Route("/api/app/update-apply", app_update_apply, methods=["POST"]),
+        Route("/api/app/restart", app_restart, methods=["POST"]),
         Route("/api/hud/status", hud_status, methods=["GET"]),
         Route("/api/hud/windows", hud_windows, methods=["GET"]),
         Route("/api/hud/window", hud_set_window, methods=["POST"]),
@@ -2119,6 +2156,9 @@ if HAS_FASTAPI:
     class KnownWordRequest(BaseModel):
         word: str
         known: bool = Field(default=True)
+
+    class AppRestartRequest(BaseModel):
+        mode: str = Field(default="restart")
 
 
 def _create_fastapi_app() -> Any:
@@ -2415,6 +2455,13 @@ def _create_fastapi_app() -> Any:
     def app_update_apply() -> Dict[str, Any]:
         try:
             return runtime.handle_update_apply()
+        except ApiError as exc:
+            _raise_http(exc)
+
+    @fast.post("/api/app/restart")
+    def app_restart(req: AppRestartRequest) -> Dict[str, Any]:
+        try:
+            return runtime.handle_app_restart(req.model_dump())
         except ApiError as exc:
             _raise_http(exc)
 

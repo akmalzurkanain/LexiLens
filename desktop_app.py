@@ -7,6 +7,7 @@ chromeless --app mode, pywebview if available, or default browser).
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import os
 import shutil
@@ -19,7 +20,7 @@ import traceback
 import urllib.request
 import webbrowser
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 if sys.platform == "win32":
     try:
@@ -31,9 +32,18 @@ import uvicorn
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("LEXILENS_PORT", "8000"))
+RESTART_EXIT_CODE = 42
 
 
-def _find_available_port(preferred: int = DEFAULT_PORT) -> int:
+def _find_available_port(preferred: int = DEFAULT_PORT, wait_preferred_sec: float = 0.0) -> int:
+    if wait_preferred_sec > 0:
+        deadline = time.time() + wait_preferred_sec
+        while time.time() < deadline:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.25)
+                if sock.connect_ex((HOST, preferred)) != 0:
+                    return preferred
+            time.sleep(0.2)
     for candidate in [preferred, *range(8001, 8015)]:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(0.3)
@@ -73,6 +83,11 @@ def _find_chromium_app_binary() -> Optional[str]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="LexiLens standalone desktop launcher")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open a new browser window (used for in-place restart)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Preferred local server port")
+    args = parser.parse_args()
+
     base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     if str(base_dir) not in sys.path:
         sys.path.insert(0, str(base_dir))
@@ -86,7 +101,7 @@ def main() -> None:
 
     import main as lexilens_server
 
-    port = _find_available_port(DEFAULT_PORT)
+    port = _find_available_port(args.port, wait_preferred_sec=3.0 if args.no_browser else 0.0)
     app_url = f"http://{HOST}:{port}"
 
     config = uvicorn.Config(
@@ -96,6 +111,32 @@ def main() -> None:
         log_level="warning",
     )
     server = uvicorn.Server(config)
+
+    lifecycle_action: Dict[str, Optional[str]] = {"mode": None}
+    pywebview_win: Dict[str, Any] = {"ref": None}
+
+    def _on_lifecycle(mode: str) -> None:
+        lifecycle_action["mode"] = mode
+        try:
+            lexilens_server.runtime.overlay_hud.stop()
+        except Exception:
+            pass
+        try:
+            lexilens_server.runtime.capture_manager.set_auto_watch(False)
+        except Exception:
+            pass
+        try:
+            lexilens_server.runtime.capture_manager.stop_hotkeys()
+        except Exception:
+            pass
+        server.should_exit = True
+        if pywebview_win["ref"] is not None:
+            try:
+                pywebview_win["ref"].destroy()
+            except Exception:
+                pass
+
+    lexilens_server.runtime.set_lifecycle_callback(_on_lifecycle)
 
     def _run_server() -> None:
         try:
@@ -113,52 +154,60 @@ def main() -> None:
     try:
         from app_updater import APP_VERSION
     except Exception:
-        APP_VERSION = "1.2.9"
+        APP_VERSION = "1.3.0"
 
     launch_url = f"{app_url}/?v={APP_VERSION}"
 
-    # 1. Native WebView2 window if pywebview is safely available
-    try:
-        import webview  # type: ignore
+    if not args.no_browser:
+        # 1. Native WebView2 window if pywebview is safely available
+        try:
+            import webview  # type: ignore
 
-        webview.create_window(
-            f"LexiLens v{APP_VERSION} — Monitor 2 Companion",
-            launch_url,
-            width=1140,
-            height=820,
-            min_size=(760, 560),
-        )
-        webview.start()
-        server.should_exit = True
-        return
-    except Exception:
-        pass
-
-    # 2. Signed Microsoft Edge / Chrome chromeless --app window (Smart App Control safe)
-    # Note: On Windows 11, msedge.exe delegates to the existing browser broker and exits
-    # immediately, so we MUST keep the server alive in the main loop after launching!
-    browser_bin = _find_chromium_app_binary()
-    if browser_bin:
-        profile_dir = (
-            Path(
-                Path(sys.executable).resolve().parent
-                if getattr(sys, "frozen", False)
-                else Path(__file__).resolve().parent
+            win = webview.create_window(
+                f"LexiLens v{APP_VERSION} — Monitor 2 Companion",
+                launch_url,
+                width=1140,
+                height=820,
+                min_size=(760, 560),
             )
-            / "data"
-            / "app_window_profile"
-        )
-        profile_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.Popen(
-            [
-                browser_bin,
-                f"--app={launch_url}",
-                "--window-size=1140,820",
-                f"--user-data-dir={profile_dir}",
-            ]
-        )
-    else:
-        webbrowser.open(launch_url)
+            pywebview_win["ref"] = win
+            webview.start()
+            if lifecycle_action["mode"] is None:
+                server.should_exit = True
+            server_thread.join(timeout=5.0)
+            if lifecycle_action["mode"] == "restart":
+                if os.environ.get("LEXILENS_SUPERVISED") == "1":
+                    sys.exit(RESTART_EXIT_CODE)
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--no-browser", "--port", str(port)])
+            sys.exit(0)
+        except Exception:
+            pywebview_win["ref"] = None
+
+        # 2. Signed Microsoft Edge / Chrome chromeless --app window (Smart App Control safe)
+        # Note: On Windows 11, msedge.exe delegates to the existing browser broker and exits
+        # immediately, so we MUST keep the server alive in the main loop after launching!
+        browser_bin = _find_chromium_app_binary()
+        if browser_bin:
+            profile_dir = (
+                Path(
+                    Path(sys.executable).resolve().parent
+                    if getattr(sys, "frozen", False)
+                    else Path(__file__).resolve().parent
+                )
+                / "data"
+                / "app_window_profile"
+            )
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen(
+                [
+                    browser_bin,
+                    f"--app={launch_url}",
+                    "--window-size=1140,820",
+                    f"--user-data-dir={profile_dir}",
+                ]
+            )
+        else:
+            webbrowser.open(launch_url)
 
     print("========================================================")
     print(f"  [READY] LexiLens v{APP_VERSION} Server is running at {app_url}")
@@ -168,9 +217,19 @@ def main() -> None:
 
     try:
         while server_thread.is_alive():
-            time.sleep(1.0)
+            time.sleep(0.5)
     except KeyboardInterrupt:
         server.should_exit = True
+    finally:
+        server_thread.join(timeout=5.0)
+
+    if lifecycle_action["mode"] == "restart":
+        if os.environ.get("LEXILENS_SUPERVISED") == "1":
+            sys.exit(RESTART_EXIT_CODE)
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--no-browser", "--port", str(port)])
+        sys.exit(0)
+    if lifecycle_action["mode"] == "close":
+        sys.exit(0)
 
 
 if __name__ == "__main__":

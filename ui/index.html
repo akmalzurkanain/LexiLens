@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LexiLens — Game &amp; Media Companion</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.2.9" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.3.0" />
 </head>
 <body>
   <!-- Single Clean Header -->
@@ -13,7 +13,7 @@
       <div class="brand">
         <span class="brand-mark">L</span>
         <span class="brand-title">LexiLens</span>
-        <span id="appVersionBadge" class="version-badge" title="Installed LexiLens version">v1.2.9</span>
+        <span id="appVersionBadge" class="version-badge" title="Installed LexiLens version">v1.3.0</span>
         <span id="liveStatusPill" class="status-dot-pill" title="Monitor 1 → Monitor 2 Live Sync">
           <span class="dot"></span>
           <span id="liveStatusText">Live</span>
@@ -42,6 +42,7 @@
         <span>Overlay: <strong id="hudOverlayLabel">OFF</strong></span>
       </button>
 
+      <button id="restartPendingBtn" class="btn btn-pending-restart btn-sm hidden" title="An update is installed — click to restart or close LexiLens">⏳ Restart pending</button>
       <button id="checkUpdateBtn" class="btn btn-ghost btn-sm" title="Check for LexiLens updates (keeps your DB, vocab, and learned data)">🔄 Update</button>
       <button id="logsBtn" class="btn btn-ghost btn-sm" title="View Installation & Live Monitoring Logs">📋 Logs</button>
     </div>
@@ -574,8 +575,15 @@
     </div>
   </div>
 
+  <!-- In-App Update & Auto-Restart Modal -->
+  <div id="updateModal" class="modal-backdrop hidden">
+    <div class="modal-card update-modal-card">
+      <div id="updateModalBody"></div>
+    </div>
+  </div>
+
   <div id="toastContainer" class="toast-container"></div>
   <audio id="ttsAudioPlayer" hidden></audio>
-  <script src="/static/app.js?v=1.2.9"></script>
+  <script src="/static/app.js?v=1.3.0"></script>
 </body>
 </html>

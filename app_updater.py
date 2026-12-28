@@ -20,7 +20,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.2.9"
+APP_VERSION = "1.3.0"
 GITHUB_REPO = "akmalzurkanain/LexiLens"
 USER_AGENT = f"LexiLens/{APP_VERSION}"
 MAX_UPDATE_ZIP_BYTES = 25 * 1024 * 1024  # 25 MB safety cap
@@ -172,6 +172,9 @@ def apply_update_from_zip_bytes(zip_bytes: bytes, app_root: Path) -> Dict[str, A
             content = zf.read(info)
             if dest.suffix.lower() == ".bat":
                 content = _normalize_bat_crlf(content)
+                if dest.exists() and dest.read_bytes() == content:
+                    skipped += 1
+                    continue
 
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = dest.with_name(f".{dest.name}.upd_tmp")

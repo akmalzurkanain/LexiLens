@@ -1487,8 +1487,8 @@ def test_in_place_updater_updates_code_preserves_user_data_and_routes(
     import zipfile
     import app_updater
 
-    assert app_updater.is_newer_version("v1.2.10", "1.2.9") is True
-    assert app_updater.is_newer_version("v1.2.9", "1.2.9") is False
+    assert app_updater.is_newer_version("v1.3.1", "1.3.0") is True
+    assert app_updater.is_newer_version("v1.3.0", "1.3.0") is False
     fa_home = hud_client.get("/")
     assert 'id="appVersionBadge"' in fa_home.text
     assert "no-store" in fa_home.headers.get("cache-control", "").lower()
@@ -1607,6 +1607,78 @@ def test_in_place_updater_updates_code_preserves_user_data_and_routes(
     st_js = st_client.get("/static/app.js")
     assert st_js.status_code == 200
     assert "no-store" in st_js.headers.get("cache-control", "").lower()
+
+
+def test_app_restart_and_close_endpoint_fastapi_and_starlette_parity(
+    hud_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    import io
+    import threading
+    import zipfile
+    import app_updater
+
+    # UI modal and pending pill are present in served HTML
+    home = hud_client.get("/")
+    assert home.status_code == 200
+    assert 'id="updateModal"' in home.text
+    assert 'id="restartPendingBtn"' in home.text
+
+    # Unchanged .bat files are skipped safely instead of rewritten
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("LexiLens-1.3.0/Start-LexiLens.bat", "@echo off\necho same\n")
+    bat_root = tmp_path / "bat_test"
+    bat_root.mkdir()
+    bat_file = bat_root / "Start-LexiLens.bat"
+    bat_file.write_bytes(b"@echo off\r\necho same\r\n")
+    same_res = app_updater.apply_update_from_zip_bytes(buf.getvalue(), bat_root)
+    assert same_res["updated_count"] == 0
+    assert same_res["skipped_count"] == 1
+    assert bat_file.read_bytes() == b"@echo off\r\necho same\r\n"
+
+    # Without a registered desktop lifecycle callback, returns supported=False cleanly
+    main.runtime.set_lifecycle_callback(None)
+    assert hud_client.get("/api/status").json()["can_restart"] is False
+    un_res = hud_client.post("/api/app/restart", json={"mode": "restart"})
+    assert un_res.status_code == 200
+    assert un_res.json()["ok"] is False
+    assert un_res.json()["supported"] is False
+
+    # Invalid mode returns 400
+    bad = hud_client.post("/api/app/restart", json={"mode": "explode"})
+    assert bad.status_code == 400
+
+    # With lifecycle callback registered: both FastAPI and Starlette dispatch restart/close
+    seen_modes = []
+    done_evt = threading.Event()
+
+    def _mock_lifecycle(mode: str) -> None:
+        seen_modes.append(mode)
+        if len(seen_modes) >= 2:
+            done_evt.set()
+
+    try:
+        main.runtime.set_lifecycle_callback(_mock_lifecycle)
+        assert hud_client.get("/api/status").json()["can_restart"] is True
+
+        fa_res = hud_client.post("/api/app/restart", json={"mode": "restart"})
+        assert fa_res.status_code == 200
+        assert fa_res.json() == {"ok": True, "supported": True, "mode": "restart"}
+
+        st_client = TestClient(main._create_starlette_app())
+        assert st_client.get("/api/status").json()["can_restart"] is True
+        st_bad = st_client.post("/api/app/restart", json={"mode": "invalid"})
+        assert st_bad.status_code == 400
+        st_res = st_client.post("/api/app/restart", json={"mode": "close"})
+        assert st_res.status_code == 200
+        assert st_res.json() == {"ok": True, "supported": True, "mode": "close"}
+
+        assert done_evt.wait(timeout=2.0)
+        assert seen_modes == ["restart", "close"]
+    finally:
+        main.runtime.set_lifecycle_callback(None)
+
 
 
 
