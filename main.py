@@ -31,6 +31,21 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+}
+
+
+class NoCacheStaticFiles(StaticFiles):
+    """Serve UI assets with no-store headers so in-place updates show immediately."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = _NO_CACHE_HEADERS["Cache-Control"]
+        resp.headers["Pragma"] = _NO_CACHE_HEADERS["Pragma"]
+        return resp
+
 try:
     from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
     from pydantic import BaseModel, Field
@@ -1606,7 +1621,7 @@ def _create_starlette_app() -> Starlette:
         index_path = UI_DIR / "index.html"
         if not index_path.exists():
             return JSONResponse({"detail": "UI index.html not found."}, status_code=404)
-        return FileResponse(index_path)
+        return FileResponse(index_path, headers=_NO_CACHE_HEADERS)
 
     async def status(_req: Request) -> JSONResponse:
         return JSONResponse(runtime.handle_status())
@@ -1836,7 +1851,7 @@ def _create_starlette_app() -> Starlette:
         ov_path = UI_DIR / "overlay.html"
         if not ov_path.exists():
             return JSONResponse({"detail": "UI overlay.html not found."}, status_code=404)
-        return FileResponse(ov_path)
+        return FileResponse(ov_path, headers=_NO_CACHE_HEADERS)
 
     async def hud_status(_req: Request) -> JSONResponse:
         return JSONResponse(runtime.handle_hud_status())
@@ -1984,7 +1999,7 @@ def _create_starlette_app() -> Starlette:
         Route("/api/logs", logs_endpoint, methods=["GET"]),
     ]
     if UI_DIR.exists():
-        routes.append(Mount("/static", app=StaticFiles(directory=str(UI_DIR)), name="static"))
+        routes.append(Mount("/static", app=NoCacheStaticFiles(directory=str(UI_DIR)), name="static"))
 
     return Starlette(routes=routes, lifespan=lifespan)
 
@@ -2115,7 +2130,7 @@ def _create_fastapi_app() -> Any:
     )
 
     if UI_DIR.exists():
-        fast.mount("/static", StaticFiles(directory=str(UI_DIR)), name="static")
+        fast.mount("/static", NoCacheStaticFiles(directory=str(UI_DIR)), name="static")
 
     def _raise_http(exc: ApiError) -> None:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -2125,7 +2140,7 @@ def _create_fastapi_app() -> Any:
         index_path = UI_DIR / "index.html"
         if not index_path.exists():
             raise HTTPException(status_code=404, detail="UI index.html not found.")
-        return FileResponse(index_path)
+        return FileResponse(index_path, headers=_NO_CACHE_HEADERS)
 
     @fast.get("/api/status")
     def get_status() -> Dict[str, Any]:
@@ -2311,7 +2326,7 @@ def _create_fastapi_app() -> Any:
         ov_path = UI_DIR / "overlay.html"
         if not ov_path.exists():
             raise HTTPException(status_code=404, detail="UI overlay.html not found.")
-        return FileResponse(ov_path)
+        return FileResponse(ov_path, headers=_NO_CACHE_HEADERS)
 
     @fast.get("/api/hud/status")
     def get_hud_status() -> Dict[str, Any]:

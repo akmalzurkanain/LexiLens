@@ -1487,9 +1487,14 @@ def test_in_place_updater_updates_code_preserves_user_data_and_routes(
     import zipfile
     import app_updater
 
-    assert app_updater.is_newer_version("v1.2.9", "1.2.8") is True
-    assert app_updater.is_newer_version("v1.2.8", "1.2.8") is False
-    assert 'id="appVersionBadge"' in hud_client.get("/").text
+    assert app_updater.is_newer_version("v1.2.10", "1.2.9") is True
+    assert app_updater.is_newer_version("v1.2.9", "1.2.9") is False
+    fa_home = hud_client.get("/")
+    assert 'id="appVersionBadge"' in fa_home.text
+    assert "no-store" in fa_home.headers.get("cache-control", "").lower()
+    fa_js = hud_client.get("/static/app.js")
+    assert fa_js.status_code == 200
+    assert "no-store" in fa_js.headers.get("cache-control", "").lower()
     assert hud_client.get("/api/status").json()["version"] == app_updater.APP_VERSION
 
     # Build a synthetic GitHub release zipball with protected user dirs & traversal attempt
@@ -1597,6 +1602,11 @@ def test_in_place_updater_updates_code_preserves_user_data_and_routes(
     assert st_ov.status_code == 200
     assert st_ov.json()["overlay"]["placement"] == "cover"
     assert st_ov.json()["overlay"]["opacity"] == 0.9
+    st_home = st_client.get("/")
+    assert "no-store" in st_home.headers.get("cache-control", "").lower()
+    st_js = st_client.get("/static/app.js")
+    assert st_js.status_code == 200
+    assert "no-store" in st_js.headers.get("cache-control", "").lower()
 
 
 

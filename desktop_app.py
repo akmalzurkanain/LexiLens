@@ -113,7 +113,9 @@ def main() -> None:
     try:
         from app_updater import APP_VERSION
     except Exception:
-        APP_VERSION = "1.2.8"
+        APP_VERSION = "1.2.9"
+
+    launch_url = f"{app_url}/?v={APP_VERSION}"
 
     # 1. Native WebView2 window if pywebview is safely available
     try:
@@ -121,7 +123,7 @@ def main() -> None:
 
         webview.create_window(
             f"LexiLens v{APP_VERSION} — Monitor 2 Companion",
-            app_url,
+            launch_url,
             width=1140,
             height=820,
             min_size=(760, 560),
@@ -150,13 +152,13 @@ def main() -> None:
         subprocess.Popen(
             [
                 browser_bin,
-                f"--app={app_url}",
+                f"--app={launch_url}",
                 "--window-size=1140,820",
                 f"--user-data-dir={profile_dir}",
             ]
         )
     else:
-        webbrowser.open(app_url)
+        webbrowser.open(launch_url)
 
     print("========================================================")
     print(f"  [READY] LexiLens v{APP_VERSION} Server is running at {app_url}")
