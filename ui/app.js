@@ -7,7 +7,7 @@ const state = {
   handsFreeAutoReveal: false,
   autoTts: false,
   autoWatch: false,
-  autoWatchInterval: 3.5,
+  autoWatchInterval: 0.8,
   liveFrozen: false,
   isHoveringReader: false,
   hoverReleaseTimer: null,
@@ -461,11 +461,17 @@ function applyHudStatus(hud) {
   if ($("hudPresetSelect")) $("hudPresetSelect").value = hud.game_preset || "generic";
   if ($("hudScanModeSelect")) $("hudScanModeSelect").value = hud.scan_mode || "dialogue";
   if ($("hudStyleSelect")) $("hudStyleSelect").value = ov.style || "dark_box";
+  if ($("hudPlacementSelect")) $("hudPlacementSelect").value = ov.placement || "cover";
   if ($("hudMonitorInput")) $("hudMonitorInput").value = ov.monitor_index || 1;
   if ($("hudFontScaleRange")) {
     const scale = Number(ov.font_scale || 1.0);
     $("hudFontScaleRange").value = String(scale);
     if ($("hudFontScaleVal")) $("hudFontScaleVal").textContent = `${Math.round(scale * 100)}%`;
+  }
+  if ($("hudOpacityRange")) {
+    const op = Number(ov.opacity != null ? ov.opacity : 0.9);
+    $("hudOpacityRange").value = String(op);
+    if ($("hudOpacityVal")) $("hudOpacityVal").textContent = `${Math.round(op * 100)}%`;
   }
   if ($("hudPlayerNameInput")) $("hudPlayerNameInput").value = hud.player_name || "";
   if ($("hudShowSpeakerCheck")) $("hudShowSpeakerCheck").checked = ov.show_speaker !== false;
@@ -1608,7 +1614,7 @@ function bindEvents() {
     $("liveSessionBtn").addEventListener("click", async () => {
       try {
         const nextActive = !state.liveSessionActive;
-        const speed = Number(($("hudSpeedSelect") && $("hudSpeedSelect").value) || 1.5);
+        const speed = Number(($("hudSpeedSelect") && $("hudSpeedSelect").value) || 0.8);
         const res = await apiJson("/api/hud/live-session", {
           method: "POST",
           body: JSON.stringify({
@@ -1896,6 +1902,46 @@ function bindEvents() {
     });
   }
 
+  if ($("hudOpacityRange")) {
+    $("hudOpacityRange").addEventListener("input", (e) => {
+      const val = Number(e.target.value || 0.9);
+      if ($("hudOpacityVal")) $("hudOpacityVal").textContent = `${Math.round(val * 100)}%`;
+    });
+  }
+
+  if ($("checkUpdateBtn")) {
+    $("checkUpdateBtn").addEventListener("click", async () => {
+      const btn = $("checkUpdateBtn");
+      btn.disabled = true;
+      try {
+        const info = await apiJson("/api/app/update-check");
+        if (info.error) {
+          showToast(`Update check failed: ${info.error}`, 4200);
+          return;
+        }
+        if (!info.update_available) {
+          showToast(`LexiLens v${info.current_version} is up to date!`);
+          return;
+        }
+        const ok = window.confirm(
+          `LexiLens v${info.latest_version} is available (you have v${info.current_version}).\n\n` +
+          `Update app code in place now? Your database, saved words, overrides, learned memory, glossaries, logs, and Python runtime will NOT be touched.`
+        );
+        if (!ok) return;
+        showToast("Downloading and applying update...", 4500);
+        const applied = await apiJson("/api/app/update-apply", { method: "POST" });
+        showToast(
+          `Updated to v${applied.latest_version} (${applied.updated_count} files)! Close LexiLens and re-run Start-LexiLens.bat.`,
+          6500
+        );
+      } catch (err) {
+        showToast(`Update failed: ${err.message}`, 4500);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
   if ($("saveHudSettingsBtn")) {
     $("saveHudSettingsBtn").addEventListener("click", async () => {
       try {
@@ -1905,6 +1951,8 @@ function bindEvents() {
             game_preset: $("hudPresetSelect").value,
             scan_mode: $("hudScanModeSelect").value,
             style: $("hudStyleSelect").value,
+            placement: $("hudPlacementSelect") ? $("hudPlacementSelect").value : "cover",
+            opacity: $("hudOpacityRange") ? Number($("hudOpacityRange").value || 0.9) : 0.9,
             monitor_index: Number($("hudMonitorInput").value || 1),
             font_scale: Number($("hudFontScaleRange").value || 1.0),
             player_name: $("hudPlayerNameInput").value.trim(),

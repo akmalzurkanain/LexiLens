@@ -128,7 +128,7 @@ _COUNT_RE = re.compile(r"\s*([×xX✕✖＊*+＋])\s*([0-9０-９]{1,6})\s*$")
 _JP_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 
 _KEY_PROMPT_RE = re.compile(
-    r"(?:MainInput|GamepadUI|UI|RealTime[A-Za-z]+|Page[A-Za-z]+|KiBo[A-Za-z]+|[A-Za-z]+Input)"
+    r"(?:MainInput|GamepadUI|UI|RealTime[A-Za-z]+|Page[A-Za-z]+|KiBo[A-Za-z]+|(?<![A-Za-z])[A-Z][a-z]+Input)"
     r"/(?P<action>[A-Z][A-Za-z_]*)(?:\{n\}|[0-9]+)?"
 )
 _CAMEL_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -352,21 +352,24 @@ def is_valid_hud_db_query(text: str) -> bool:
 
 def format_key_prompts(text: str) -> str:
     """Convert game input action tokens like ``MainInput/MainEvade`` to ``[Evade]``."""
-    if not text or "/" not in text:
+    if not text:
         return text
 
-    def _repl(match: re.Match[str]) -> str:
-        action = match.group("action")
-        for prefix in ("Common_", "Main_", "UI_"):
-            if action.startswith(prefix):
-                action = action[len(prefix) :]
-        if action.startswith("Main") and len(action) > 4 and action[4].isupper():
-            action = action[4:]
-        action = action.replace("_", " ").strip()
-        action = _CAMEL_RE.sub(" ", action)
-        return f"[{action}]"
+    out = text
+    if "/" in out:
+        def _repl(match: re.Match[str]) -> str:
+            action = match.group("action")
+            for prefix in ("Common_", "Main_", "UI_"):
+                if action.startswith(prefix):
+                    action = action[len(prefix) :]
+            if action.startswith("Main") and len(action) > 4 and action[4].isupper():
+                action = action[4:]
+            action = action.replace("_", " ").strip()
+            action = _CAMEL_RE.sub(" ", action)
+            return f"[{action}]"
 
-    return _KEY_PROMPT_RE.sub(_repl, text)
+        out = _KEY_PROMPT_RE.sub(_repl, out)
+    return re.sub(r"([A-Za-z0-9])\[", r"\1 [", out)
 
 
 # ---------------------------------------------------------------------------
@@ -743,6 +746,9 @@ class TranslationDBManager:
         self._trigram_entries: List[Tuple[str, str, str]] = []
         self._trigram_index: Dict[str, List[int]] = {}
         self._names_map: Dict[str, str] = {}
+        self._names_types: Dict[str, str] = {}
+        self._names_bare_map: Dict[str, str] = {}
+        self._names_bare_types: Dict[str, str] = {}
         self._lru: "OrderedDict[str, Optional[Dict[str, Any]]]" = OrderedDict()
 
         # Self-learning memory (user overrides + auto-learned OCR rescues)
@@ -895,6 +901,9 @@ class TranslationDBManager:
                 self._bare_sorted_keys.clear()
                 self._length_buckets.clear()
                 self._names_map.clear()
+                self._names_types.clear()
+                self._names_bare_map.clear()
+                self._names_bare_types.clear()
                 self._lru.clear()
             return self.get_status()
 
@@ -904,6 +913,9 @@ class TranslationDBManager:
         bare_candidates: Dict[str, List[Tuple[str, str, Optional[str]]]] = {}
         buckets: Dict[int, List[Tuple[str, str, str]]] = {}
         names_map: Dict[str, str] = {}
+        names_types: Dict[str, str] = {}
+        names_bare_map: Dict[str, str] = {}
+        names_bare_types: Dict[str, str] = {}
         loaded_lines = 0
 
         uri = f"file:{urllib.parse.quote(str(target.resolve()))}?mode=ro"
@@ -948,11 +960,27 @@ class TranslationDBManager:
                             literal[lit_key] = (tr_s, tier, spk)
 
             if "names" in tables:
-                for row in conn.execute("SELECT source, translation FROM names"):
+                name_cols = {
+                    str(r[1]).lower()
+                    for r in conn.execute("PRAGMA table_info(names)").fetchall()
+                }
+                has_type_col = "type" in name_cols
+                query = "SELECT source, translation, type FROM names" if has_type_col else "SELECT source, translation FROM names"
+                for row in conn.execute(query):
                     s_val = str(row["source"] or "").strip()
                     t_val = str(row["translation"] or "").strip()
+                    ntype = str(row["type"] or "term").strip().lower() if has_type_col else "term"
+                    if not ntype:
+                        ntype = "term"
                     if s_val and t_val:
-                        names_map[normalize_key(s_val)] = t_val
+                        nk = normalize_key(s_val)
+                        if nk:
+                            names_map[nk] = t_val
+                            names_types[nk] = ntype
+                            bk = bare_key(nk)
+                            if bk:
+                                names_bare_map[bk] = t_val
+                                names_bare_types[bk] = ntype
 
         # Keep only unambiguous folded/bare entries (single distinct English value)
         folded: Dict[str, Tuple[str, str, Optional[str]]] = {}
@@ -996,6 +1024,9 @@ class TranslationDBManager:
             self._trigram_entries = trigram_entries
             self._trigram_index = trigram_index
             self._names_map = names_map
+            self._names_types = names_types
+            self._names_bare_map = names_bare_map
+            self._names_bare_types = names_bare_types
             self._lru.clear()
 
         _LOG.info(
@@ -1466,6 +1497,35 @@ class TranslationDBManager:
                 if result is None:
                     result = self._lookup_trigram_in_db(trimmed or raw, player_name=player_name)
 
+                if result is None and self._names_map:
+                    cand_norms = [norm_raw]
+                    if trimmed:
+                        t_norm = normalize_key(trimmed)
+                        if t_norm and t_norm != norm_raw:
+                            cand_norms.append(t_norm)
+                    for ck in cand_norms:
+                        if not ck:
+                            continue
+                        if ck in self._names_map:
+                            result = {
+                                "translation": format_key_prompts(self._names_map[ck]),
+                                "match_kind": "name",
+                                "score": 0.95,
+                                "source": "db",
+                                "name_type": self._names_types.get(ck, "term"),
+                            }
+                            break
+                        cb = bare_key(ck)
+                        if cb and cb in self._names_bare_map:
+                            result = {
+                                "translation": format_key_prompts(self._names_bare_map[cb]),
+                                "match_kind": "name",
+                                "score": 0.94,
+                                "source": "db",
+                                "name_type": self._names_bare_types.get(cb, "term"),
+                            }
+                            break
+
             just_learned = False
             if result is not None and result.get("source") == "db":
                 mk = str(result.get("match_kind") or "")
@@ -1492,6 +1552,19 @@ class TranslationDBManager:
                 if len(self._lru) > LRU_CACHE_SIZE:
                     self._lru.popitem(last=False)
             return result
+
+    def is_character_name(self, text: str) -> bool:
+        """Return True if ``text`` matches a ``type='character'`` entry in the DB names table."""
+        nk = normalize_key(text or "")
+        if not nk:
+            return False
+        bk = bare_key(nk)
+        with self._lock:
+            if self._names_types.get(nk) == "character":
+                return True
+            if bk and self._names_bare_types.get(bk) == "character":
+                return True
+        return False
 
     def lookup_name(self, speaker: str) -> Optional[str]:
         """Look up a character/speaker name in the DB names table or exact/folded lines."""

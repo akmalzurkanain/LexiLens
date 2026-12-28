@@ -29,7 +29,9 @@ WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 
 LWA_COLORKEY = 0x00000001
+LWA_ALPHA = 0x00000002
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
+SRCCOPY = 0x00CC0020
 
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
@@ -111,8 +113,9 @@ def estimate_cover_box(
     font_scale: float,
     mon_w: int,
     mon_h: int,
+    placement: str = "cover",
 ) -> tuple[int, int, int, int]:
-    """Expand cover width/height so English text fits without clipping."""
+    """Size cover snugly around English text without clipping or blocking adjacent icons."""
     import math
 
     is_dlg = kind == "dialogue"
@@ -122,7 +125,8 @@ def estimate_cover_box(
 
     text_len = max(1, len(text or ""))
     # Estimate natural single-line width plus horizontal padding
-    desired_text_w = int(math.ceil(text_len * char_w)) + 24
+    pad_est = 24 if is_dlg else 16
+    desired_text_w = int(math.ceil(text_len * char_w)) + pad_est
     if is_dlg:
         max_w = int(mon_w * 0.64)
         min_w = int(mon_w * 0.42)
@@ -132,29 +136,41 @@ def estimate_cover_box(
         nw = min(target_w, mon_w - nx - 8)
     else:
         max_w = int(mon_w * 0.28)
-        target_w = max(w, 96, min(max_w, desired_text_w))
+        min_w = 36
+        target_w = max(min(w, max_w), min_w, min(max_w, desired_text_w))
         if align == "right":
-            right_edge = min(mon_w - 8, x + w)
-            nx = max(8, right_edge - target_w)
-            nw = max(40, right_edge - nx)
+            right_edge = min(mon_w - 6, x + w)
+            nx = max(6, right_edge - target_w)
+            nw = max(min_w, right_edge - nx)
         elif align == "center":
             cx = x + w / 2.0
-            nx = max(8, min(mon_w - target_w - 8, int(round(cx - target_w / 2.0))))
-            nw = min(target_w, mon_w - nx - 8)
+            nx = max(6, min(mon_w - target_w - 6, int(round(cx - target_w / 2.0))))
+            nw = min(target_w, mon_w - nx - 6)
         else:
-            nx = max(8, min(mon_w - 48, x))
-            nw = min(target_w, mon_w - nx - 8)
+            nx = max(6, min(mon_w - 42, x))
+            nw = min(target_w, mon_w - nx - 6)
 
-    chars_per_line = max(8, int((nw - 24) / char_w))
+    chars_per_line = max(6, int((nw - pad_est) / char_w))
     explicit_lines = (text or "").splitlines() or [text or ""]
     wrapped_lines = 0
     for line in explicit_lines:
         wrapped_lines += max(1, int(math.ceil(max(1, len(line)) / chars_per_line)))
     line_h = max(16, int(round(font_px * 1.38)))
-    needed_h = wrapped_lines * line_h + 14
-    nh = max(h, 42 if is_dlg else 28, needed_h)
-    nh = min(nh, max(28, mon_h - 16))
-    ny = max(4, min(mon_h - nh - 4, y))
+    if is_dlg:
+        needed_h = wrapped_lines * line_h + 14
+        nh = max(min(h, 140), 42, needed_h)
+        nh = min(nh, max(28, mon_h - 16))
+        ny = max(4, min(mon_h - nh - 4, y))
+    else:
+        needed_h = wrapped_lines * line_h + 10
+        nh = max(24, min(max(24, mon_h - 16), needed_h))
+        if placement == "above":
+            ny = y - nh - 4
+            if ny < 4:
+                ny = min(mon_h - nh - 4, y + h + 4)
+        else:
+            ny = int(round(y + (h - nh) / 2.0))
+        ny = max(4, min(mon_h - nh - 4, ny))
     return nx, ny, nw, nh
 
 
@@ -196,6 +212,7 @@ def build_overlay_covers(
     show_hud_covers: bool = True,
     show_speaker: bool = True,
     font_scale: float = 1.0,
+    placement: str = "cover",
 ) -> List[OverlayCover]:
     """Project analyzed OCR blocks from ``capture_region`` coordinates onto ``monitor``."""
     mon_left = int(monitor.get("left", 0))
@@ -207,10 +224,13 @@ def build_overlay_covers(
     cap_top = int(capture_region.get("top", mon_top)) if capture_region else mon_top
     cap_w = max(1, int(capture_region.get("width", mon_w))) if capture_region else mon_w
     cap_h = max(1, int(capture_region.get("height", mon_h))) if capture_region else mon_h
+    safe_placement = "above" if placement == "above" else "cover"
 
     covers: List[OverlayCover] = []
     for blk in blocks:
         kind = str(blk.get("kind") or "hud")
+        if kind == "speaker" and not show_speaker:
+            continue
         if not show_hud_covers and kind != "dialogue":
             continue
 
@@ -233,19 +253,43 @@ def build_overlay_covers(
         else:
             continue
 
-        pad_x = 10 if kind == "dialogue" else 6
-        pad_y = 4 if kind == "dialogue" else 3
-        raw_x = max(0, int(round(abs_x - mon_left - pad_x)))
-        raw_y = max(0, int(round(abs_y - mon_top - pad_y)))
-        raw_w = max(40, int(round(abs_w + pad_x * 2)))
-        raw_h = max(24, int(round(abs_h + pad_y * 2)))
-
         align = str(blk.get("align") or ("center" if kind == "dialogue" else "left"))
         if align not in ("left", "center", "right"):
             align = "left"
 
+        if kind == "dialogue":
+            pad_x, pad_y = 10, 4
+            raw_x = max(0, int(round(abs_x - mon_left - pad_x)))
+            raw_y = max(0, int(round(abs_y - mon_top - pad_y)))
+            raw_w = max(40, int(round(abs_w + pad_x * 2)))
+            raw_h = max(24, int(round(abs_h + pad_y * 2)))
+        else:
+            # Icon-safe inward padding: never bleed outward onto adjacent keycaps or icons
+            pad_x, pad_y = 2, 2
+            if align == "left":
+                raw_x = max(0, int(round(abs_x - mon_left)))
+                raw_w = max(28, int(round(abs_w + pad_x)))
+            elif align == "right":
+                raw_x = max(0, int(round(abs_x - mon_left - pad_x)))
+                raw_w = max(28, int(round(abs_w + pad_x)))
+            else:
+                raw_x = max(0, int(round(abs_x - mon_left - pad_x)))
+                raw_w = max(28, int(round(abs_w + pad_x * 2)))
+            raw_y = max(0, int(round(abs_y - mon_top - pad_y)))
+            raw_h = max(20, int(round(abs_h + pad_y * 2)))
+
         lx, ly, lw, lh = estimate_cover_box(
-            raw_x, raw_y, raw_w, raw_h, text, kind, align, font_scale, mon_w, mon_h
+            raw_x,
+            raw_y,
+            raw_w,
+            raw_h,
+            text,
+            kind,
+            align,
+            font_scale,
+            mon_w,
+            mon_h,
+            placement=safe_placement,
         )
         if lw <= 0 or lh <= 0:
             continue
@@ -283,6 +327,8 @@ class OverlayHUDManager:
         self.enabled: bool = False
         self.monitor_index: int = 1
         self.style: str = "dark_box"  # "dark_box" | "outlined_text"
+        self.placement: str = "cover"  # "cover" | "above"
+        self.opacity: float = 0.90  # 0.55..1.0
         self.font_scale: float = 1.0
         self.show_speaker: bool = True
         self.show_hud_covers: bool = True
@@ -305,6 +351,8 @@ class OverlayHUDManager:
         self,
         enabled: Optional[bool] = None,
         style: Optional[str] = None,
+        placement: Optional[str] = None,
+        opacity: Optional[float] = None,
         font_scale: Optional[float] = None,
         monitor_index: Optional[int] = None,
         show_speaker: Optional[bool] = None,
@@ -314,6 +362,10 @@ class OverlayHUDManager:
         with self._lock:
             if style in ("dark_box", "outlined_text"):
                 self.style = style
+            if placement in ("cover", "above"):
+                self.placement = placement
+            if opacity is not None:
+                self.opacity = max(0.55, min(1.0, float(opacity)))
             if font_scale is not None:
                 self.font_scale = max(0.7, min(1.5, float(font_scale)))
             if monitor_index is not None:
@@ -396,6 +448,8 @@ class OverlayHUDManager:
                 "temporarily_hidden": self.temporarily_hidden,
                 "monitor_index": self.monitor_index,
                 "style": self.style,
+                "placement": self.placement,
+                "opacity": round(self.opacity, 2),
                 "font_scale": round(self.font_scale, 2),
                 "show_speaker": self.show_speaker,
                 "show_hud_covers": self.show_hud_covers,
@@ -497,6 +551,8 @@ class OverlayHUDManager:
             user32.SetWindowPos.restype = wintypes.BOOL
             user32.InvalidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
             user32.InvalidateRect.restype = wintypes.BOOL
+            user32.UpdateWindow.argtypes = [wintypes.HWND]
+            user32.UpdateWindow.restype = wintypes.BOOL
             user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
             user32.PostMessageW.restype = wintypes.BOOL
             user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
@@ -516,6 +572,17 @@ class OverlayHUDManager:
             ]
             user32.DrawTextW.restype = ctypes.c_int
 
+            gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+            gdi32.CreateCompatibleDC.restype = wintypes.HDC
+            gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+            gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+            gdi32.DeleteDC.argtypes = [wintypes.HDC]
+            gdi32.DeleteDC.restype = wintypes.BOOL
+            gdi32.BitBlt.argtypes = [
+                wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
+            ]
+            gdi32.BitBlt.restype = wintypes.BOOL
             gdi32.CreateSolidBrush.argtypes = [wintypes.DWORD]
             gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
             gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.DWORD]
@@ -535,14 +602,45 @@ class OverlayHUDManager:
             ]
             gdi32.CreateFontW.restype = wintypes.HFONT
 
+            def _apply_window_opacity(target_hwnd: int) -> None:
+                with self._lock:
+                    op = self.opacity
+                alpha_byte = max(140, min(255, int(round(op * 255))))
+                if op < 0.999:
+                    user32.SetLayeredWindowAttributes(
+                        target_hwnd, COLORKEY_MAGENTA, alpha_byte, LWA_COLORKEY | LWA_ALPHA
+                    )
+                else:
+                    user32.SetLayeredWindowAttributes(
+                        target_hwnd, COLORKEY_MAGENTA, 255, LWA_COLORKEY
+                    )
+
             def _paint_overlay(hwnd: int) -> None:
                 ps = PAINTSTRUCT()
-                hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
-                if not hdc:
+                screen_hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+                if not screen_hdc:
                     return
+                mem_dc = None
+                mem_bmp = None
+                old_bmp = None
                 try:
                     rc = wintypes.RECT()
                     user32.GetClientRect(hwnd, ctypes.byref(rc))
+                    cw = int(rc.right - rc.left)
+                    ch = int(rc.bottom - rc.top)
+
+                    hdc = screen_hdc
+                    if cw > 0 and ch > 0:
+                        cand_dc = gdi32.CreateCompatibleDC(screen_hdc)
+                        cand_bmp = gdi32.CreateCompatibleBitmap(screen_hdc, cw, ch) if cand_dc else None
+                        if cand_dc and cand_bmp:
+                            mem_dc = cand_dc
+                            mem_bmp = cand_bmp
+                            old_bmp = gdi32.SelectObject(mem_dc, mem_bmp)
+                            hdc = mem_dc
+                        elif cand_dc:
+                            gdi32.DeleteDC(cand_dc)
+
                     key_brush = gdi32.CreateSolidBrush(COLORKEY_MAGENTA)
                     user32.FillRect(hdc, ctypes.byref(rc), key_brush)
                     gdi32.DeleteObject(key_brush)
@@ -567,13 +665,13 @@ class OverlayHUDManager:
                             align_flag = DT_RIGHT
                         dt_flags = align_flag | DT_WORDBREAK | DT_NOPREFIX
 
-                        pad_x = 10 if style == "dark_box" else 2
-                        pad_y = 6 if style == "dark_box" else 2
+                        pad_x = (10 if is_dlg else 6) if style == "dark_box" else 2
+                        pad_y = (6 if is_dlg else 4) if style == "dark_box" else 2
                         draw_x = max(0, min(max(0, int(rc.right) - 32), cov.x))
                         draw_y = max(0, min(max(0, int(rc.bottom) - 20), cov.y))
                         draw_w = max(32, min(int(rc.right) - draw_x, cov.w))
                         draw_h = max(20, min(int(rc.bottom) - draw_y, cov.h))
-                        inner_w = max(24, draw_w - pad_x * 2)
+                        inner_w = max(20, draw_w - pad_x * 2)
                         max_box_h = max(draw_h, int(rc.bottom) - draw_y - 4)
 
                         # Measure text with DT_CALCRECT; expand height or step font down to 12px
@@ -670,7 +768,16 @@ class OverlayHUDManager:
                             gdi32.SelectObject(hdc, old_font)
                         if hfont is not None:
                             gdi32.DeleteObject(hfont)
+
+                    if mem_dc is not None and cw > 0 and ch > 0:
+                        gdi32.BitBlt(screen_hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY)
                 finally:
+                    if mem_dc is not None:
+                        if old_bmp is not None:
+                            gdi32.SelectObject(mem_dc, old_bmp)
+                        if mem_bmp is not None:
+                            gdi32.DeleteObject(mem_bmp)
+                        gdi32.DeleteDC(mem_dc)
                     user32.EndPaint(hwnd, ctypes.byref(ps))
 
             def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
@@ -681,9 +788,14 @@ class OverlayHUDManager:
                     return 1
                 if msg == WM_LEXI_SHOW:
                     user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE if wparam else SW_HIDE)
+                    if wparam:
+                        user32.InvalidateRect(hwnd, None, False)
+                        user32.UpdateWindow(hwnd)
                     return 0
                 if msg == WM_LEXI_REFRESH:
-                    user32.InvalidateRect(hwnd, None, True)
+                    _apply_window_opacity(hwnd)
+                    user32.InvalidateRect(hwnd, None, False)
+                    user32.UpdateWindow(hwnd)
                     return 0
                 if msg == WM_LEXI_MOVE:
                     with self._lock:
@@ -741,7 +853,7 @@ class OverlayHUDManager:
                 self._ready.set()
                 return
 
-            user32.SetLayeredWindowAttributes(hwnd, COLORKEY_MAGENTA, 255, LWA_COLORKEY)
+            _apply_window_opacity(hwnd)
             aff_ok = bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
             with self._lock:
                 self._hwnd = hwnd

@@ -40,6 +40,7 @@ except (ImportError, OSError):
     FastAPI = None  # type: ignore
     HAS_FASTAPI = False
 
+from app_updater import APP_VERSION, check_for_update, download_and_apply_update
 from game_profiles import (
     GAME_PRESETS,
     compute_dialogue_capture_region,
@@ -261,6 +262,8 @@ class CompanionRuntime:
             self.overlay_db_only = bool(data.get("overlay_db_only", True))
             self.overlay_hud.configure(
                 style=data.get("overlay_style"),
+                placement=data.get("placement"),
+                opacity=data.get("opacity"),
                 font_scale=data.get("font_scale"),
                 monitor_index=data.get("monitor_index"),
                 show_speaker=data.get("show_speaker"),
@@ -283,6 +286,8 @@ class CompanionRuntime:
                 "pause_on_unfocused": self.pause_on_unfocused,
                 "overlay_db_only": self.overlay_db_only,
                 "overlay_style": ov["style"],
+                "placement": ov["placement"],
+                "opacity": ov["opacity"],
                 "font_scale": ov["font_scale"],
                 "monitor_index": ov["monitor_index"],
                 "show_speaker": ov["show_speaker"],
@@ -335,6 +340,9 @@ class CompanionRuntime:
             # Hide overlay cleanly and clear stale sticky covers when waiting or Alt+Tabbed away
             self.overlay_hud.set_temporarily_hidden(True)
             self.sticky_tracker.clear()
+            with self._lock:
+                self._last_autowatch_signature = ""
+                self._last_autowatch_sentences = set()
             return {"region": None, "skip": True, "reason": target["status"]}
 
         self.overlay_hud.set_temporarily_hidden(False)
@@ -429,6 +437,14 @@ class CompanionRuntime:
             src_kind = str(blk.get("translation_source") or "gloss").lower()
             if src_kind == "noise":
                 continue
+            if not self.overlay_hud.show_speaker:
+                if blk.get("kind") == "speaker":
+                    continue
+                if blk.get("kind") != "dialogue" and (
+                    blk.get("name_type") == "character"
+                    or self.translation_db.is_character_name(str(blk.get("sentence") or ""))
+                ):
+                    continue
             if db_loaded and self.overlay_db_only and src_kind not in ("override", "db", "live", "live_cache"):
                 continue
             cover_blocks.append(blk)
@@ -439,6 +455,7 @@ class CompanionRuntime:
             show_hud_covers=self.overlay_hud.show_hud_covers,
             show_speaker=self.overlay_hud.show_speaker,
             font_scale=self.overlay_hud.font_scale,
+            placement=self.overlay_hud.placement,
         )
         cover_dicts = [c.to_dict() for c in covers]
         self.overlay_hud.update_covers(covers)
@@ -689,6 +706,8 @@ class CompanionRuntime:
                         self.sticky_tracker.clear()
                         self.current_screen_lines = []
                         self.overlay_hud.update_covers([])
+                        self._last_autowatch_signature = ""
+                        self._last_autowatch_sentences = set()
                         _LOG.info(
                             "Auto-Watch cleared stale overlay covers on empty scene transition (grid=%.2f%%).",
                             frame_change * 100.0,
@@ -696,6 +715,7 @@ class CompanionRuntime:
                     else:
                         _LOG.info("Auto-Watch skipped frame with 0 Japanese regions (keeping current screen).")
                     return self.latest_capture
+                has_active_covers = self.overlay_hud.get_status()["cover_count"] > 0
                 old_primary = re.sub(
                     r"\s+",
                     "",
@@ -706,7 +726,12 @@ class CompanionRuntime:
                     if (sentence_set and self._last_autowatch_sentences)
                     else 0.0
                 )
-                if self.latest_capture is not None and (
+                has_new_dialogue = any(
+                    b.get("kind") == "dialogue"
+                    and re.sub(r"\s+", "", str(b.get("sentence") or "")) not in self._last_autowatch_sentences
+                    for b in blocks
+                )
+                if self.latest_capture is not None and has_active_covers and not has_new_dialogue and (
                     (sig and sig == self._last_autowatch_signature)
                     or (
                         self._last_autowatch_sentences
@@ -720,9 +745,10 @@ class CompanionRuntime:
                     )
                 ):
                     _LOG.info(
-                        "Auto-Watch frame text unchanged (%d region(s), overlap=%.0f%%); skipping UI refresh.",
+                        "Auto-Watch frame text unchanged (%d region(s), covers=%d, overlap=%.0f%%); skipping UI refresh.",
                         len(blocks),
-                        overlap_ratio * 100,
+                        self.overlay_hud.get_status()["cover_count"],
+                        overlap_ratio * 100.0,
                     )
                     return self.latest_capture
 
@@ -750,6 +776,8 @@ class CompanionRuntime:
                 blk["display_translation"] = db_hit["translation"]
                 blk["translation_source"] = db_hit["source"]
                 blk["match_kind"] = db_hit["match_kind"]
+                if db_hit.get("name_type"):
+                    blk["name_type"] = db_hit["name_type"]
             elif self.translation_db.is_live_enabled() and live_calls < 3:
                 live_calls += 1
                 live_tr = self.translation_db.translate_live(sentence, speaker=speaker_en or speaker_jp)
@@ -788,6 +816,14 @@ class CompanionRuntime:
             src_kind = str(blk.get("translation_source") or "gloss").lower()
             if src_kind == "noise":
                 continue
+            if not self.overlay_hud.show_speaker:
+                if blk.get("kind") == "speaker":
+                    continue
+                if blk.get("kind") != "dialogue" and (
+                    blk.get("name_type") == "character"
+                    or self.translation_db.is_character_name(str(blk.get("sentence") or ""))
+                ):
+                    continue
             if db_loaded and self.overlay_db_only:
                 if src_kind not in ("override", "db", "live", "live_cache"):
                     continue
@@ -803,6 +839,7 @@ class CompanionRuntime:
             show_hud_covers=self.overlay_hud.show_hud_covers,
             show_speaker=self.overlay_hud.show_speaker,
             font_scale=self.overlay_hud.font_scale,
+            placement=self.overlay_hud.placement,
         )
         cover_sources: List[str] = []
         src_by_jp = {
@@ -911,6 +948,7 @@ class CompanionRuntime:
     def handle_status(self) -> Dict[str, Any]:
         return {
             "app": "LexiLens",
+            "version": APP_VERSION,
             "language": DEFAULT_LANGUAGE,
             "supported_languages": list(SUPPORTED_LANGUAGES),
             "active_profile": self.active_profile,
@@ -934,6 +972,7 @@ class CompanionRuntime:
             feed = list(self.recent_live_lines)
             recall_hits = self._recall_hits
         return {
+            "version": APP_VERSION,
             "overlay": ov_status,
             "game_preset": self.hud_game_preset,
             "scan_mode": self.hud_scan_mode,
@@ -1002,6 +1041,9 @@ class CompanionRuntime:
         self.capture_manager.reset_change_state()
         self.sticky_tracker.clear()
         self.menu_recall.clear()
+        with self._lock:
+            self._last_autowatch_signature = ""
+            self._last_autowatch_sentences = set()
         self._save_hud_settings()
         target = self.resolve_window_state()
         self.overlay_hud.set_temporarily_hidden(target["mode"] != "monitor" and not target["active"])
@@ -1011,7 +1053,7 @@ class CompanionRuntime:
 
     def handle_live_session(self, data: Dict[str, Any]) -> Dict[str, Any]:
         active = bool(data.get("active", False))
-        interval = float(data.get("interval_sec") or self.capture_manager._auto_watch_interval or 1.5)
+        interval = float(data.get("interval_sec") or self.capture_manager._auto_watch_interval or 0.8)
         interval = max(0.5, min(10.0, interval))
 
         if "game_preset" in data and data["game_preset"] is not None:
@@ -1029,6 +1071,9 @@ class CompanionRuntime:
             self.overlay_hud.configure(enabled=True, monitor=mon)
             self.overlay_hud.set_temporarily_hidden(target["mode"] != "monitor" and not target["active"])
             self.capture_manager.reset_change_state()
+            with self._lock:
+                self._last_autowatch_signature = ""
+                self._last_autowatch_sentences = set()
             cap_res = self.capture_manager.set_auto_watch(True, interval_sec=interval)
             self._reproject_latest_covers()
             warning = cap_res.get("warning")
@@ -1063,12 +1108,15 @@ class CompanionRuntime:
             invalidate = True
         if "player_name" in data and data["player_name"] is not None:
             self.player_name = str(data["player_name"]).strip()[:32]
-        if "style" in data or "font_scale" in data:
+        if any(k in data for k in ("style", "placement", "font_scale", "show_speaker", "show_hud_covers")):
             invalidate = True
 
         if invalidate:
             self.sticky_tracker.clear()
             self.menu_recall.clear()
+            with self._lock:
+                self._last_autowatch_signature = ""
+                self._last_autowatch_sentences = set()
 
         target_mon_idx = data.get("monitor_index")
         mon = self._get_target_monitor(int(target_mon_idx) if target_mon_idx is not None else None)
@@ -1076,6 +1124,8 @@ class CompanionRuntime:
         self.overlay_hud.configure(
             enabled=data.get("enabled"),
             style=data.get("style"),
+            placement=data.get("placement"),
+            opacity=data.get("opacity"),
             font_scale=data.get("font_scale"),
             monitor_index=int(target_mon_idx) if target_mon_idx is not None else None,
             show_speaker=data.get("show_speaker"),
@@ -1227,6 +1277,17 @@ class CompanionRuntime:
         except ValueError as exc:
             raise ApiError(400, str(exc)) from exc
         return summary
+
+    def handle_update_check(self) -> Dict[str, Any]:
+        return check_for_update(current_version=APP_VERSION)
+
+    def handle_update_apply(self) -> Dict[str, Any]:
+        try:
+            return download_and_apply_update(app_root=APP_DATA_ROOT, current_version=APP_VERSION)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except Exception as exc:
+            raise ApiError(500, f"In-place update failed: {exc}") from exc
 
     def handle_set_active_profile(self, profile_name: str) -> Dict[str, Any]:
         try:
@@ -1649,7 +1710,7 @@ def _create_starlette_app() -> Starlette:
         return JSONResponse(
             runtime.capture_manager.set_auto_watch(
                 enabled=bool(body.get("enabled", False)),
-                interval_sec=float(body.get("interval_sec", 3.5)),
+                interval_sec=float(body.get("interval_sec", 0.8)),
             )
         )
 
@@ -1871,10 +1932,21 @@ def _create_starlette_app() -> Starlette:
         except ApiError as exc:
             return _err(exc)
 
+    async def app_update_check(_req: Request) -> JSONResponse:
+        return JSONResponse(runtime.handle_update_check())
+
+    async def app_update_apply(_req: Request) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.handle_update_apply())
+        except ApiError as exc:
+            return _err(exc)
+
     routes: List[Any] = [
         Route("/", index, methods=["GET"]),
         Route("/overlay", overlay_page, methods=["GET"]),
         Route("/api/status", status, methods=["GET"]),
+        Route("/api/app/update-check", app_update_check, methods=["GET"]),
+        Route("/api/app/update-apply", app_update_apply, methods=["POST"]),
         Route("/api/hud/status", hud_status, methods=["GET"]),
         Route("/api/hud/windows", hud_windows, methods=["GET"]),
         Route("/api/hud/window", hud_set_window, methods=["POST"]),
@@ -1941,7 +2013,7 @@ if HAS_FASTAPI:
 
     class AutoWatchRequest(BaseModel):
         enabled: bool
-        interval_sec: float = Field(default=3.5, ge=0.5, le=10.0)
+        interval_sec: float = Field(default=0.8, ge=0.5, le=10.0)
 
     class SimulateCaptureRequest(BaseModel):
         preset: str = Field(default="fullscreen_game")
@@ -1982,6 +2054,8 @@ if HAS_FASTAPI:
     class OverlayConfigRequest(BaseModel):
         enabled: Optional[bool] = None
         style: Optional[str] = None
+        placement: Optional[str] = None
+        opacity: Optional[float] = Field(default=None, ge=0.55, le=1.0)
         font_scale: Optional[float] = Field(default=None, ge=0.7, le=1.5)
         monitor_index: Optional[int] = Field(default=None, ge=1)
         show_speaker: Optional[bool] = None
@@ -2036,7 +2110,7 @@ def _create_fastapi_app() -> Any:
     fast = FastAPI(
         title="LexiLens API",
         description="Universal Game & Media Active-Recall Companion (Monitor 1 HUD Overlay -> Monitor 2)",
-        version="1.2.5",
+        version=APP_VERSION,
         lifespan=lifespan,
     )
 
@@ -2315,6 +2389,17 @@ def _create_fastapi_app() -> Any:
     def set_known_word(req: KnownWordRequest) -> Dict[str, Any]:
         try:
             return runtime.handle_set_known_word(req.model_dump())
+        except ApiError as exc:
+            _raise_http(exc)
+
+    @fast.get("/api/app/update-check")
+    def app_update_check() -> Dict[str, Any]:
+        return runtime.handle_update_check()
+
+    @fast.post("/api/app/update-apply")
+    def app_update_apply() -> Dict[str, Any]:
+        try:
+            return runtime.handle_update_apply()
         except ApiError as exc:
             _raise_http(exc)
 

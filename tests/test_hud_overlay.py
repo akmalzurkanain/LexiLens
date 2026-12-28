@@ -1256,3 +1256,301 @@ def test_v124_live_feed_ui_controls_present(hud_client: TestClient) -> None:
         assert elem_id in home.text
 
 
+def test_show_speaker_false_hides_standalone_speaker_and_character_names(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "names_types.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (
+                source TEXT PRIMARY KEY,
+                translation TEXT NOT NULL,
+                type TEXT,
+                notes TEXT
+            );
+            """
+        )
+        conn.execute("INSERT INTO meta VALUES ('game', 'azur-promilia')")
+        conn.execute(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("閉じる", "閉じる", None, "hud", 0, "Close", "human", "batch"),
+        )
+        conn.executemany(
+            "INSERT INTO names VALUES (?, ?, ?, ?)",
+            [
+                ("ルルカ", "Luruka", "character", ""),
+                ("ルミィ", "Lumi", "character", ""),
+                ("ノノ", "Nono", "character", ""),
+                ("星結の丘", "Starbond Hill", "place", ""),
+            ],
+        )
+        conn.commit()
+
+    up = hud_client.post(
+        "/api/hud/db/upload",
+        files={"file": ("azur-promilia.en.v126.sqlite", db_path.read_bytes(), "application/octet-stream")},
+    )
+    assert up.status_code == 200
+    assert main.runtime.translation_db.is_character_name("ルルカ") is True
+    assert main.runtime.translation_db.is_character_name("星結の丘") is False
+
+    # Non-character names table entries resolve in lookup()
+    place_hit = main.runtime.translation_db.lookup("星結の丘")
+    assert place_hit is not None
+    assert place_hit["translation"] == "Starbond Hill"
+    assert place_hit["name_type"] == "place"
+
+    # Key prompt spacing fix
+    from translation_db import format_key_prompts
+    assert format_key_prompts("Quick WheelMainInput/OpenWheel") == "Quick Wheel [Open Wheel]"
+
+    monkeypatch.setattr(main.runtime, "hud_game_preset", "azur-promilia")
+    monkeypatch.setattr(main.runtime, "hud_scan_mode", "all")
+    monkeypatch.setattr(main.runtime.overlay_hud, "show_hud_covers", True)
+
+    fake_img = SimpleRGBImage((64, 36), bytes([50, 50, 50] * (64 * 36)))
+    fake_regions = [
+        # Standalone centered nameplate in speaker band (no dialogue row below)
+        {"id": 0, "text": "ルルカ", "box": [860, 820, 120, 32], "norm_box": {"x": 0.45, "y": 0.76, "w": 0.06, "h": 0.03}},
+        # Character name appearing outside speaker band
+        {"id": 1, "text": "ノノ", "box": [200, 300, 80, 28], "norm_box": {"x": 0.10, "y": 0.28, "w": 0.04, "h": 0.03}},
+        # Centered UI button in speaker band must remain visible
+        {"id": 2, "text": "閉じる", "box": [880, 820, 100, 30], "norm_box": {"x": 0.46, "y": 0.77, "w": 0.05, "h": 0.03}},
+        # Place name from names table must remain visible
+        {"id": 3, "text": "星結の丘", "box": [100, 120, 140, 30], "norm_box": {"x": 0.05, "y": 0.11, "w": 0.07, "h": 0.03}},
+    ]
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {"language": "ja", "text": "", "regions": fake_regions, "region_count": 4, "engine": "mock", "processing_ms": 1.0, "warning": None},
+    )
+
+    # With show_speaker=False: Luruka & Nono hidden; Close & Starbond Hill visible
+    hud_client.post("/api/hud/overlay", json={"show_speaker": False})
+    res_off = main.runtime.process_image_pipeline(image=fake_img, source="manual")
+    shown_off = {c["text"] for c in res_off["overlay_covers"]}
+    assert "Luruka" not in shown_off
+    assert "Nono" not in shown_off
+    assert "Close" in shown_off
+    assert "Starbond Hill" in shown_off
+
+    # Turning show_speaker=True restores character names
+    reproj = hud_client.post("/api/hud/overlay", json={"show_speaker": True}).json()
+    shown_on = {c["text"] for c in reproj["overlay_covers"]}
+    assert "Luruka" in shown_on
+    assert "Nono" in shown_on
+
+
+def test_cutscene_clear_resets_autowatch_signature_so_returning_scene_redraws(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_bytes = _make_sample_sqlite(tmp_path / "cutscene.sqlite")
+    hud_client.post(
+        "/api/hud/db/upload",
+        files={"file": ("azur-promilia.en.cutscene.sqlite", db_bytes, "application/octet-stream")},
+    )
+    monkeypatch.setattr(main.runtime, "hud_game_preset", "azur-promilia")
+    monkeypatch.setattr(main.runtime, "hud_scan_mode", "all")
+    main.runtime.latest_capture = None
+    main.runtime._last_autowatch_signature = ""
+    main.runtime._last_autowatch_sentences = set()
+    main.runtime.sticky_tracker.clear()
+
+    img = SimpleRGBImage((64, 36), bytes([40, 40, 40] * (64 * 36)))
+    world_regions = [
+        {"id": 0, "text": "おはよう！", "box": [780, 900, 320, 38], "norm_box": {"x": 0.41, "y": 0.83, "w": 0.17, "h": 0.04}},
+    ]
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {"language": "ja", "text": "", "regions": world_regions, "region_count": 1, "engine": "mock", "processing_ms": 1.0, "warning": None},
+    )
+    monkeypatch.setattr(main.runtime.capture_manager, "get_last_change_ratio", lambda: 0.50)
+
+    first = main.runtime.process_image_pipeline(image=img, source="auto_watch")
+    assert len(first["overlay_covers"]) == 1
+    assert main.runtime.overlay_hud.get_status()["cover_count"] == 1
+
+    # Empty cutscene clears covers AND resets _last_autowatch_signature
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {"language": "ja", "text": "", "regions": [], "region_count": 0, "engine": "mock", "processing_ms": 1.0, "warning": None},
+    )
+    monkeypatch.setattr(main.runtime.capture_manager, "get_last_change_ratio", lambda: 0.60)
+    main.runtime.process_image_pipeline(image=img, source="auto_watch")
+    assert main.runtime.overlay_hud.get_status()["cover_count"] == 0
+    assert main.runtime._last_autowatch_signature == ""
+    assert main.runtime._last_autowatch_sentences == set()
+
+    # Returning to the exact same overworld line MUST redraw instead of skipping
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {"language": "ja", "text": "", "regions": world_regions, "region_count": 1, "engine": "mock", "processing_ms": 1.0, "warning": None},
+    )
+    monkeypatch.setattr(main.runtime.capture_manager, "get_last_change_ratio", lambda: 0.10)
+    returned = main.runtime.process_image_pipeline(image=img, source="auto_watch")
+    assert main.runtime.overlay_hud.get_status()["cover_count"] == 1
+    assert len(returned["overlay_covers"]) == 1
+
+
+def test_icon_noise_0no_rejected_and_adjacent_quests_not_merged() -> None:
+    from game_profiles import filter_and_group_regions
+    from ocr_engine import is_genuine_japanese_line
+
+    for noisy in ("0の", "0つ", "◎の", "2ま", "こ", "う", "ラ", "し"):
+        assert is_genuine_japanese_line(noisy) is False, f"expected noise rejected: {noisy}"
+    for valid in ("鍛", "旅", "はい", "地図", "マップ", "おはよう！"):
+        assert is_genuine_japanese_line(valid) is True, f"expected valid JP kept: {valid}"
+
+    # Two distinct adjacent quests must NOT merge into one
+    separate_quests = [
+        {"text": "・大狼の像へ向かう", "box": [40, 260, 200, 24], "norm_box": {"x": 0.02, "y": 0.24, "w": 0.10, "h": 0.022}},
+        {"text": "輝かしい記憶・", "box": [40, 300, 160, 24], "norm_box": {"x": 0.02, "y": 0.278, "w": 0.08, "h": 0.022}},
+    ]
+    grouped_sep = filter_and_group_regions(separate_quests, preset_id="azur-promilia", scan_mode="all")
+    assert len(grouped_sep) == 2
+
+    # Short wrapped continuation line right underneath ('する') MUST still merge
+    wrapped_quest = [
+        {"text": "ピーチィを牧場に配置", "box": [40, 260, 220, 24], "norm_box": {"x": 0.02, "y": 0.24, "w": 0.11, "h": 0.022}},
+        {"text": "する", "box": [40, 290, 48, 22], "norm_box": {"x": 0.02, "y": 0.270, "w": 0.025, "h": 0.020}},
+    ]
+    grouped_wrap = filter_and_group_regions(wrapped_quest, preset_id="azur-promilia", scan_mode="all")
+    assert len(grouped_wrap) == 1
+    assert grouped_wrap[0]["text"] == "ピーチィを牧場に配置する"
+
+
+def test_icon_safe_tight_boxes_clamp_height_and_above_placement() -> None:
+    from overlay_hud import build_overlay_covers
+
+    mon = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    blocks = [
+        {
+            "sentence": "地図",
+            "display_translation": "Map",
+            "kind": "hud",
+            "align": "left",
+            "box": [100, 100, 40, 24],
+            "norm_box": {"x": 100 / 1920, "y": 100 / 1080, "w": 40 / 1920, "h": 24 / 1080},
+        },
+        {
+            "sentence": "手を振る",
+            "display_translation": "Wave",
+            "kind": "hud",
+            "align": "right",
+            "box": [1015, 119, 289, 170],  # artificially bloated OCR box height
+            "norm_box": {"x": 1015 / 1920, "y": 119 / 1080, "w": 289 / 1920, "h": 170 / 1080},
+        },
+    ]
+
+    covers_tight = build_overlay_covers(blocks, None, mon, placement="cover")
+    map_cov = next(c for c in covers_tight if c.text == "Map")
+    wave_cov = next(c for c in covers_tight if c.text == "Wave")
+
+    # Dropped forced 96px minimum width & left-aligned starts cleanly at icon text edge (100px)
+    assert map_cov.w < 96
+    assert map_cov.x == 100
+    # Bloated 170px OCR height clamped snugly to measured text height
+    assert wave_cov.h < 60
+    assert wave_cov.x + wave_cov.w <= 1015 + 289 + 4
+
+    # placement="above" floats HUD labels above the original button text
+    covers_above = build_overlay_covers(blocks, None, mon, placement="above")
+    map_above = next(c for c in covers_above if c.text == "Map")
+    assert map_above.y + map_above.h <= 100
+
+
+def test_in_place_updater_updates_code_preserves_user_data_and_routes(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import zipfile
+    import app_updater
+
+    assert app_updater.is_newer_version("v1.2.7", "1.2.6") is True
+    assert app_updater.is_newer_version("v1.2.6", "1.2.6") is False
+
+    # Build a synthetic GitHub release zipball with protected user dirs & traversal attempt
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        prefix = "akmalzurkanain-LexiLens-abc1234"
+        zf.writestr(f"{prefix}/main.py", "# updated main\n")
+        zf.writestr(f"{prefix}/Start-LexiLens.bat", "@echo off\necho hi\n")
+        zf.writestr(f"{prefix}/ui/app.js", "// updated js\n")
+        zf.writestr(f"{prefix}/data/saved_vocab.csv", "WIPED")
+        zf.writestr(f"{prefix}/glossaries/general.json", "{}")
+        zf.writestr(f"{prefix}/logs/runtime.log", "WIPED")
+        zf.writestr(f"{prefix}/.tools/psf-python/python.exe", "WIPED")
+        zf.writestr(f"{prefix}/../evil.py", "PWNED")
+
+    app_root = tmp_path / "lexilens_app"
+    (app_root / "data").mkdir(parents=True)
+    (app_root / "glossaries").mkdir(parents=True)
+    (app_root / "logs").mkdir(parents=True)
+    (app_root / ".tools" / "psf-python").mkdir(parents=True)
+    (app_root / "data" / "saved_vocab.csv").write_text("KEEP_VOCAB", encoding="utf-8")
+    (app_root / "glossaries" / "general.json").write_text('{"keep": true}', encoding="utf-8")
+    (app_root / "logs" / "runtime.log").write_text("KEEP_LOG", encoding="utf-8")
+    (app_root / ".tools" / "psf-python" / "python.exe").write_text("KEEP_PY", encoding="utf-8")
+
+    res = app_updater.apply_update_from_zip_bytes(buf.getvalue(), app_root)
+    assert res["ok"] is True
+    assert set(res["updated_files"]) == {"main.py", "Start-LexiLens.bat", "ui/app.js"}
+    assert (app_root / "main.py").read_text(encoding="utf-8") == "# updated main\n"
+    assert (app_root / "Start-LexiLens.bat").read_bytes() == b"@echo off\r\necho hi\r\n"
+    assert (app_root / "ui" / "app.js").read_text(encoding="utf-8") == "// updated js\n"
+    # User data 100% preserved and zip-slip blocked
+    assert (app_root / "data" / "saved_vocab.csv").read_text(encoding="utf-8") == "KEEP_VOCAB"
+    assert (app_root / "glossaries" / "general.json").read_text(encoding="utf-8") == '{"keep": true}'
+    assert (app_root / "logs" / "runtime.log").read_text(encoding="utf-8") == "KEEP_LOG"
+    assert (app_root / ".tools" / "psf-python" / "python.exe").read_text(encoding="utf-8") == "KEEP_PY"
+    assert not (tmp_path / "evil.py").exists()
+
+    # FastAPI + Starlette parity for /api/app/update-check and /api/hud/overlay (placement/opacity)
+    monkeypatch.setattr(
+        main,
+        "check_for_update",
+        lambda current_version=app_updater.APP_VERSION: {
+            "current_version": current_version,
+            "latest_version": "1.2.6",
+            "update_available": False,
+        },
+    )
+    fa_chk = hud_client.get("/api/app/update-check")
+    assert fa_chk.status_code == 200 and fa_chk.json()["current_version"] == app_updater.APP_VERSION
+    fa_ov = hud_client.post("/api/hud/overlay", json={"placement": "above", "opacity": 0.75})
+    assert fa_ov.status_code == 200
+    assert fa_ov.json()["overlay"]["placement"] == "above"
+    assert fa_ov.json()["overlay"]["opacity"] == 0.75
+
+    st_app = main._create_starlette_app()
+    st_client = TestClient(st_app)
+    st_chk = st_client.get("/api/app/update-check")
+    assert st_chk.status_code == 200 and st_chk.json()["current_version"] == app_updater.APP_VERSION
+    st_ov = st_client.post("/api/hud/overlay", json={"placement": "cover", "opacity": 0.9})
+    assert st_ov.status_code == 200
+    assert st_ov.json()["overlay"]["placement"] == "cover"
+    assert st_ov.json()["overlay"]["opacity"] == 0.9
+
+
+

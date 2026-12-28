@@ -318,8 +318,15 @@ def is_genuine_japanese_line(text: str) -> bool:
         return False
     if _URL_NOISE_RE.search(clean):
         return False
-    jp_count = len(_JP_CHAR_RE.findall(clean))
+    jp_chars = _JP_CHAR_RE.findall(clean)
+    jp_count = len(jp_chars)
     if jp_count == 0:
+        return False
+    # Reject standalone 1-character hiragana/katakana fragments (e.g. こ, う, ラ, し)
+    if len(clean) == 1 and "\u3040" <= clean <= "\u30ff":
+        return False
+    # Reject tiny icon/digit + single kana artifacts (e.g. 0の, 0つ, ◎の, 2ま)
+    if jp_count == 1 and len(clean) <= 3 and "\u3040" <= jp_chars[0] <= "\u30ff":
         return False
     latin_count = len(_LATIN_CHAR_RE.findall(clean))
     digit_count = len(_DIGIT_CHAR_RE.findall(clean))
@@ -732,6 +739,13 @@ $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 try {
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $hasDrawing = $false
+    try {
+        Add-Type -AssemblyName System.Drawing
+        $hasDrawing = $true
+    } catch {
+        $hasDrawing = $false
+    }
     $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
     $null = [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime]
     $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
@@ -757,6 +771,50 @@ try {
         return $netTask.Result
     }
 
+    function Invoke-WinRtRecognize([string]$path) {
+        $st = $null
+        $bm = $null
+        try {
+            $fl = AwaitFast ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) $mFile
+            $st = AwaitFast ($fl.OpenAsync([Windows.Storage.FileAccessMode]::Read)) $mStream
+            $dec = AwaitFast ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($st)) $mDecoder
+            $bm = AwaitFast ($dec.GetSoftwareBitmapAsync()) $mBitmap
+            if ($bm.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8) {
+                $bm = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bm, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8)
+            }
+            $result = AwaitFast ($engine.RecognizeAsync($bm)) $mOcr
+""" + _WINRT_CLUSTER_PS + r"""
+            return @{
+                width = [int]$bm.PixelWidth
+                height = [int]$bm.PixelHeight
+                lines = @($lines)
+            }
+        } finally {
+            if ($null -ne $st) { try { $st.Dispose() } catch {} }
+            if ($null -ne $bm) { try { $bm.Dispose() } catch {} }
+        }
+    }
+
+    function Save-UpscaledBmp([System.Drawing.Bitmap]$src, [int]$cropX, [int]$cropY, [int]$cropW, [int]$cropH, [double]$scale, [string]$dstPath) {
+        $dstW = [int][Math]::Max(1, [Math]::Round($cropW * $scale))
+        $dstH = [int][Math]::Max(1, [Math]::Round($cropH * $scale))
+        $dst = $null
+        $gfx = $null
+        try {
+            $dst = New-Object System.Drawing.Bitmap($dstW, $dstH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+            $gfx = [System.Drawing.Graphics]::FromImage($dst)
+            $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $gfx.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+            $srcRect = New-Object System.Drawing.Rectangle($cropX, $cropY, $cropW, $cropH)
+            $dstRect = New-Object System.Drawing.Rectangle(0, 0, $dstW, $dstH)
+            $gfx.DrawImage($src, $dstRect, $srcRect, [System.Drawing.GraphicsUnit]::Pixel)
+            $dst.Save($dstPath, [System.Drawing.Imaging.ImageFormat]::Bmp)
+        } finally {
+            if ($null -ne $gfx) { try { $gfx.Dispose() } catch {} }
+            if ($null -ne $dst) { try { $dst.Dispose() } catch {} }
+        }
+    }
+
     $jaLang = [Windows.Globalization.Language]::new('ja')
     $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($jaLang)
     $usedLang = 'ja'
@@ -775,24 +833,69 @@ try {
         $imgPath = $imgPath.Trim()
         if ($imgPath -eq '' ) { continue }
         if ($imgPath -eq '__QUIT__') { break }
-        $stream = $null
-        $bitmap = $null
+        $tmpRetry = $null
+        $srcBmp = $null
         try {
-            $file = AwaitFast ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) $mFile
-            $stream = AwaitFast ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) $mStream
-            $decoder = AwaitFast ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) $mDecoder
-            $bitmap = AwaitFast ($decoder.GetSoftwareBitmapAsync()) $mBitmap
-            if ($bitmap.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8) {
-                $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8)
+            $rec = Invoke-WinRtRecognize $imgPath
+            $w = [int]$rec.width
+            $h = [int]$rec.height
+            $outLines = @($rec.lines)
+
+            if ($outLines.Count -eq 0 -and $hasDrawing -and $w -ge 320 -and $h -ge 200) {
+                $tmpRetry = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ('lexilens_retry_' + [Guid]::NewGuid().ToString('N') + '.bmp'))
+                $srcBmp = [System.Drawing.Bitmap]::new($imgPath)
+
+                # Pass 2: 1.5x upscaled bottom dialogue band (y: 66%..99%, x: 10%..90%)
+                $cropX = [int][Math]::Floor($w * 0.10)
+                $cropY = [int][Math]::Floor($h * 0.66)
+                $cropW = [int][Math]::Max(1, [Math]::Floor($w * 0.80))
+                $cropH = [int][Math]::Max(1, [Math]::Floor($h * 0.33))
+                if (($cropX + $cropW) -gt $w) { $cropW = $w - $cropX }
+                if (($cropY + $cropH) -gt $h) { $cropH = $h - $cropY }
+                $bandScale = 1.5
+                Save-UpscaledBmp $srcBmp $cropX $cropY $cropW $cropH $bandScale $tmpRetry
+                $rec2 = Invoke-WinRtRecognize $tmpRetry
+                if ($rec2.lines.Count -gt 0) {
+                    $mapped = @()
+                    foreach ($rl in $rec2.lines) {
+                        $mapped += @{
+                            text = $rl.text
+                            x = [int]($cropX + [Math]::Round($rl.x / $bandScale))
+                            y = [int]($cropY + [Math]::Round($rl.y / $bandScale))
+                            w = [int][Math]::Max(1, [Math]::Round($rl.w / $bandScale))
+                            h = [int][Math]::Max(1, [Math]::Round($rl.h / $bandScale))
+                        }
+                    }
+                    $outLines = @($mapped)
+                } elseif ($w -le 2560) {
+                    # Pass 3: 1.5x upscaled full frame (max width 2880px)
+                    $fullScale = [Math]::Min(1.5, 2880.0 / [double]$w)
+                    if ($fullScale -gt 1.05) {
+                        Save-UpscaledBmp $srcBmp 0 0 $w $h $fullScale $tmpRetry
+                        $rec3 = Invoke-WinRtRecognize $tmpRetry
+                        if ($rec3.lines.Count -gt 0) {
+                            $mapped3 = @()
+                            foreach ($rl in $rec3.lines) {
+                                $mapped3 += @{
+                                    text = $rl.text
+                                    x = [int][Math]::Round($rl.x / $fullScale)
+                                    y = [int][Math]::Round($rl.y / $fullScale)
+                                    w = [int][Math]::Max(1, [Math]::Round($rl.w / $fullScale))
+                                    h = [int][Math]::Max(1, [Math]::Round($rl.h / $fullScale))
+                                }
+                            }
+                            $outLines = @($mapped3)
+                        }
+                    }
+                }
             }
-            $result = AwaitFast ($engine.RecognizeAsync($bitmap)) $mOcr
-""" + _WINRT_CLUSTER_PS + r"""
+
             $outObj = @{
                 ok = $true
                 lang = $usedLang
-                width = [int]$bitmap.PixelWidth
-                height = [int]$bitmap.PixelHeight
-                lines = @($lines)
+                width = $w
+                height = $h
+                lines = @($outLines)
             } | ConvertTo-Json -Depth 4 -Compress
             [Console]::Out.WriteLine($outObj)
             [Console]::Out.Flush()
@@ -801,8 +904,8 @@ try {
             [Console]::Out.WriteLine($errObj)
             [Console]::Out.Flush()
         } finally {
-            if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
-            if ($null -ne $bitmap) { try { $bitmap.Dispose() } catch {} }
+            if ($null -ne $srcBmp) { try { $srcBmp.Dispose() } catch {} }
+            if ($null -ne $tmpRetry) { try { Remove-Item -LiteralPath $tmpRetry -Force -ErrorAction SilentlyContinue } catch {} }
         }
     }
 } catch {

@@ -41,6 +41,7 @@
         <span>Overlay: <strong id="hudOverlayLabel">OFF</strong></span>
       </button>
 
+      <button id="checkUpdateBtn" class="btn btn-ghost btn-sm" title="Check for LexiLens updates (keeps your DB, vocab, and learned data)">🔄 Update</button>
       <button id="logsBtn" class="btn btn-ghost btn-sm" title="View Installation & Live Monitoring Logs">📋 Logs</button>
     </div>
   </header>
@@ -111,16 +112,26 @@
                 <option value="outlined_text">White Text + Outline</option>
               </select>
             </label>
+            <label><span>Label Placement</span>
+              <select id="hudPlacementSelect" class="select-input">
+                <option value="cover" selected>Cover Text (Tight)</option>
+                <option value="above">Above Text (Keep Icons Clear)</option>
+              </select>
+            </label>
             <label><span>Scan Speed</span>
               <select id="hudSpeedSelect" class="select-input">
-                <option value="0.8">0.8s (Fast)</option>
-                <option value="1.5" selected>1.5s (Balanced)</option>
+                <option value="0.5">0.5s (Ultra Fast)</option>
+                <option value="0.8" selected>0.8s (Fast — Recommended)</option>
+                <option value="1.5">1.5s (Balanced)</option>
                 <option value="2.5">2.5s</option>
                 <option value="3.5">3.5s</option>
               </select>
             </label>
             <label><span>Text Size (<strong id="hudFontScaleVal">100%</strong>)</span>
               <input type="range" id="hudFontScaleRange" min="0.7" max="1.5" step="0.05" value="1.0" />
+            </label>
+            <label><span>Overlay Opacity (<strong id="hudOpacityVal">90%</strong>)</span>
+              <input type="range" id="hudOpacityRange" min="0.55" max="1.0" step="0.05" value="0.90" />
             </label>
             <label><span>Player Name (optional)</span>
               <input type="text" id="hudPlayerNameInput" class="text-input" placeholder="For {player} lines" />
@@ -242,10 +253,11 @@
             <span>Auto-Watch: <strong id="autoWatchLabel">OFF</strong></span>
           </button>
           <select id="autoWatchIntervalSelect" class="select-input select-compact" title="Auto-Watch scan speed">
-            <option value="0.8">0.8s</option>
+            <option value="0.5">0.5s</option>
+            <option value="0.8" selected>0.8s</option>
             <option value="1.5">1.5s</option>
             <option value="2.5">2.5s</option>
-            <option value="3.5" selected>3.5s</option>
+            <option value="3.5">3.5s</option>
             <option value="5">5s</option>
             <option value="8">8s</option>
           </select>

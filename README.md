@@ -37,11 +37,15 @@
   - **Persistent Menu Recall Cache (`menu_recall_cache.json`):** Remembers menus with 3+ verified covers (32×18 fingerprint) across restarts and restores them without re-running OCR.
   - **Adaptive Known-Words & Seen-Count Tracking (`learning_progress.json`):** Mark mastered words as **`✓ I Know This`** to automatically fade/hide their furigana while keeping readings visible on words you're still learning.
 - **Pure-Python Speed & Stability Engine:**
-  - **Persistent WinRT OCR Worker + Fast BMP Transfer:** Keeps one background PowerShell `Windows.Media.Ocr` worker loaded in memory and transfers raw 24-bit BMP instead of pure-Python zlib PNG (~5× faster scans).
-  - **Sticky Pixel-Watched Covers (Anti-Ghosting):** Contrast-normalized patch signatures + mean-brightness dimming checks keep verified `OVERRIDE`/`DB`/`LIVE` covers locked while clearing cleanly on popups, menus, cutscenes (`grid >= 45%` / empty scene `>= 35%`), and deduplicating identical stacked boxes.
-  - **Character-Trigram DB Recovery & Quest Line Merging:** Rescues icon-corrupted or truncated quest titles, merges wrapped 2-line quest objectives (`...配置` + `する`), trims bullets/symbols, and blocks stray 1-char kana/symbol HUD hits (`あ` → `Oh...`, `ー:` → `One`).
+  - **Persistent WinRT OCR Worker + Fast BMP Transfer + 1.5× Missed-Scene Retry:** Keeps one background PowerShell `Windows.Media.Ocr` worker loaded in memory (~105 ms median), transfers raw 24-bit BMP, and automatically retries a 1.5× upscaled bottom dialogue band (then full frame) when a bright/stylized scene returns 0 text regions.
+  - **Flicker-Free Double-Buffered Win32 GDI + Fast `0.8s` Sync:** Renders offscreen with `BitBlt` + immediate `UpdateWindow` (0.5s / 0.8s default / 1.5s / 2.5s / 3.5s scan speeds), and cleanly resets Auto-Watch signatures after empty cutscenes so returning overworld text redraws immediately.
+  - **Strict `Show speaker name` Toggle:** Suppresses both dialogue speaker tags and standalone centered character nameplates (plus `type='character'` DB entries) when unchecked while keeping UI buttons (`Close`) and place/item names visible.
+  - **Icon-Safe Overlay, Placement & Opacity:** Snugly clamps HUD label width (36px min, inward-anchored padding) and height so adjacent icons/keycaps stay unblocked. Includes **Label Placement** (`Cover Text (Tight)` vs `Above Text (Keep Icons Clear)`) and **Overlay Opacity** (`55%–100%`).
+  - **Sticky Pixel-Watched Covers (Anti-Ghosting):** Contrast-normalized patch signatures + mean-brightness dimming checks keep verified `OVERRIDE`/`DB`/`LIVE` covers locked while clearing cleanly on popups, menus, and cutscenes (`grid >= 45%` / empty scene `>= 35%`).
+  - **Character-Trigram DB Recovery, Noise Filtering & Tight Quest Merging:** Drops icon-digit/single-kana noise (`0の`, `0つ`, `◎の`), rescues icon-corrupted titles, merges wrapped 2-line quest objectives without merging adjacent quests, and blocks stray 1-char HUD hits.
+  - **1-Click In-Place Updater (`Update-LexiLens.bat` / `🔄 Update`):** Updates only app code (`*.py`, `*.bat`, `ui/`, `tests/`, docs) from GitHub Releases while strictly preserving `data/`, `glossaries/`, `logs/`, `.tools/`, and `.venv/`.
   - **Overlay: DB / Live Matches Only (Cleaner):** Hides rough word-by-word `GLOSS` boxes on Monitor 1 when a DB is loaded while keeping full breakdowns inside **Companion Learn**.
-- **Auto-Fit & Non-Overlapping Overlay Text:** Uses Win32 `DrawTextW(..., DT_CALCRECT)` to expand English cover boxes cleanly, step font size down gracefully for dense lines, and separate colliding HUD boxes vertically.
+- **Auto-Fit & Non-Overlapping Overlay Text:** Uses Win32 `DrawTextW(..., DT_CALCRECT)` to fit English cover boxes cleanly, step font size down gracefully for dense lines, and separate colliding HUD boxes vertically.
 - **`HUD Overlay (Alt + O)`:** Transparent, click-through, always-on-top English overlay rendered directly over **Monitor 1** using pure-Python Win32 APIs (`ctypes` + `user32.dll`/`gdi32.dll`, zero unsigned binaries). Excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`) so LexiLens never reads its own English. Works best with the game in **Borderless Windowed** mode.
 - **Game Layout Presets & Translation Database Sync:**
   - **Game Layout Preset:** `Generic (Full Screen)` or `Azur Promilia (JP)` (16:9 dialogue band, speaker-name separation, HUD noise filtering).
@@ -59,13 +63,15 @@
 
 ```text
 ├── Start-LexiLens.bat          # One-click Windows launcher (auto-setup + desktop window)
+├── Update-LexiLens.bat         # One-click in-place code updater (preserves data/ & glossaries/)
 ├── Build-Windows-Exe.bat       # One-click standalone LexiLens.exe PyInstaller builder
+├── app_updater.py              # Pure-stdlib GitHub release checker & safe allowlisted updater
 ├── desktop_app.py              # Native desktop window wrapper (pywebview / Edge --app mode)
 ├── main.py                     # FastAPI server + pure-Python Starlette fallback & WebSocket sync
 ├── window_tracker.py           # Pure-Python Win32 window picker, Smart Auto-Detect & Alt+Tab gating
-├── overlay_hud.py              # Pure-Python Win32 click-through auto-fit HUD overlay (WDA_EXCLUDEFROMCAPTURE)
+├── overlay_hud.py              # Double-buffered Win32 click-through HUD overlay (cover/above, opacity)
 ├── overlay_stability.py        # Sticky pixel-watched covers & 32x18 menu recall cache (pure Python)
-├── translation_db.py           # Text normalization, templates, Drive sync, safe SQLite sanitizer & live translator
+├── translation_db.py           # Text normalization, templates, Drive sync, safe SQLite sanitizer & names lookup
 ├── game_profiles.py            # Per-game layout presets, HUD clutter filter, speaker split & glossary import
 ├── screen_capture.py           # Windows Per-Monitor DPI V2 awareness, full-monitor & region mss capture
 ├── ocr_engine.py               # BaseOCREngine + WinRT OCR / RapidOCR + Japanese ratio & luma-grid filters

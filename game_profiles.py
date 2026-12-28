@@ -45,7 +45,7 @@ GAME_PRESETS: Dict[str, Dict[str, Any]] = {
         "regions": {
             "dialogue_band": {"x": 0.14, "y": 0.675, "w": 0.72, "h": 0.305},
             "dialogue": {"x": 0.15, "y": 0.745, "w": 0.70, "h": 0.23},
-            "speaker": {"x": 0.35, "y": 0.765, "w": 0.30, "h": 0.047},
+            "speaker": {"x": 0.35, "y": 0.745, "w": 0.30, "h": 0.068},
             "speaker_npc": {"x": 0.35, "y": 0.685, "w": 0.30, "h": 0.050},
             "quest_tracker": {"x": 0.0, "y": 0.22, "w": 0.25, "h": 0.11},
             "interact_prompt": {"x": 0.50, "y": 0.45, "w": 0.32, "h": 0.09},
@@ -268,7 +268,7 @@ def filter_and_group_regions(
 
     # Azur Promilia layout: separate dialogue rows + speaker name from HUD elements
     dialogue_rect = preset_regions.get("dialogue", {"x": 0.15, "y": 0.745, "w": 0.70, "h": 0.23})
-    speaker_rect = preset_regions.get("speaker", {"x": 0.35, "y": 0.765, "w": 0.30, "h": 0.047})
+    speaker_rect = preset_regions.get("speaker", {"x": 0.35, "y": 0.745, "w": 0.30, "h": 0.068})
     speaker_npc_rect = preset_regions.get("speaker_npc", {"x": 0.35, "y": 0.685, "w": 0.30, "h": 0.050})
 
     speaker_candidates: List[Tuple[Dict[str, Any], Dict[str, float]]] = []
@@ -328,16 +328,26 @@ def filter_and_group_regions(
         else:
             dialogue_rows.extend(speaker_candidates)
     elif speaker_candidates and not dialogue_rows:
-        # Short centered labels without dialogue below them are usually HUD/menu buttons
+        # Short centered labels without dialogue below them: tag nameplates as "speaker"
+        # while keeping known UI buttons (Close/Back/Confirm) as "hud".
         if scan_mode == "dialogue":
             dialogue_rows.extend(speaker_candidates)
         else:
             for spk_reg, spk_snb in speaker_candidates:
                 cx = spk_snb["x"] + spk_snb["w"] / 2.0
                 cy = spk_snb["y"] + spk_snb["h"] / 2.0
+                bare_spk = re.sub(
+                    r"[\s。、！？!?…・「」『』()（）.,\-_=+]",
+                    "",
+                    str(spk_reg.get("text") or ""),
+                )
                 item = dict(spk_reg)
-                item["kind"] = "hud"
-                item["align"] = _guess_alignment(cx, preset_id, cy)
+                if bare_spk in _UI_ACTION_WORDS:
+                    item["kind"] = "hud"
+                    item["align"] = _guess_alignment(cx, preset_id, cy)
+                else:
+                    item["kind"] = "speaker"
+                    item["align"] = "center"
                 hud_items.append(item)
 
     if dialogue_rows:
@@ -397,6 +407,12 @@ def filter_and_group_regions(
 
 
 _QUEST_BULLET_PREFIXES = ("◆", "◇", "・", "●", "★", "-", "=")
+_UI_ACTION_WORDS = frozenset(
+    {
+        "閉じる", "戻る", "確認", "スキップ", "次へ", "はい", "いいえ",
+        "決定", "キャンセル", "詳細", "完了", "受け取る", "開始", "終了",
+    }
+)
 
 
 def _merge_wrapped_quest_lines(
@@ -437,14 +453,19 @@ def _merge_wrapped_quest_lines(
 
         row_gap = float(c_nb["y"]) - (float(p_nb["y"]) + float(p_nb["h"]))
         x_delta = abs(float(c_nb["x"]) - float(p_nb["x"]))
+        looks_like_continuation = bool(bare_c) and (
+            len(bare_c) <= 4 or ("\u3040" <= bare_c[0] <= "\u30ff")
+        )
 
         can_merge = (
             bool(bare_c)
             and 1 <= len(bare_c) <= 6
+            and looks_like_continuation
             and not c_txt.startswith(_QUEST_BULLET_PREFIXES)
+            and not c_txt.endswith(("・", "◆", "◇"))
             and len(p_txt) >= 8
             and not p_txt.endswith(("。", "！", "？"))
-            and 0.0 <= row_gap <= 0.032
+            and 0.0 <= row_gap <= 0.016
             and x_delta <= 0.045
         )
         if can_merge:

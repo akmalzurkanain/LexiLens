@@ -100,7 +100,7 @@ class ScreenCaptureManager:
         self._hotkey_error: Optional[str] = None
 
         self._auto_watch_enabled = False
-        self._auto_watch_interval = 3.5
+        self._auto_watch_interval = 0.8
         self._last_change_ratio: float = 1.0
         self._auto_watch_thread: Optional[threading.Thread] = None
         self._auto_watch_stop = threading.Event()
@@ -375,7 +375,7 @@ class ScreenCaptureManager:
                 pass
             self._hotkey_listener = None
 
-    def set_auto_watch(self, enabled: bool, interval_sec: float = 3.5) -> Dict[str, Any]:
+    def set_auto_watch(self, enabled: bool, interval_sec: float = 0.8) -> Dict[str, Any]:
         """Enable or disable non-focus-stealing Monitor 1 Auto-Watch polling."""
         with self._lock:
             self._auto_watch_interval = max(0.5, min(10.0, float(interval_sec)))
