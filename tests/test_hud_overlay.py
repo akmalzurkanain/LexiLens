@@ -1487,8 +1487,10 @@ def test_in_place_updater_updates_code_preserves_user_data_and_routes(
     import zipfile
     import app_updater
 
-    assert app_updater.is_newer_version("v1.2.7", "1.2.6") is True
-    assert app_updater.is_newer_version("v1.2.6", "1.2.6") is False
+    assert app_updater.is_newer_version("v1.2.8", "1.2.7") is True
+    assert app_updater.is_newer_version("v1.2.7", "1.2.7") is False
+    assert 'id="appVersionBadge"' in hud_client.get("/").text
+    assert hud_client.get("/api/status").json()["version"] == app_updater.APP_VERSION
 
     # Build a synthetic GitHub release zipball with protected user dirs & traversal attempt
     buf = io.BytesIO()

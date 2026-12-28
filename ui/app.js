@@ -97,10 +97,32 @@ async function initApp() {
   connectWebSocket();
   await refreshVocab();
   await analyzeCurrentText();
+  checkUpdateQuietly();
   setInterval(() => {
     const ovTab = $("tab-overlay");
     if (ovTab && ovTab.classList.contains("active")) refreshWindows();
   }, 5000);
+}
+
+function applyAppVersion(ver) {
+  if (!ver) return;
+  const clean = String(ver).replace(/^v/i, "");
+  state.appVersion = clean;
+  if ($("appVersionBadge")) $("appVersionBadge").textContent = `v${clean}`;
+  document.title = `LexiLens v${clean} — Game & Media Companion`;
+}
+
+async function checkUpdateQuietly() {
+  try {
+    const info = await apiJson("/api/app/update-check");
+    if (info && info.current_version) applyAppVersion(info.current_version);
+    const btn = $("checkUpdateBtn");
+    if (btn && info && info.update_available && info.latest_version) {
+      btn.classList.add("btn-update-available");
+      btn.textContent = `🔄 Update (v${info.latest_version})`;
+      btn.title = `New release v${info.latest_version} available — click to update in place`;
+    }
+  } catch (_) {}
 }
 
 async function refreshWindows() {
@@ -393,6 +415,7 @@ function renderLiveFeed() {
 async function loadStatus() {
   try {
     const status = await apiJson("/api/status");
+    if (status.version) applyAppVersion(status.version);
     state.activeProfile = status.active_profile || "general";
     state.profiles = status.profiles || [];
     renderProfileDropdowns();
@@ -430,6 +453,7 @@ async function loadStatus() {
 
 function applyHudStatus(hud) {
   if (!hud) return;
+  if (hud.version) applyAppVersion(hud.version);
   const ov = hud.overlay || {};
   state.hudEnabled = Boolean(ov.enabled);
   state.liveSessionActive = Boolean(hud.live_session_active || ov.enabled || hud.auto_watch_enabled);

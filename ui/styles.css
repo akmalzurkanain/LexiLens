@@ -99,6 +99,23 @@ kbd, code {
   font-size: 1.05rem;
 }
 
+.version-badge {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.btn-update-available {
+  color: #fde68a !important;
+  border-color: rgba(251, 191, 36, 0.55) !important;
+  background: rgba(251, 191, 36, 0.14) !important;
+}
+
 .status-dot-pill {
   display: inline-flex;
   align-items: center;

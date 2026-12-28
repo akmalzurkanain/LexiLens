@@ -110,12 +110,17 @@ def main() -> None:
         print(f"[ERROR] LexiLens server did not start cleanly on {app_url}.")
         sys.exit(1)
 
+    try:
+        from app_updater import APP_VERSION
+    except Exception:
+        APP_VERSION = "1.2.7"
+
     # 1. Native WebView2 window if pywebview is safely available
     try:
         import webview  # type: ignore
 
         webview.create_window(
-            "LexiLens — Monitor 2 Companion",
+            f"LexiLens v{APP_VERSION} — Monitor 2 Companion",
             app_url,
             width=1140,
             height=820,
@@ -154,7 +159,7 @@ def main() -> None:
         webbrowser.open(app_url)
 
     print("========================================================")
-    print(f"  [READY] LexiLens Server is running at {app_url}")
+    print(f"  [READY] LexiLens v{APP_VERSION} Server is running at {app_url}")
     print("  Keep this console window open (you can minimize it)")
     print("  while using LexiLens. Press Ctrl+C or close when done.")
     print("========================================================")
