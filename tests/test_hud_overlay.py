@@ -1487,8 +1487,8 @@ def test_in_place_updater_updates_code_preserves_user_data_and_routes(
     import zipfile
     import app_updater
 
-    assert app_updater.is_newer_version("v1.2.8", "1.2.7") is True
-    assert app_updater.is_newer_version("v1.2.7", "1.2.7") is False
+    assert app_updater.is_newer_version("v1.2.9", "1.2.8") is True
+    assert app_updater.is_newer_version("v1.2.8", "1.2.8") is False
     assert 'id="appVersionBadge"' in hud_client.get("/").text
     assert hud_client.get("/api/status").json()["version"] == app_updater.APP_VERSION
 
@@ -1527,6 +1527,50 @@ def test_in_place_updater_updates_code_preserves_user_data_and_routes(
     assert (app_root / "logs" / "runtime.log").read_text(encoding="utf-8") == "KEEP_LOG"
     assert (app_root / ".tools" / "psf-python" / "python.exe").read_text(encoding="utf-8") == "KEEP_PY"
     assert not (tmp_path / "evil.py").exists()
+
+    # Verify download_and_apply_update avoids Accept: application/octet-stream (HTTP 415 fix)
+    dl_headers_seen = []
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._stream = io.BytesIO(payload)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._stream.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(
+        app_updater,
+        "check_for_update",
+        lambda current_version=app_updater.APP_VERSION, repo=app_updater.GITHUB_REPO, timeout=15.0: {
+            "current_version": current_version,
+            "latest_version": "1.2.8",
+            "tag_name": "v1.2.8",
+            "update_available": True,
+            "release_url": "https://github.com/akmalzurkanain/LexiLens/releases/tag/v1.2.8",
+            "zipball_url": "https://api.github.com/repos/akmalzurkanain/LexiLens/zipball/v1.2.8",
+        },
+    )
+
+    def _fake_urlopen(req, timeout=30.0):
+        dl_headers_seen.append((req.full_url, req.get_header("Accept")))
+        return _FakeResp(buf.getvalue())
+
+    monkeypatch.setattr(app_updater.urllib.request, "urlopen", _fake_urlopen)
+    dl_root = tmp_path / "dl_app"
+    (dl_root / "data").mkdir(parents=True)
+    (dl_root / "data" / "saved_vocab.csv").write_text("KEEP_ME", encoding="utf-8")
+    dl_res = app_updater.download_and_apply_update(dl_root, current_version="1.2.6")
+    assert dl_res["ok"] is True
+    assert dl_headers_seen
+    for _url, accept in dl_headers_seen:
+        assert accept != "application/octet-stream"
+    assert (dl_root / "data" / "saved_vocab.csv").read_text(encoding="utf-8") == "KEEP_ME"
 
     # FastAPI + Starlette parity for /api/app/update-check and /api/hud/overlay (placement/opacity)
     monkeypatch.setattr(

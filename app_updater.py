@@ -20,7 +20,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.2.7"
+APP_VERSION = "1.2.8"
 GITHUB_REPO = "akmalzurkanain/LexiLens"
 USER_AGENT = f"LexiLens/{APP_VERSION}"
 MAX_UPDATE_ZIP_BYTES = 25 * 1024 * 1024  # 25 MB safety cap
@@ -198,35 +198,60 @@ def download_and_apply_update(
     info = check_for_update(current_version=current_version, repo=repo, timeout=min(timeout, 15.0))
     if info.get("error"):
         raise ValueError(f"Could not check GitHub releases: {info['error']}")
+    tag_name = str(info.get("tag_name") or "").strip()
     zip_url = str(info.get("zipball_url") or "").strip()
-    if not zip_url:
-        raise ValueError("Latest GitHub release did not include a zipball download URL.")
+    candidates: List[Tuple[str, Dict[str, str]]] = []
+    if tag_name:
+        candidates.append(
+            (
+                f"https://github.com/{repo}/archive/refs/tags/{tag_name}.zip",
+                {"User-Agent": USER_AGENT, "Accept": "*/*"},
+            )
+        )
+    if zip_url:
+        candidates.append(
+            (
+                zip_url,
+                {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+            )
+        )
+    if not candidates:
+        raise ValueError("Latest GitHub release did not include a downloadable archive URL.")
 
-    req = urllib.request.Request(
-        zip_url,
-        headers={"User-Agent": USER_AGENT, "Accept": "application/octet-stream"},
-    )
     chunks: List[bytes] = []
     total = 0
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_UPDATE_ZIP_BYTES:
-                    raise ValueError("Downloaded release archive exceeds 25 MB limit.")
-                chunks.append(chunk)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise ValueError(f"Failed to download update archive: {exc}") from exc
+    last_exc: Optional[Exception] = None
+    for cand_url, cand_headers in candidates:
+        req = urllib.request.Request(cand_url, headers=cand_headers)
+        cur_chunks: List[bytes] = []
+        cur_total = 0
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    cur_total += len(chunk)
+                    if cur_total > MAX_UPDATE_ZIP_BYTES:
+                        raise ValueError("Downloaded release archive exceeds 25 MB limit.")
+                    cur_chunks.append(chunk)
+            chunks = cur_chunks
+            total = cur_total
+            last_exc = None
+            break
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            continue
+
+    if last_exc is not None or not chunks:
+        raise ValueError(f"Failed to download update archive: {last_exc}") from last_exc
 
     applied = apply_update_from_zip_bytes(b"".join(chunks), app_root=app_root)
     return {
         **applied,
         "previous_version": current_version,
         "latest_version": info.get("latest_version", current_version),
-        "tag_name": info.get("tag_name", ""),
+        "tag_name": tag_name,
         "release_url": info.get("release_url", ""),
         "downloaded_bytes": total,
         "restart_required": True,

@@ -113,7 +113,7 @@ def main() -> None:
     try:
         from app_updater import APP_VERSION
     except Exception:
-        APP_VERSION = "1.2.7"
+        APP_VERSION = "1.2.8"
 
     # 1. Native WebView2 window if pywebview is safely available
     try:
