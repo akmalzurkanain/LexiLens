@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DWMWA_CLOAKED = 14
 IGNORED_TITLES = {"LexiLens HUD Overlay", "Program Manager", "Default IME", "MSCTFIME UI"}
+_LAUNCHER_PROC_RE = re.compile(r"(?:launcher|updater|patcher|installer|setup)", re.I)
 
 
 @dataclass
@@ -228,15 +229,22 @@ def match_preset_window(
         cands.sort(key=lambda w: (not w.is_foreground, w.is_minimized, -(w.width * w.height)))
         return cands[0]
 
+    non_launchers = [
+        w
+        for w in windows
+        if (w.process_name or "").lower() in proc_names
+        or not _LAUNCHER_PROC_RE.search(w.process_name or "")
+    ]
+
     if proc_names:
-        proc_hits = [w for w in windows if (w.process_name or "").lower() in proc_names]
+        proc_hits = [w for w in non_launchers if (w.process_name or "").lower() in proc_names]
         best = _pick_best(proc_hits)
         if best is not None:
             return best
 
     if proc_pats:
         ppat_hits = [
-            w for w in windows if any(pat.search(w.process_name or "") for pat in proc_pats)
+            w for w in non_launchers if any(pat.search(w.process_name or "") for pat in proc_pats)
         ]
         best = _pick_best(ppat_hits)
         if best is not None:
@@ -244,7 +252,7 @@ def match_preset_window(
 
     if title_pats:
         title_hits = [
-            w for w in windows if any(pat.search(w.title or "") for pat in title_pats)
+            w for w in non_launchers if any(pat.search(w.title or "") for pat in title_pats)
         ]
         best = _pick_best(title_hits)
         if best is not None:

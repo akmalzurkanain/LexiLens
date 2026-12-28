@@ -1487,8 +1487,8 @@ def test_in_place_updater_updates_code_preserves_user_data_and_routes(
     import zipfile
     import app_updater
 
-    assert app_updater.is_newer_version("v1.3.1", "1.3.0") is True
-    assert app_updater.is_newer_version("v1.3.0", "1.3.0") is False
+    assert app_updater.is_newer_version("v1.3.2", "1.3.1") is True
+    assert app_updater.is_newer_version("v1.3.1", "1.3.1") is False
     fa_home = hud_client.get("/")
     assert 'id="appVersionBadge"' in fa_home.text
     assert "no-store" in fa_home.headers.get("cache-control", "").lower()
@@ -1678,6 +1678,65 @@ def test_app_restart_and_close_endpoint_fastapi_and_starlette_parity(
         assert seen_modes == ["restart", "close"]
     finally:
         main.runtime.set_lifecycle_callback(None)
+
+
+def test_smart_autodetect_skips_game_launcher_windows() -> None:
+    from game_profiles import GAME_PRESETS, get_preset
+    from window_tracker import WindowInfo, match_preset_window, resolve_target_window
+
+    preset = get_preset("azur-promilia")
+    launcher = WindowInfo(
+        hwnd=10,
+        title="アズールプロミリア",
+        process_name="AZUPRO_JP_Gamelauncher.exe",
+        left=100,
+        top=100,
+        width=1300,
+        height=754,
+        is_foreground=True,
+    )
+    game = WindowInfo(
+        hwnd=20,
+        title="アズールプロミリア",
+        process_name="AzurPromiliaJP.exe",
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+        is_foreground=False,
+    )
+
+    # Launcher alone: Smart Auto-Detect waits cleanly instead of locking onto launcher
+    assert match_preset_window([launcher], preset) is None
+    waiting = resolve_target_window(
+        mode="auto",
+        preset=preset,
+        windows=[launcher],
+        all_presets=GAME_PRESETS,
+    )
+    assert waiting["status"] == "waiting"
+
+    # Both open: Smart Auto-Detect picks the real game client over the launcher
+    assert match_preset_window([launcher, game], preset) == game
+    matched = resolve_target_window(
+        mode="auto",
+        preset=preset,
+        windows=[launcher, game],
+        all_presets=GAME_PRESETS,
+    )
+    assert matched["window"]["process_name"] == "AzurPromiliaJP.exe"
+
+    # Manual picker still allows explicitly targeting the launcher window
+    manual = resolve_target_window(
+        mode="manual",
+        preset=preset,
+        windows=[launcher],
+        manual_hwnd=10,
+        all_presets=GAME_PRESETS,
+    )
+    assert manual["status"] == "matched"
+    assert manual["window"]["process_name"] == "AZUPRO_JP_Gamelauncher.exe"
+
 
 
 

@@ -40,6 +40,7 @@ const state = {
   pendingRestartVersion: null,
   latestUpdateInfo: null,
   lastAppliedUpdate: null,
+  updateModalBusy: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -1941,6 +1942,7 @@ function bindEvents() {
   }
 
   function closeUpdateModal() {
+    state.updateModalBusy = false;
     if ($("updateModal")) $("updateModal").classList.add("hidden");
   }
 
@@ -1958,6 +1960,7 @@ function bindEvents() {
     const modal = $("updateModal");
     const body = $("updateModalBody");
     if (!modal || !body) return;
+    state.updateModalBusy = (step === "downloading" || step === "restarting" || step === "closed");
     modal.classList.remove("hidden");
 
     if (step === "confirm") {
@@ -2114,6 +2117,25 @@ function bindEvents() {
       });
     });
   }
+
+  if ($("updateModal")) {
+    $("updateModal").addEventListener("click", (e) => {
+      if (e.target === $("updateModal") && !state.updateModalBusy) {
+        closeUpdateModal();
+      }
+    });
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (
+      e.key === "Escape" &&
+      $("updateModal") &&
+      !$("updateModal").classList.contains("hidden") &&
+      !state.updateModalBusy
+    ) {
+      closeUpdateModal();
+    }
+  });
 
   if ($("updateModalBody")) {
     $("updateModalBody").addEventListener("click", async (e) => {
