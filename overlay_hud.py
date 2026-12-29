@@ -127,6 +127,30 @@ def clean_hud_keybind_label(text: str, kind: str = "hud") -> str:
     return prefix
 
 
+def _box_containment_ratio(
+    a: tuple[int, int, int, int],
+    b: tuple[int, int, int, int],
+) -> float:
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    if aw <= 0 or ah <= 0 or bw <= 0 or bh <= 0:
+        return 0.0
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax1 + aw, bx1 + bw)
+    iy2 = min(ay1 + ah, by1 + bh)
+    iw = max(0, ix2 - ix1)
+    ih = max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    return inter / max(1, min(aw * ah, bw * bh))
+
+
+def _strip_alpha_lower(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
 def estimate_cover_box(
     x: int,
     y: int,
@@ -139,6 +163,7 @@ def estimate_cover_box(
     mon_w: int,
     mon_h: int,
     placement: str = "cover",
+    max_width_override: Optional[int] = None,
 ) -> tuple[int, int, int, int]:
     """Size cover snugly around English text without clipping or blocking adjacent icons."""
     import math
@@ -146,6 +171,8 @@ def estimate_cover_box(
     is_dlg = kind == "dialogue"
     base_px = int(round((24 if is_dlg else 16) * max(0.7, min(1.5, float(font_scale)))))
     font_px = max(12, min(40, base_px))
+    if not is_dlg and max_width_override is not None and max_width_override < 200:
+        font_px = max(11, min(40, base_px))
     char_w = max(7.0, font_px * 0.56)
 
     text_len = max(1, len(text or ""))
@@ -163,6 +190,8 @@ def estimate_cover_box(
         nw = min(target_w, mon_w - nx - 8)
     else:
         max_w = int(mon_w * 0.28)
+        if max_width_override is not None:
+            max_w = min(max_w, max(64, int(max_width_override)))
         min_w = 36
         target_w = max(min(w, max_w), min_w, min(max_w, desired_text_w))
         if align == "right":
@@ -260,7 +289,8 @@ def build_overlay_covers(
     cap_h = max(1, int(capture_region.get("height", mon_h))) if capture_region else mon_h
     safe_placement = "above" if placement == "above" else "cover"
 
-    covers: List[OverlayCover] = []
+    # Pass 1: filter blocks and compute raw monitor-space bounds
+    prepared: List[tuple[Dict[str, Any], str, str, str, int, int, int, int]] = []
     for blk in blocks:
         kind = str(blk.get("kind") or "hud")
         if kind == "speaker" and not show_speaker:
@@ -315,6 +345,39 @@ def build_overlay_covers(
             raw_y = max(0, int(round(abs_y - mon_top - pad_y)))
             raw_h = max(20, int(round(abs_h + pad_y * 2)))
 
+        prepared.append((blk, kind, text, align, raw_x, raw_y, raw_w, raw_h))
+
+    # Pass 2: clamp same-row HUD covers so shop/menu grid labels don't spill into adjacent columns
+    default_hud_max_w = int(mon_w * 0.28)
+    covers: List[OverlayCover] = []
+    for i, (blk, kind, text, align, raw_x, raw_y, raw_w, raw_h) in enumerate(prepared):
+        max_w_override: Optional[int] = None
+        if kind == "hud":
+            cx_i = raw_x + raw_w / 2.0
+            spans: List[int] = []
+            half_gaps: List[int] = []
+            for j, (_b2, k2, _t2, _a2, rx_j, ry_j, rw_j, rh_j) in enumerate(prepared):
+                if i == j or k2 != "hud":
+                    continue
+                v_overlap = min(raw_y + raw_h, ry_j + rh_j) - max(raw_y, ry_j)
+                if v_overlap < 0.40 * min(raw_h, rh_j):
+                    continue
+                if align == "left":
+                    if rx_j > raw_x + 12:
+                        spans.append(rx_j - raw_x - 4)
+                elif align == "right":
+                    if rx_j + rw_j < raw_x + raw_w - 12:
+                        spans.append((raw_x + raw_w) - (rx_j + rw_j) - 4)
+                else:
+                    if rx_j > cx_i + 12:
+                        half_gaps.append(int(round(rx_j - cx_i - 4)))
+                    elif rx_j + rw_j < cx_i - 12:
+                        half_gaps.append(int(round(cx_i - (rx_j + rw_j) - 4)))
+            if align in ("left", "right") and spans:
+                max_w_override = max(64, min(default_hud_max_w, min(spans)))
+            elif align == "center" and half_gaps:
+                max_w_override = max(64, min(default_hud_max_w, 2 * min(half_gaps)))
+
         lx, ly, lw, lh = estimate_cover_box(
             raw_x,
             raw_y,
@@ -327,6 +390,7 @@ def build_overlay_covers(
             mon_w,
             mon_h,
             placement=safe_placement,
+            max_width_override=max_w_override,
         )
         if lw <= 0 or lh <= 0:
             continue
@@ -352,6 +416,34 @@ def build_overlay_covers(
                 norm_h=round(lh / mon_h, 4),
             )
         )
+
+    # Drop stray HUD fragments contained inside or duplicating the start of a dialogue box
+    dlg_covers = [c for c in covers if c.kind == "dialogue"]
+    if dlg_covers:
+        filtered_covers: List[OverlayCover] = []
+        for cov in covers:
+            if cov.kind == "hud":
+                c_clean = _strip_alpha_lower(cov.text)
+                suppressed = False
+                for dlg in dlg_covers:
+                    if _box_containment_ratio((cov.x, cov.y, cov.w, cov.h), (dlg.x, dlg.y, dlg.w, dlg.h)) >= 0.50:
+                        suppressed = True
+                        break
+                    d_clean = _strip_alpha_lower(dlg.text)
+                    h_ov = min(cov.x + cov.w, dlg.x + dlg.w) - max(cov.x, dlg.x)
+                    if (
+                        1 <= len(c_clean) <= 16
+                        and d_clean.startswith(c_clean)
+                        and h_ov > 0
+                        and (dlg.y - 16 <= cov.y <= dlg.y + dlg.h + 24)
+                    ):
+                        suppressed = True
+                        break
+                if suppressed:
+                    continue
+            filtered_covers.append(cov)
+        covers = filtered_covers
+
     if not apply_overlap_resolution:
         return covers
     return resolve_cover_overlaps(covers, mon_w=mon_w, mon_h=mon_h, gap=4)

@@ -338,7 +338,12 @@ def filter_and_group_regions(
 
         if is_centered_short and in_spk_band:
             speaker_candidates.append((reg, snb))
-        elif in_dlg_band and 0.18 <= cx <= 0.82 and looks_like_dialogue:
+        elif (
+            in_dlg_band
+            and 0.18 <= cx <= 0.82
+            and looks_like_dialogue
+            and not _SHOP_COUNTER_RE.match(text)
+        ):
             dialogue_rows.append((reg, snb))
         else:
             item = dict(reg)
@@ -453,7 +458,13 @@ def filter_and_group_regions(
             prev_x_end = prev_group[-1][1]["x"] + prev_group[-1][1]["w"]
             horiz_gap = snb["x"] - prev_x_end
             row_gap = snb["y"] - prev_y
-            if (same_row and horiz_gap > 0.12) or (not same_row and row_gap > 0.065):
+            grp_min_x = min(p[1]["x"] for p in prev_group)
+            grp_max_x = max(p[1]["x"] + p[1]["w"] for p in prev_group)
+            no_horiz_overlap = (
+                snb["x"] + snb["w"] < grp_min_x - 0.02
+                or snb["x"] > grp_max_x + 0.02
+            )
+            if (same_row and horiz_gap > 0.06) or (not same_row and (row_gap > 0.065 or no_horiz_overlap)):
                 groups.append([pair])
             else:
                 prev_group.append(pair)
@@ -494,6 +505,33 @@ def filter_and_group_regions(
             entry["speaker"] = speaker_text
         result.append(entry)
 
+        # Drop stray OCR fragments sitting inside the dialogue box (e.g. おい / "Hey!")
+        dlg_x = float(union_norm["x"])
+        dlg_y = float(union_norm["y"])
+        dlg_w = float(union_norm["w"])
+        dlg_h = float(union_norm["h"])
+        bare_dlg = _UI_STRIP_RE.sub("", merged_text)
+        filtered_hud_items: List[Dict[str, Any]] = []
+        for h_item in hud_items:
+            h_nb = h_item.get("norm_box")
+            h_txt = str(h_item.get("text") or "").strip()
+            if (
+                h_item.get("kind") == "hud"
+                and isinstance(h_nb, dict)
+                and not _is_ui_action_word(h_txt)
+            ):
+                h_cx = float(h_nb["x"]) + float(h_nb["w"]) / 2.0
+                h_cy = float(h_nb["y"]) + float(h_nb["h"]) / 2.0
+                bare_h = _UI_STRIP_RE.sub("", h_txt)
+                inside_dlg = (
+                    (dlg_x - 0.01) <= h_cx <= (dlg_x + dlg_w + 0.01)
+                    and (dlg_y - 0.01) <= h_cy <= (dlg_y + dlg_h + 0.01)
+                )
+                if inside_dlg and bare_h and (bare_h in bare_dlg or len(bare_h) <= 8):
+                    continue
+            filtered_hud_items.append(h_item)
+        hud_items = filtered_hud_items
+
         for extra_grp in groups[1:]:
             for er, esnb in extra_grp:
                 ecx = esnb["x"] + esnb["w"] / 2.0
@@ -515,13 +553,16 @@ def filter_and_group_regions(
             if not isinstance(nb, dict):
                 continue
             txt = str(item.get("text") or "").strip()
-            if _is_ui_action_word(txt) or len(txt) < 18:
+            if _is_ui_action_word(txt):
                 continue
             w = float(nb.get("w", 0.0))
             h = float(nb.get("h", 0.0))
             cx = float(nb.get("x", 0.0)) + w / 2.0
             cy = float(nb.get("y", 0.0)) + h / 2.0
-            if 0.28 <= cx <= 0.72 and 0.25 <= cy <= 0.76 and (w >= 0.26 or h >= 0.08):
+            has_punct = any(p in txt for p in ("。", "！", "？", "…", "!", "?", "、"))
+            is_long_narration = len(txt) >= 18 and (w >= 0.26 or h >= 0.08)
+            is_short_black_screen = len(hud_items) <= 2 and len(txt) >= 8 and (has_punct or len(txt) >= 14)
+            if 0.28 <= cx <= 0.72 and 0.25 <= cy <= 0.76 and (is_long_narration or is_short_black_screen):
                 item["kind"] = "dialogue"
                 item["align"] = "center"
                 item["zone"] = "Narration"
@@ -534,6 +575,7 @@ def filter_and_group_regions(
     return result
 
 
+_SHOP_COUNTER_RE = re.compile(r"^(?:本日|累計|週間|月間)?の?(?:購入上限|購入制限|在庫数?|所持数?|残り?)")
 _QUEST_BULLET_PREFIXES = ("◆", "◇", "・", "●", "★", "-", "=")
 _PARAGRAPH_STOP_PREFIXES = _QUEST_BULLET_PREFIXES + ("十", "+", "◆", "◇", "・", "推奨", "Lv", "LV")
 _UI_ACTION_WORDS = frozenset(

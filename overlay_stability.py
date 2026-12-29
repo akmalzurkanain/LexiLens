@@ -266,7 +266,28 @@ class StickyCoverTracker:
             return list(alive)
 
     @staticmethod
-    def _dedupe_nearby_covers(items: List[StickyCover]) -> List[StickyCover]:
+    def _norm_containment_ratio(a: Dict[str, float], b: Dict[str, float]) -> float:
+        ax1, ay1 = float(a.get("x", 0.0)), float(a.get("y", 0.0))
+        aw, ah = max(0.0, float(a.get("w", 0.0))), max(0.0, float(a.get("h", 0.0)))
+        bx1, by1 = float(b.get("x", 0.0)), float(b.get("y", 0.0))
+        bw, bh = max(0.0, float(b.get("w", 0.0))), max(0.0, float(b.get("h", 0.0)))
+        if aw <= 0.0 or ah <= 0.0 or bw <= 0.0 or bh <= 0.0:
+            return 0.0
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax1 + aw, bx1 + bw), min(ay1 + ah, by1 + bh)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0.0:
+            return 0.0
+        return inter / max(1e-9, min(aw * ah, bw * bh))
+
+    @staticmethod
+    def _strip_en_prefix(text: str) -> str:
+        import re as _re
+
+        return _re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+    @classmethod
+    def _dedupe_nearby_covers(cls, items: List[StickyCover]) -> List[StickyCover]:
         """Collapse duplicate covers with identical English text within a small screen radius."""
         deduped: List[StickyCover] = []
         for sc in items:
@@ -293,6 +314,40 @@ class StickyCoverTracker:
                 cur_prio = _SOURCE_PRIORITY.get(sc.translation_source, 0)
                 if cur_prio > prev_prio or (cur_prio == prev_prio and sc.last_seen > prev.last_seen):
                     deduped[merged_idx] = sc
+
+        # Also suppress stray HUD fragments overlapping or duplicating the prefix of a dialogue cover
+        dlg_items = [sc for sc in deduped if sc.cover.kind == "dialogue"]
+        if dlg_items:
+            final_items: List[StickyCover] = []
+            for sc in deduped:
+                if sc.cover.kind == "hud":
+                    sc_clean = cls._strip_en_prefix(sc.cover.text)
+                    sx = float(sc.norm_box.get("x", 0.0))
+                    sy = float(sc.norm_box.get("y", 0.0))
+                    sw = max(0.0, float(sc.norm_box.get("w", 0.0)))
+                    suppressed = False
+                    for dlg in dlg_items:
+                        if cls._norm_containment_ratio(sc.norm_box, dlg.norm_box) >= 0.50:
+                            suppressed = True
+                            break
+                        dx = float(dlg.norm_box.get("x", 0.0))
+                        dy = float(dlg.norm_box.get("y", 0.0))
+                        dw = max(0.0, float(dlg.norm_box.get("w", 0.0)))
+                        dh = max(0.0, float(dlg.norm_box.get("h", 0.0)))
+                        dlg_clean = cls._strip_en_prefix(dlg.cover.text)
+                        h_ov = min(sx + sw, dx + dw) - max(sx, dx)
+                        if (
+                            1 <= len(sc_clean) <= 16
+                            and dlg_clean.startswith(sc_clean)
+                            and h_ov > 0.0
+                            and (dy - 0.02 <= sy <= dy + dh + 0.035)
+                        ):
+                            suppressed = True
+                            break
+                    if suppressed:
+                        continue
+                final_items.append(sc)
+            return final_items
         return deduped
 
     def merge_with_new(
@@ -379,21 +434,22 @@ class StickyCoverTracker:
                 )
 
             # Also keep alive sticky covers that OCR missed completely on this frame
-            # (except stale covers inside the dialogue band when new dialogue arrives)
+            # (except stale dialogue covers or fragments whose center lies inside a new dialogue cover)
             new_dlg_covers = [c for c in new_covers if c.kind == "dialogue"]
-            dlg_y_min = (
-                min(0.76, min(float(c.norm_y) for c in new_dlg_covers) - 0.04)
-                if new_dlg_covers
-                else None
-            )
             new_dlg_texts = {c.text.strip().lower() for c in new_dlg_covers if c.text}
             for a_idx, sc in enumerate(alive):
                 if a_idx not in used_alive_idxs:
-                    if dlg_y_min is not None:
+                    if new_dlg_covers:
+                        if sc.cover.kind == "dialogue":
+                            continue
                         cx = float(sc.norm_box.get("x", 0.0)) + float(sc.norm_box.get("w", 0.0)) / 2.0
                         cy = float(sc.norm_box.get("y", 0.0)) + float(sc.norm_box.get("h", 0.0)) / 2.0
                         sc_txt = sc.cover.text.strip().lower()
-                        if 0.15 <= cx <= 0.85 and cy >= dlg_y_min and sc_txt not in new_dlg_texts:
+                        if sc_txt not in new_dlg_texts and any(
+                            (d.norm_x - 0.02 <= cx <= d.norm_x + d.norm_w + 0.02)
+                            and (d.norm_y - 0.02 <= cy <= d.norm_y + d.norm_h + 0.035)
+                            for d in new_dlg_covers
+                        ):
                             continue
                     merged_items.append(sc)
                     preserved += 1
@@ -404,7 +460,7 @@ class StickyCoverTracker:
 
         if len(out_covers) > 1:
             mon_w, mon_h = max(1, int(monitor_size[0])), max(1, int(monitor_size[1]))
-            out_covers = resolve_cover_overlaps(out_covers, mon_w=mon_w, mon_h=mon_h, gap=6)
+            out_covers = resolve_cover_overlaps(out_covers, mon_w=mon_w, mon_h=mon_h, gap=4)
         return out_covers, preserved
 
 

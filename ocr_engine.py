@@ -497,13 +497,28 @@ def compute_luma_grid(image: Any, grid_w: int = 64, grid_h: int = 36) -> List[in
     if w <= 0 or h <= 0 or not rgb:
         return []
     out: List[int] = []
+    tall_sample = h >= grid_h * 3
     for row in range(grid_h):
         sy = min(h - 1, int(((row + 0.5) / grid_h) * h))
         row_off = sy * w * 3
+        sy_top = min(h - 1, int(((row + 0.2) / grid_h) * h)) if tall_sample else sy
+        sy_bot = min(h - 1, int(((row + 0.8) / grid_h) * h)) if tall_sample else sy
+        row_off_top = sy_top * w * 3
+        row_off_bot = sy_bot * w * 3
         for col in range(grid_w):
             sx = min(w - 1, int(((col + 0.5) / grid_w) * w))
-            off = row_off + sx * 3
+            sx3 = sx * 3
+            off = row_off + sx3
             lum = (rgb[off] * 77 + rgb[off + 1] * 150 + rgb[off + 2] * 29) >> 8
+            if tall_sample and lum < 28:
+                ot = row_off_top + sx3
+                ob = row_off_bot + sx3
+                lum_t = (rgb[ot] * 77 + rgb[ot + 1] * 150 + rgb[ot + 2] * 29) >> 8
+                lum_b = (rgb[ob] * 77 + rgb[ob + 1] * 150 + rgb[ob + 2] * 29) >> 8
+                if lum_t > lum:
+                    lum = lum_t
+                if lum_b > lum:
+                    lum = lum_b
             out.append(lum)
     return out
 
@@ -544,7 +559,20 @@ def compute_grid_change_ratio(
                 or (r + 1 < grid_h and raw_changed[idx + grid_w])
             ):
                 solid_count += 1
-    return solid_count / total
+    ratio = solid_count / total
+    if ratio < 0.008 and (sum(prev_grid) / total) <= 28.0:
+        r_lo, r_hi = int(grid_h * 0.22), int(grid_h * 0.82)
+        c_lo, c_hi = int(grid_w * 0.14), int(grid_w * 0.86)
+        bright_center_cells = 0
+        for r in range(r_lo, r_hi + 1):
+            base = r * grid_w
+            for c in range(c_lo, c_hi + 1):
+                idx = base + c
+                if (cur_grid[idx] - prev_grid[idx]) >= 35:
+                    bright_center_cells += 1
+        if bright_center_cells >= 3:
+            return max(ratio, 0.02)
+    return ratio
 
 
 

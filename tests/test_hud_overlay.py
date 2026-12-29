@@ -3167,3 +3167,251 @@ def test_v137_bug_snapshot_endpoint_fastapi_and_starlette_parity(
             assert len(dbg["raw_regions"]) == 1
             assert dbg["legend"]["green"]
 
+
+def test_v138_stray_dialogue_fragment_hey_suppressed_not_nudged_below() -> None:
+    from ocr_engine import SimpleRGBImage
+    from overlay_hud import OverlayCover, build_overlay_covers
+    from overlay_stability import StickyCoverTracker
+
+    # 1. game_profiles drops stray short fragment sitting inside the dialogue box
+    grouped = filter_and_group_regions(
+        [
+            {
+                "id": 0,
+                "text": "おい",
+                "box": [680, 882, 70, 32],
+                "norm_box": {"x": 680 / 1920, "y": 882 / 1080, "w": 70 / 1920, "h": 32 / 1080},
+            },
+            {
+                "id": 1,
+                "text": "おい、ルミィさまが食べたいものがひとつもないぞ！",
+                "box": [520, 864, 880, 42],
+                "norm_box": {"x": 520 / 1920, "y": 864 / 1080, "w": 880 / 1920, "h": 42 / 1080},
+            },
+            {
+                "id": 2,
+                "text": "星臨者、ぜーんぶムリなのだ！",
+                "box": [560, 914, 800, 42],
+                "norm_box": {"x": 560 / 1920, "y": 914 / 1080, "w": 800 / 1920, "h": 42 / 1080},
+            },
+        ],
+        preset_id="azur-promilia",
+        scan_mode="all",
+    )
+    assert all(g.get("text") != "おい" for g in grouped)
+    assert any(g.get("kind") == "dialogue" for g in grouped)
+
+    # 2. build_overlay_covers suppresses HUD fragment contained inside or matching start of dialogue
+    mon = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    covers = build_overlay_covers(
+        [
+            {
+                "sentence": "おい、ルミィさまが食べたいものがひとつもないぞ！",
+                "display_translation": "Hey, there's not a single thing left that Lumi wants to eat!",
+                "kind": "dialogue",
+                "align": "center",
+                "box": [520, 864, 880, 92],
+                "norm_box": {"x": 520 / 1920, "y": 864 / 1080, "w": 880 / 1920, "h": 92 / 1080},
+            },
+            {
+                "sentence": "おい",
+                "display_translation": "Hey!",
+                "kind": "hud",
+                "align": "left",
+                "box": [680, 882, 70, 32],
+                "norm_box": {"x": 680 / 1920, "y": 882 / 1080, "w": 70 / 1920, "h": 32 / 1080},
+            },
+        ],
+        None,
+        mon,
+    )
+    assert len(covers) == 1
+    assert covers[0].kind == "dialogue"
+
+    # 3. StickyCoverTracker also suppresses stale "Hey!" nudged right beneath dialogue
+    img = SimpleRGBImage((64, 36), bytes([32, 32, 32] * (64 * 36)))
+    tracker = StickyCoverTracker()
+    dlg = OverlayCover(
+        x=400, y=858, w=1120, h=112,
+        text="Hey, there's not a single thing left that Lumi wants to eat!",
+        source_jp="おい、ルミィさまが食べたいものがひとつもないぞ！",
+        kind="dialogue", align="center",
+        norm_x=400 / 1920, norm_y=858 / 1080, norm_w=1120 / 1920, norm_h=112 / 1080,
+    )
+    hey = OverlayCover(
+        x=680, y=974, w=72, h=28,
+        text="Hey!",
+        source_jp="おい",
+        kind="hud", align="left",
+        norm_x=680 / 1920, norm_y=974 / 1080, norm_w=72 / 1920, norm_h=28 / 1080,
+    )
+    merged, _kept = tracker.merge_with_new(img, [dlg, hey], ["db", "db"], monitor_size=(1920, 1080))
+    assert len(merged) == 1
+    assert merged[0].kind == "dialogue"
+
+
+def test_v138_black_screen_centered_narration_triggers_luma_diff_and_promotes() -> None:
+    from ocr_engine import SimpleRGBImage, compute_grid_change_ratio, compute_luma_grid
+
+    w, h = 640, 360
+    black = SimpleRGBImage((w, h), bytes([8, 8, 8] * (w * h)))
+    g_black = compute_luma_grid(black)
+
+    # Single-pixel speckle on dark screen must still return 0.0
+    speck_buf = bytearray([8, 8, 8] * (w * h))
+    off = (180 * w + 320) * 3
+    speck_buf[off : off + 3] = b"\xff\xff\xff"
+    # Even wait — 1 pixel may hit one sample cell, still only 1 cell so ratio stays 0.0
+    g_speck = compute_luma_grid(SimpleRGBImage((w, h), bytes(speck_buf)))
+    assert compute_grid_change_ratio(g_black, g_speck) == 0.0
+
+    # Thin single horizontal line of white centered narration triggers change detection (>= 0.008)
+    line_buf = bytearray([8, 8, 8] * (w * h))
+    for y in range(178, 184):
+        for x in range(210, 430):
+            if (x // 6) % 2 == 0:
+                idx = (y * w + x) * 3
+                line_buf[idx : idx + 3] = b"\xf0\xf0\xf0"
+    g_line = compute_luma_grid(SimpleRGBImage((w, h), bytes(line_buf)))
+    assert compute_grid_change_ratio(g_black, g_line) >= 0.008
+
+    # Short centered black-screen narration promotes to kind="dialogue" / zone="Narration"
+    grouped = filter_and_group_regions(
+        [
+            {
+                "id": 0,
+                "text": "ルミィの抗議を受けつつ、できるかぎりの料理を用意した。",
+                "box": [660, 560, 600, 34],
+                "norm_box": {"x": 660 / 1920, "y": 560 / 1080, "w": 600 / 1920, "h": 34 / 1080},
+            }
+        ],
+        preset_id="azur-promilia",
+        scan_mode="all",
+    )
+    assert len(grouped) == 1
+    assert grouped[0]["kind"] == "dialogue"
+    assert grouped[0]["zone"] == "Narration"
+
+    # Even a shorter 10-char centered line with punctuation on an empty black screen promotes
+    grouped_short = filter_and_group_regions(
+        [
+            {
+                "id": 0,
+                "text": "こうして旅が始まった。",
+                "box": [820, 540, 280, 34],
+                "norm_box": {"x": 820 / 1920, "y": 540 / 1080, "w": 280 / 1920, "h": 34 / 1080},
+            }
+        ],
+        preset_id="azur-promilia",
+        scan_mode="all",
+    )
+    assert grouped_short[0]["kind"] == "dialogue"
+
+
+def test_v138_shop_grid_horizontal_clamp_no_icon_push_and_no_counter_merge_and_no_digit_box(
+    hud_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ocr_engine import SimpleRGBImage
+    from overlay_hud import build_overlay_covers
+
+    # 1. 4-column shop grid titles stay inside column widths without spilling onto Col 4 or pushing it down
+    mon = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    shop_blocks = [
+        {"sentence": "A", "display_translation": "Phosphorus Spirit Essence Very Long Name", "kind": "hud", "align": "left", "box": [120, 320, 140, 26], "norm_box": {"x": 120 / 1920, "y": 320 / 1080, "w": 140 / 1920, "h": 26 / 1080}},
+        {"sentence": "B", "display_translation": "Star Blessing Box", "kind": "hud", "align": "left", "box": [300, 320, 140, 26], "norm_box": {"x": 300 / 1920, "y": 320 / 1080, "w": 140 / 1920, "h": 26 / 1080}},
+        {"sentence": "C", "display_translation": "Lumber Pack", "kind": "hud", "align": "left", "box": [480, 320, 140, 26], "norm_box": {"x": 480 / 1920, "y": 320 / 1080, "w": 140 / 1920, "h": 26 / 1080}},
+        {"sentence": "D", "display_translation": "Soft Wood", "kind": "hud", "align": "left", "box": [660, 320, 140, 26], "norm_box": {"x": 660 / 1920, "y": 320 / 1080, "w": 140 / 1920, "h": 26 / 1080}},
+    ]
+    covs = build_overlay_covers(shop_blocks, None, mon)
+    by_jp = {c.source_jp: c for c in covs}
+    assert by_jp["A"].x + by_jp["A"].w <= by_jp["B"].x - 2
+    assert by_jp["B"].x + by_jp["B"].w <= by_jp["C"].x - 2
+    assert abs(by_jp["D"].y - by_jp["C"].y) <= 16
+
+    # 2. Shop counter ("本日の購入上限: 35") stays HUD and never merges into bottom description
+    grouped = filter_and_group_regions(
+        [
+            {"id": 0, "text": "本日の購入上限: 35", "box": [420, 860, 210, 26], "norm_box": {"x": 420 / 1920, "y": 860 / 1080, "w": 210 / 1920, "h": 26 / 1080}},
+            {"id": 1, "text": "何者かの手によって記された書物。星絆に関するあらゆる情報が載っている。", "box": [720, 860, 860, 42], "norm_box": {"x": 720 / 1920, "y": 860 / 1080, "w": 860 / 1920, "h": 42 / 1080}},
+        ],
+        preset_id="azur-promilia",
+        scan_mode="all",
+    )
+    dlg = next(g for g in grouped if g["kind"] == "dialogue")
+    assert "購入上限" not in dlg["text"]
+    assert any("購入上限" in g["text"] and g["kind"] == "hud" for g in grouped)
+
+    # 3. Pure-digit HUD cover ("1") is suppressed in process_image_pipeline
+    monkeypatch.setattr(main.runtime, "overlay_db_only", False)
+    monkeypatch.setattr(
+        main.runtime.translation_db,
+        "lookup",
+        lambda text, player_name=None: {"translation": "1", "match_kind": "exact", "score": 1.0, "source": "db"}
+        if text == "一"
+        else None,
+    )
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {
+            "language": "ja",
+            "text": "一",
+            "regions": [{"id": 0, "text": "一", "box": [120, 200, 30, 28], "norm_box": {"x": 120 / 1920, "y": 200 / 1080, "w": 30 / 1920, "h": 28 / 1080}}],
+            "region_count": 1,
+            "engine": "mock",
+            "processing_ms": 1.0,
+            "warning": None,
+        },
+    )
+    img = SimpleRGBImage((64, 36), bytes([40, 40, 40] * (64 * 36)))
+    res = main.runtime.process_image_pipeline(image=img, source="manual")
+    assert all(c["text"] != "1" for c in res["overlay_covers"])
+
+
+def test_v138_sticky_tracker_preserves_shop_bottom_cards_and_buttons_beside_description() -> None:
+    from ocr_engine import SimpleRGBImage
+    from overlay_hud import OverlayCover
+    from overlay_stability import StickyCoverTracker
+
+    img = SimpleRGBImage((64, 36), bytes([45, 45, 45] * (64 * 36)))
+    tracker = StickyCoverTracker()
+
+    left_card = OverlayCover(
+        x=320, y=880, w=240, h=28,
+        text="Today's purchase limit: 35",
+        source_jp="本日の購入上限: 35",
+        kind="hud", align="left",
+        norm_x=320 / 1920, norm_y=880 / 1080, norm_w=240 / 1920, norm_h=28 / 1080,
+    )
+    bulk_btn = OverlayCover(
+        x=680, y=1000, w=140, h=28,
+        text="Buy in Bulk",
+        source_jp="一括購入",
+        kind="hud", align="center",
+        norm_x=680 / 1920, norm_y=1000 / 1080, norm_w=140 / 1920, norm_h=28 / 1080,
+    )
+    stale_inside = OverlayCover(
+        x=920, y=880, w=100, h=28,
+        text="Old Noise",
+        source_jp="古い",
+        kind="hud", align="left",
+        norm_x=920 / 1920, norm_y=880 / 1080, norm_w=100 / 1920, norm_h=28 / 1080,
+    )
+    tracker.merge_with_new(img, [left_card, bulk_btn, stale_inside], ["db", "db", "db"], monitor_size=(1920, 1080))
+
+    desc_box = OverlayCover(
+        x=740, y=855, w=920, h=78,
+        text="A manual written by an unknown hand.",
+        source_jp="何者かの手によって記された書物。",
+        kind="dialogue", align="center",
+        norm_x=740 / 1920, norm_y=855 / 1080, norm_w=920 / 1920, norm_h=78 / 1080,
+    )
+    merged, _kept = tracker.merge_with_new(img, [desc_box], ["db"], monitor_size=(1920, 1080))
+    texts = {c.text for c in merged}
+    assert "Today's purchase limit: 35" in texts
+    assert "Buy in Bulk" in texts
+    assert "A manual written by an unknown hand." in texts
+    assert "Old Noise" not in texts
+
+

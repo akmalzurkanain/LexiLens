@@ -908,6 +908,10 @@ class CompanionRuntime:
             elif db_loaded and src_kind == "gloss":
                 if len(re.findall(r"[A-Za-z]", str(blk.get("display_translation") or ""))) < 2:
                     continue
+            if blk.get("kind") != "dialogue" and not re.search(
+                r"[A-Za-z]", str(blk.get("display_translation") or "")
+            ):
+                continue
             cover_blocks.append(blk)
 
         dialogue_settling = False
