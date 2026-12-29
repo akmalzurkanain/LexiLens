@@ -208,22 +208,43 @@ class StickyCoverTracker:
         with self._lock:
             return len(self._items)
 
-    def _filter_alive_locked(self, image: Any, ts: float) -> List[StickyCover]:
+    def _filter_alive_locked(
+        self,
+        image: Any,
+        ts: float,
+        frame_change: float = 0.0,
+    ) -> List[StickyCover]:
         alive: List[StickyCover] = []
         for sc in self._items:
-            if (ts - sc.last_seen) > self.max_age_sec:
+            age = ts - sc.last_seen
+            if age > self.max_age_sec:
                 continue
             cur_sig, cur_mean = compute_patch_stats(image, sc.norm_box)
+            # Translucent dialogue over animated 3D characters can shift patch pixels without changing dialogue text
+            if (
+                sc.cover.kind == "dialogue"
+                and _SOURCE_PRIORITY.get(sc.translation_source, 0) >= 2
+                and frame_change < 0.35
+                and age <= 2.8
+                and (sc.mean_luma <= 0.0 or abs(cur_mean - sc.mean_luma) < 45.0)
+            ):
+                alive.append(sc)
+                continue
             if sc.mean_luma > 0.0 and abs(cur_mean - sc.mean_luma) >= self.mean_shift_threshold:
                 continue
             if patch_diff_ratio(sc.patch_sig, cur_sig) < self.diff_threshold:
                 alive.append(sc)
         return alive
 
-    def filter_alive(self, image: Any, now: Optional[float] = None) -> List[StickyCover]:
+    def filter_alive(
+        self,
+        image: Any,
+        now: Optional[float] = None,
+        frame_change: float = 0.0,
+    ) -> List[StickyCover]:
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
-            alive = self._filter_alive_locked(image, ts)
+            alive = self._filter_alive_locked(image, ts, frame_change=frame_change)
             self._items = alive
             return list(alive)
 
@@ -264,6 +285,7 @@ class StickyCoverTracker:
         new_sources: List[str],
         now: Optional[float] = None,
         monitor_size: Tuple[int, int] = (1920, 1080),
+        frame_change: float = 0.0,
     ) -> Tuple[List[OverlayCover], int]:
         """Merge newly OCR'd covers with alive sticky covers.
 
@@ -273,7 +295,7 @@ class StickyCoverTracker:
         """
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
-            alive = self._filter_alive_locked(image, ts)
+            alive = self._filter_alive_locked(image, ts, frame_change=frame_change)
             used_alive_idxs = set()
             merged_items: List[StickyCover] = []
             preserved = 0

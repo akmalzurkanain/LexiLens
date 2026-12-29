@@ -252,6 +252,8 @@ class CompanionRuntime:
         self._last_logged_windows_sig: str = ""
         self._pending_dialogue_text: str = ""
         self._pending_dialogue_since: float = 0.0
+        self._last_shown_dialogue_jp: str = ""
+        self._last_shown_dialogue_en: str = ""
         self._load_hud_settings()
 
         self._kakasi = pykakasi.kakasi()
@@ -373,6 +375,8 @@ class CompanionRuntime:
                 self._last_autowatch_sentences = set()
                 self._pending_dialogue_text = ""
                 self._pending_dialogue_since = 0.0
+                self._last_shown_dialogue_jp = ""
+                self._last_shown_dialogue_en = ""
             return {"region": None, "skip": True, "reason": target["status"]}
 
         self.overlay_hud.set_temporarily_hidden(False)
@@ -740,6 +744,8 @@ class CompanionRuntime:
                         self._last_autowatch_sentences = set()
                         self._pending_dialogue_text = ""
                         self._pending_dialogue_since = 0.0
+                        self._last_shown_dialogue_jp = ""
+                        self._last_shown_dialogue_en = ""
                         _LOG.info(
                             "Auto-Watch cleared stale overlay covers on empty scene transition (grid=%.2f%%).",
                             frame_change * 100.0,
@@ -871,6 +877,8 @@ class CompanionRuntime:
             with self._lock:
                 self._pending_dialogue_text = ""
                 self._pending_dialogue_since = 0.0
+                self._last_shown_dialogue_jp = ""
+                self._last_shown_dialogue_en = ""
 
         raw_covers = build_overlay_covers(
             blocks=cover_blocks,
@@ -901,6 +909,7 @@ class CompanionRuntime:
                 new_covers=raw_covers,
                 new_sources=cover_sources,
                 monitor_size=mon_size,
+                frame_change=frame_change,
             )
             if preserved:
                 with self._lock:
@@ -912,6 +921,15 @@ class CompanionRuntime:
 
         cover_dicts = [c.to_dict() for c in covers]
         self.overlay_hud.update_covers(covers)
+
+        dlg_cov = next((c for c in covers if c.kind == "dialogue"), None)
+        with self._lock:
+            if dlg_cov is not None:
+                self._last_shown_dialogue_jp = re.sub(r"\s+", "", str(dlg_cov.source_jp or ""))
+                self._last_shown_dialogue_en = str(dlg_cov.text or "").strip().lower()
+            elif not dialogue_settling:
+                self._last_shown_dialogue_jp = ""
+                self._last_shown_dialogue_en = ""
 
         if source == "auto_watch" and covers and not dialogue_settling:
             self.menu_recall.remember(image, covers, blocks, primary_idx, primary_analysis)
@@ -979,6 +997,20 @@ class CompanionRuntime:
 
         primary_dlg = max(dlg_blocks, key=lambda b: len(str(b.get("sentence") or "")))
         norm_txt = re.sub(r"\s+", "", str(primary_dlg.get("sentence") or ""))
+        dlg_en = str(primary_dlg.get("display_translation") or primary_dlg.get("sentence_translation") or "").strip().lower()
+        with self._lock:
+            shown_jp = self._last_shown_dialogue_jp
+            shown_en = self._last_shown_dialogue_en
+        already_shown = (
+            (bool(dlg_en) and dlg_en == shown_en)
+            or (len(norm_txt) >= 4 and bool(shown_jp) and (norm_txt in shown_jp or shown_jp.startswith(norm_txt)))
+        )
+        if already_shown:
+            with self._lock:
+                self._pending_dialogue_text = ""
+                self._pending_dialogue_since = 0.0
+            return cover_blocks, False
+
         match_kind = str(primary_dlg.get("match_kind") or "")
         is_complete = (
             (norm_txt.endswith(self._DLG_DONE_PUNCT) or norm_txt.endswith("・・"))
@@ -1138,6 +1170,8 @@ class CompanionRuntime:
             self._last_autowatch_sentences = set()
             self._pending_dialogue_text = ""
             self._pending_dialogue_since = 0.0
+            self._last_shown_dialogue_jp = ""
+            self._last_shown_dialogue_en = ""
         self._save_hud_settings()
         target = self.resolve_window_state()
         self.overlay_hud.set_temporarily_hidden(target["mode"] != "monitor" and not target["active"])
@@ -1170,6 +1204,8 @@ class CompanionRuntime:
                 self._last_autowatch_sentences = set()
                 self._pending_dialogue_text = ""
                 self._pending_dialogue_since = 0.0
+                self._last_shown_dialogue_jp = ""
+                self._last_shown_dialogue_en = ""
             cap_res = self.capture_manager.set_auto_watch(True, interval_sec=interval)
             self._reproject_latest_covers()
             warning = cap_res.get("warning")
@@ -1180,6 +1216,8 @@ class CompanionRuntime:
             with self._lock:
                 self._pending_dialogue_text = ""
                 self._pending_dialogue_since = 0.0
+                self._last_shown_dialogue_jp = ""
+                self._last_shown_dialogue_en = ""
             warning = None
 
         self._save_hud_settings()
@@ -1221,6 +1259,8 @@ class CompanionRuntime:
                 self._last_autowatch_sentences = set()
                 self._pending_dialogue_text = ""
                 self._pending_dialogue_since = 0.0
+                self._last_shown_dialogue_jp = ""
+                self._last_shown_dialogue_en = ""
 
         target_mon_idx = data.get("monitor_index")
         mon = self._get_target_monitor(int(target_mon_idx) if target_mon_idx is not None else None)

@@ -157,6 +157,8 @@ def estimate_cover_box(
         min_w = int(mon_w * 0.42)
         target_w = max(w, min_w, min(max_w, desired_text_w))
         cx = x + w / 2.0
+        if align == "center" and 0.38 <= (cx / max(1, mon_w)) <= 0.62:
+            cx = mon_w / 2.0
         nx = max(8, min(mon_w - target_w - 8, int(round(cx - target_w / 2.0))))
         nw = min(target_w, mon_w - nx - 8)
     else:

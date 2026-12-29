@@ -2287,6 +2287,186 @@ def test_diagnostics_summary_and_zip_bundle_fastapi_and_starlette_parity(
     assert star_client.post("/api/logs/open-folder").status_code == 200
 
 
+def test_dialogue_settle_keeps_active_cover_on_partial_reread_and_garbled_frame(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "steady_dlg.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (source TEXT PRIMARY KEY, translation TEXT NOT NULL, type TEXT, notes TEXT);
+            """
+        )
+        conn.execute(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "諸君ひとつ頼みがあるもうすこし手を貸してもらえないだろうか",
+                "諸君、ひとつ頼みがある。もうすこし手を貸してもらえないだろうか。",
+                "ザンク",
+                "dialogue",
+                0,
+                "Friends, I have a favor to ask. Could you lend me a hand a little longer?",
+                "human",
+                "batch",
+            ),
+        )
+        conn.commit()
+
+    hud_client.post(
+        "/api/hud/db/upload",
+        files={"file": ("azur-promilia.en.steady.sqlite", db_path.read_bytes(), "application/octet-stream")},
+    )
+    monkeypatch.setattr(main.runtime, "hud_game_preset", "azur-promilia")
+    monkeypatch.setattr(main.runtime, "wait_for_dialogue_settle", True)
+    monkeypatch.setattr(main.runtime, "overlay_db_only", True)
+
+    w, h = 64, 36
+    img_base = SimpleRGBImage((w, h), bytes([60, 60, 60] * (w * h)))
+    # Simulate animated 3D character changing pixels behind translucent dialogue (within luma grace)
+    buf_anim = bytearray([68, 68, 68] * (w * h))
+    for r in range(24, 36):
+        for c in range(10, 54):
+            off = (r * w + c) * 3
+            if (r + c) % 2 == 0:
+                buf_anim[off : off + 3] = b"\x80\x80\x80"
+            else:
+                buf_anim[off : off + 3] = b"\x18\x18\x18"
+    img_anim = SimpleRGBImage((w, h), bytes(buf_anim))
+
+    ocr_state: Dict[str, Any] = {
+        "regions": [
+            {
+                "id": 0,
+                "text": "諸君、ひとつ頼みがある。もうすこし手を貸してもらえないだろうか。",
+                "box": [400, 900, 1100, 44],
+                "norm_box": {"x": 400 / 1920, "y": 900 / 1080, "w": 1100 / 1920, "h": 44 / 1080},
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {
+            "language": "ja",
+            "text": "",
+            "regions": ocr_state["regions"],
+            "region_count": len(ocr_state["regions"]),
+            "engine": "mock",
+            "processing_ms": 1.0,
+            "warning": None,
+        },
+    )
+
+    # Frame 1: full dialogue shown immediately
+    monkeypatch.setattr(main.runtime.capture_manager, "get_last_change_ratio", lambda: 0.42)
+    r1 = main.runtime.process_image_pipeline(image=img_base, source="auto_watch")
+    assert len(r1["overlay_covers"]) == 1
+    assert r1["overlay_covers"][0]["text"].startswith("Friends, I have a favor")
+
+    # Frame 2: partial Line 1 prefix re-read MUST NOT wipe the already-displayed cover
+    ocr_state["regions"] = [
+        {
+            "id": 0,
+            "text": "諸君、ひとつ頼みがある。",
+            "box": [560, 900, 460, 40],
+            "norm_box": {"x": 560 / 1920, "y": 900 / 1080, "w": 460 / 1920, "h": 40 / 1080},
+        }
+    ]
+    monkeypatch.setattr(main.runtime.capture_manager, "get_last_change_ratio", lambda: 0.16)
+    r2 = main.runtime.process_image_pipeline(image=img_anim, source="auto_watch")
+    assert len(r2["overlay_covers"]) == 1
+    assert r2["overlay_covers"][0]["text"].startswith("Friends, I have a favor")
+
+    # Frame 3: single garbled OCR frame (no DB match, animated bg behind dialogue) keeps cover alive
+    ocr_state["regions"] = [
+        {
+            "id": 0,
+            "text": "貸1ひ一",
+            "box": [800, 900, 120, 32],
+            "norm_box": {"x": 800 / 1920, "y": 900 / 1080, "w": 120 / 1920, "h": 32 / 1080},
+        }
+    ]
+    monkeypatch.setattr(main.runtime.capture_manager, "get_last_change_ratio", lambda: 0.22)
+    r3 = main.runtime.process_image_pipeline(image=img_anim, source="auto_watch")
+    assert len(r3["overlay_covers"]) == 1
+    assert r3["overlay_covers"][0]["text"].startswith("Friends, I have a favor")
+
+    # Frame 4: real scene cut (frame_change >= 0.35, 0 regions) clears immediately
+    ocr_state["regions"] = []
+    monkeypatch.setattr(main.runtime.capture_manager, "get_last_change_ratio", lambda: 0.55)
+    main.runtime.process_image_pipeline(image=img_base, source="auto_watch")
+    assert main.runtime.overlay_hud.get_status()["cover_count"] == 0
+
+
+def test_centered_dialogue_snaps_dead_center_and_quick_report_reads_db_keys() -> None:
+    from logger_utils import build_diagnostics_summary
+    from overlay_hud import build_overlay_covers
+
+    mon = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    c1 = build_overlay_covers(
+        [
+            {
+                "sentence": "テスト",
+                "display_translation": "Friends, I have a favor to ask.",
+                "kind": "dialogue",
+                "align": "center",
+                "box": [540, 900, 800, 44],
+                "norm_box": {"x": 540 / 1920, "y": 900 / 1080, "w": 800 / 1920, "h": 44 / 1080},
+            }
+        ],
+        None,
+        mon,
+    )[0]
+    c2 = build_overlay_covers(
+        [
+            {
+                "sentence": "テスト",
+                "display_translation": "Friends, I have a favor to ask.",
+                "kind": "dialogue",
+                "align": "center",
+                "box": [570, 900, 800, 44],
+                "norm_box": {"x": 570 / 1920, "y": 900 / 1080, "w": 800 / 1920, "h": 44 / 1080},
+            }
+        ],
+        None,
+        mon,
+    )[0]
+    # Both jittered OCR boxes snap to exact dead-center of 1920px monitor
+    assert c1.x == c2.x
+    assert c1.x == (1920 - c1.w) // 2
+
+    report = build_diagnostics_summary(
+        {
+            "version": "1.3.5",
+            "hud": {
+                "translation_db": {
+                    "active_db": "azur-promilia.en.2026.12.21.1.sqlite",
+                    "line_count": 78050,
+                    "name_count": 18402,
+                    "learned_ocr_count": 5000,
+                    "user_override_count": 3,
+                }
+            },
+        }
+    )
+    assert "azur-promilia.en.2026.12.21.1.sqlite" in report
+    assert "5000 OCR fixes" in report
+
+
+
 
 
 
