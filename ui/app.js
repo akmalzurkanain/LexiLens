@@ -509,6 +509,7 @@ function applyHudStatus(hud) {
   if ($("hudShowSpeakerCheck")) $("hudShowSpeakerCheck").checked = ov.show_speaker !== false;
   if ($("hudShowHudCoversCheck")) $("hudShowHudCoversCheck").checked = ov.show_hud_covers !== false;
   if ($("hudDbOnlyCheck")) $("hudDbOnlyCheck").checked = hud.overlay_db_only !== false;
+  if ($("hudWaitDialogueCheck")) $("hudWaitDialogueCheck").checked = hud.wait_for_dialogue_settle !== false;
   if ($("pauseOnUnfocusedCheck") && typeof hud.pause_on_unfocused === "boolean") {
     $("pauseOnUnfocusedCheck").checked = hud.pause_on_unfocused;
   }
@@ -1620,11 +1621,50 @@ function bindEvents() {
       `${$("installLogContent").textContent}\n`;
     try {
       await navigator.clipboard.writeText(text);
-      showToast("Copied logs to clipboard");
+      showToast("Copied raw logs to clipboard");
     } catch (_) {
       showToast("Could not access clipboard");
     }
   });
+
+  if ($("copyQuickReportBtn")) {
+    $("copyQuickReportBtn").addEventListener("click", async () => {
+      const btn = $("copyQuickReportBtn");
+      btn.disabled = true;
+      try {
+        const data = await apiJson("/api/logs/summary");
+        await navigator.clipboard.writeText(data.summary || "");
+        showToast("Copied Quick Report — paste (Ctrl+V) straight into chat!");
+      } catch (err) {
+        showToast(`Quick report failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if ($("exportLogsZipBtn")) {
+    $("exportLogsZipBtn").addEventListener("click", () => {
+      const link = document.createElement("a");
+      link.href = `/api/logs/bundle?t=${Date.now()}`;
+      link.download = "lexilens-diagnostics.zip";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      showToast("Downloading compact diagnostics .zip...");
+    });
+  }
+
+  if ($("openLogsFolderBtn")) {
+    $("openLogsFolderBtn").addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/logs/open-folder", { method: "POST" });
+        showToast(res.message || (res.opened ? "Opened logs folder" : "Logs folder path copied"));
+      } catch (err) {
+        showToast(`Could not open folder: ${err.message}`);
+      }
+    });
+  }
 
   // HUD Overlay & Translation Database modal
   if ($("hudOverlayBtn")) {
@@ -2279,6 +2319,7 @@ function bindEvents() {
             show_speaker: $("hudShowSpeakerCheck").checked,
             show_hud_covers: $("hudShowHudCoversCheck").checked,
             overlay_db_only: $("hudDbOnlyCheck") ? $("hudDbOnlyCheck").checked : true,
+            wait_for_dialogue_settle: $("hudWaitDialogueCheck") ? $("hudWaitDialogueCheck").checked : true,
           }),
         });
         applyHudStatus(res);

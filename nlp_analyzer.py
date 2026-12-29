@@ -731,15 +731,24 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
                     break
 
             if matched is not None:
-                pos1 = self._classify_fallback_pos(matched)
-                words.append(
-                    _FallbackWord(
-                        surface=matched,
-                        feature=_FallbackFeature(pos1=pos1, lemma=matched, kana=matched),
+                # Don't split a single kanji off a real multi-kanji compound (e.g. 真紅)
+                if len(matched) == 1 and _is_kanji(matched) and i + 1 < n and _is_kanji(text[i + 1]):
+                    kj = i
+                    while kj < n and _is_kanji(text[kj]):
+                        kj += 1
+                    compound_kana = self._lookup_jamdict_kana(text[i:kj])
+                    if compound_kana:
+                        matched = None
+                if matched is not None:
+                    pos1 = self._classify_fallback_pos(matched)
+                    words.append(
+                        _FallbackWord(
+                            surface=matched,
+                            feature=_FallbackFeature(pos1=pos1, lemma=matched, kana=matched),
+                        )
                     )
-                )
-                i += len(matched)
-                continue
+                    i += len(matched)
+                    continue
 
             # Group contiguous Katakana
             if _is_katakana(ch):
@@ -751,13 +760,25 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
                 i = j
                 continue
 
-            # Group contiguous Kanji (plus optional trailing verb/adj inflection)
+            # Group contiguous Kanji + resolve okurigana/inflections & compounds via jamdict
             if _is_kanji(ch):
                 j = i
                 while j < n and _is_kanji(text[j]):
                     j += 1
+                resolved = self._resolve_kanji_inflection(text, i, j)
+                if resolved is not None:
+                    surf, lem, kana_read, pos1 = resolved
+                    words.append(
+                        _FallbackWord(
+                            surface=surf,
+                            feature=_FallbackFeature(pos1=pos1, lemma=lem, kana=kana_read),
+                        )
+                    )
+                    i += len(surf)
+                    continue
                 tok = text[i:j]
-                words.append(_FallbackWord(surface=tok, feature=_FallbackFeature(pos1="名詞", lemma=tok, kana=tok)))
+                kana_tok = self._lookup_jamdict_kana(tok) or tok
+                words.append(_FallbackWord(surface=tok, feature=_FallbackFeature(pos1="名詞", lemma=tok, kana=kana_tok)))
                 i = j
                 continue
 
@@ -778,6 +799,101 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
             i += 1
 
         return words
+
+    _DEINFLECT_RULES: Tuple[Tuple[str, Tuple[Tuple[str, int, str, str], ...]], ...] = (
+        ("じられた", (("じる", 2, "じられた", "動詞"),)),
+        ("じられて", (("じる", 2, "じられて", "動詞"),)),
+        ("しられた", (("じる", 2, "しられた", "動詞"),)),
+        ("しられて", (("じる", 2, "しられて", "動詞"),)),
+        ("られた", (("る", 1, "られた", "動詞"),)),
+        ("られて", (("る", 1, "られて", "動詞"),)),
+        ("られる", (("る", 1, "られる", "動詞"),)),
+        ("かった", (("い", 1, "かった", "形容詞"),)),
+        ("くない", (("い", 1, "くない", "形容詞"),)),
+        ("くて", (("い", 1, "くて", "形容詞"),)),
+        ("えない", (("える", 2, "えない", "動詞"),)),
+        ("えた", (("える", 2, "えた", "動詞"),)),
+        ("えて", (("える", 2, "えて", "動詞"),)),
+        ("いた", (("く", 1, "いた", "動詞"), ("ぐ", 1, "いた", "動詞"))),
+        ("いて", (("く", 1, "いて", "動詞"), ("ぐ", 1, "いて", "動詞"))),
+        ("んだ", (("む", 1, "んだ", "動詞"), ("ぶ", 1, "んだ", "動詞"), ("ぬ", 1, "んだ", "動詞"))),
+        ("んで", (("む", 1, "んで", "動詞"), ("ぶ", 1, "んで", "動詞"), ("ぬ", 1, "んで", "動詞"))),
+        ("んた", (("む", 1, "んた", "動詞"), ("ぶ", 1, "んた", "動詞"))),
+        ("った", (("る", 1, "った", "動詞"), ("う", 1, "った", "動詞"), ("つ", 1, "った", "動詞"))),
+        ("って", (("る", 1, "って", "動詞"), ("う", 1, "って", "動詞"), ("つ", 1, "って", "動詞"))),
+        ("した", (("す", 1, "した", "動詞"),)),
+        ("して", (("す", 1, "して", "動詞"),)),
+    )
+
+    @staticmethod
+    def _kata_to_hira(text: str) -> str:
+        return "".join(
+            chr(ord(c) - 0x60) if "\u30A1" <= c <= "\u30F6" else c
+            for c in (text or "")
+        )
+
+    @lru_cache(maxsize=4096)
+    def _lookup_jamdict_kana(self, word: str) -> Optional[str]:
+        if self._jamdict is None or not word:
+            return None
+        try:
+            result = self._jamdict.lookup(word)
+            if result and getattr(result, "entries", None):
+                for entry in result.entries:
+                    kforms = getattr(entry, "kana_forms", None) or []
+                    if kforms:
+                        raw_k = str(kforms[0]).strip()
+                        if raw_k:
+                            return self._kata_to_hira(raw_k)
+        except Exception:
+            return None
+        return None
+
+    def _resolve_kanji_inflection(
+        self,
+        text: str,
+        start: int,
+        k_end: int,
+    ) -> Optional[Tuple[str, str, str, str]]:
+        """Resolve kanji+okurigana direct dictionary hits or common verb/adj inflections via jamdict."""
+        if self._jamdict is None:
+            return None
+        stem = text[start:k_end]
+        max_ext = min(len(text), k_end + 4)
+        ext_end = k_end
+        while ext_end < max_ext and "\u3040" <= text[ext_end] <= "\u309F":
+            ext_end += 1
+        okuri = text[k_end:ext_end]
+        if not okuri:
+            return None
+
+        # 1. Longest direct dictionary match (e.g. 細い -> ほそい, 燃える -> もえる)
+        for length in range(len(okuri), 0, -1):
+            cand = stem + okuri[:length]
+            if length == 1 and okuri[0] in {"は", "が", "を", "に", "で", "と", "の", "へ", "も", "や"}:
+                continue
+            kana = self._lookup_jamdict_kana(cand)
+            if kana and kana.endswith(okuri[:length]):
+                if cand.endswith("る") and length >= 1 and self._lookup_jamdict_kana(cand):
+                    pos1 = "動詞"
+                elif cand.endswith("い") and length == 1:
+                    pos1 = "形容詞"
+                else:
+                    pos1 = self._classify_fallback_pos(cand)
+                return (cand, cand, kana, pos1)
+
+        # 2. De-inflection rules (e.g. 生えた -> 生える -> はえた, 気付いた -> 気付く -> きづいた)
+        for suffix, rules in self._DEINFLECT_RULES:
+            if not okuri.startswith(suffix):
+                continue
+            for dict_end, strip_len, repl_okuri, pos1 in rules:
+                lemma = stem + dict_end
+                dict_kana = self._lookup_jamdict_kana(lemma)
+                if dict_kana and len(dict_kana) > strip_len and dict_kana.endswith(dict_end):
+                    reading = dict_kana[:-strip_len] + repl_okuri
+                    return (stem + suffix, lemma, reading, pos1)
+
+        return None
 
     @staticmethod
     def _init_jamdict() -> Any:

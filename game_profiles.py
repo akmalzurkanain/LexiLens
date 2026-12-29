@@ -287,7 +287,7 @@ def filter_and_group_regions(
         cy = snb["y"] + snb["h"] / 2.0
         text = str(reg.get("text") or "").strip()
 
-        has_sentence_punct = any(p in text for p in ("。", "！", "？", "…", "!", "?"))
+        has_sentence_punct = any(p in text for p in ("。", "！", "？", "…", "!", "?", "・・"))
         has_internal_comma = "、" in text.strip("、.,・ ")
         has_dlg_punct = has_sentence_punct or has_internal_comma
 
@@ -465,6 +465,28 @@ def filter_and_group_regions(
 
     hud_items = _merge_wrapped_quest_lines(hud_items, preset_id=preset_id)
     hud_items = _merge_wrapped_hud_paragraphs(hud_items, preset_id=preset_id)
+
+    has_dialogue = any(r.get("kind") == "dialogue" for r in result)
+    if not has_dialogue:
+        for item in hud_items:
+            if item.get("kind") != "hud":
+                continue
+            nb = item.get("norm_box")
+            if not isinstance(nb, dict):
+                continue
+            txt = str(item.get("text") or "").strip()
+            if _is_ui_action_word(txt) or len(txt) < 18:
+                continue
+            w = float(nb.get("w", 0.0))
+            h = float(nb.get("h", 0.0))
+            cx = float(nb.get("x", 0.0)) + w / 2.0
+            cy = float(nb.get("y", 0.0)) + h / 2.0
+            if 0.28 <= cx <= 0.72 and 0.25 <= cy <= 0.76 and (w >= 0.26 or h >= 0.08):
+                item["kind"] = "dialogue"
+                item["align"] = "center"
+                item["zone"] = "Narration"
+                break
+
     for item in hud_items:
         item["id"] = len(result)
         result.append(item)
@@ -589,7 +611,7 @@ def _merge_wrapped_hud_paragraphs(
         y = float(nb.get("y", 0.0))
         if x >= 0.72:
             continue
-        if x <= 0.32 and 0.15 <= y <= 0.58:
+        if x <= 0.32 and float(nb.get("w", 0.0)) < 0.28 and 0.15 <= y <= 0.58:
             continue
         eligible_idxs.append(idx)
 

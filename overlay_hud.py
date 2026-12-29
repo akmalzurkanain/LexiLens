@@ -104,7 +104,7 @@ class OverlayCover:
 
 import re
 
-_TRAILING_KEYBIND_RE = re.compile(r"\s+\[[A-Za-z][A-Za-z0-9 _/+.-]{1,28}\]\s*$")
+_TRAILING_KEYBIND_RE = re.compile(r"\s+\[[A-Za-z][A-Za-z0-9 _/+.:-]{1,48}\]\s*$")
 _KEYBIND_REQUIRED_TAIL_RE = re.compile(
     r"(?:\b(?:press|hold|tap|use|with|or|and)|[+/:])\s*$",
     re.I,
@@ -114,7 +114,7 @@ _KEYBIND_REQUIRED_TAIL_RE = re.compile(
 def clean_hud_keybind_label(text: str, kind: str = "hud") -> str:
     """Strip redundant trailing engine action tags (e.g. ``[Hide Show Pet]``) on compact HUD labels."""
     raw = str(text or "")
-    if kind != "hud" or len(raw) > 56:
+    if kind != "hud" or len(raw) > 72:
         return raw
     m = _TRAILING_KEYBIND_RE.search(raw)
     if not m:

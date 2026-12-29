@@ -154,7 +154,7 @@ def main() -> None:
     try:
         from app_updater import APP_VERSION
     except Exception:
-        APP_VERSION = "1.3.3"
+        APP_VERSION = "1.3.4"
 
     launch_url = f"{app_url}/?v={APP_VERSION}"
 

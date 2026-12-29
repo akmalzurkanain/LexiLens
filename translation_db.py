@@ -275,16 +275,15 @@ def fill_template(
     templated: Templated,
     player_fallback: str = "you",
 ) -> str:
-    """Fill ``{n}`` and ``{player}`` placeholders in a matched translation string."""
+    """Fill ``{n}``, ``{s}``, and ``{player}`` placeholders in a matched translation string."""
     if not translation:
         return ""
     out = translation
     if "{player}" in out:
         out = out.replace("{player}", templated.player or player_fallback)
-    for val in templated.values:
-        if "{n}" not in out:
-            break
-        out = out.replace("{n}", val, 1)
+    if templated.values and ("{n}" in out or "{s}" in out):
+        vals = iter(templated.values)
+        out = re.sub(r"\{[ns]\}", lambda m: next(vals, m.group(0)), out)
     return out
 
 

@@ -2064,6 +2064,230 @@ def test_smart_autodetect_skips_browsers_and_non_game_apps_on_title_match() -> N
     assert match_preset_window([*non_game_windows, game], preset) == game
 
 
+def test_sticky_cover_replaces_stale_db_line_when_new_db_text_differs() -> None:
+    from overlay_hud import OverlayCover
+    from overlay_stability import StickyCoverTracker
+
+    # Pure black narration background where pixel brightness barely changes between cards
+    w, h = 64, 36
+    img_black = SimpleRGBImage((w, h), bytes([6, 6, 6] * (w * h)))
+
+    tracker = StickyCoverTracker(diff_threshold=0.22, max_age_sec=45.0)
+    card1 = OverlayCover(
+        x=480, y=500, w=960, h=64, text="The chief sat right down.", source_jp="村長はそのまま地面に座り",
+        kind="dialogue", align="center", norm_x=0.25, norm_y=0.46, norm_w=0.5, norm_h=0.06,
+    )
+    card2 = OverlayCover(
+        x=480, y=500, w=960, h=96, text="As each page of the adventure log was turned...", source_jp="冒険記録を1枚、また1枚とめくるたびに",
+        kind="dialogue", align="center", norm_x=0.25, norm_y=0.46, norm_w=0.5, norm_h=0.09,
+    )
+    gloss_card = OverlayCover(
+        x=480, y=500, w=960, h=64, text="adventure rough gloss", source_jp="冒険記録",
+        kind="dialogue", align="center", norm_x=0.25, norm_y=0.46, norm_w=0.5, norm_h=0.06,
+    )
+
+    m1, k1 = tracker.merge_with_new(img_black, [card1], ["db"], now=10.0)
+    assert k1 == 0 and m1[0].text == "The chief sat right down."
+
+    # Same DB text on unchanged black bg -> stays sticky (no jitter)
+    m_same, k_same = tracker.merge_with_new(img_black, [card1], ["db"], now=11.0)
+    assert k_same == 1 and m_same[0].text == "The chief sat right down."
+
+    # Lower-priority gloss cannot downgrade verified DB cover
+    m_gloss, k_gloss = tracker.merge_with_new(img_black, [gloss_card], ["gloss"], now=12.0)
+    assert k_gloss == 1 and m_gloss[0].text == "The chief sat right down."
+
+    # New verified DB text replacing old card on black bg -> MUST replace immediately
+    m2, k2 = tracker.merge_with_new(img_black, [card2], ["db"], now=13.0)
+    assert k2 == 0 and m2[0].text == "As each page of the adventure log was turned..."
+
+
+def test_centered_black_screen_narration_merges_and_fills_s_placeholders_and_long_keybinds() -> None:
+    from game_profiles import filter_and_group_regions
+    from overlay_hud import build_overlay_covers, clean_hud_keybind_label
+    from translation_db import fill_template, templatize
+
+    # 1. Centered 6-line narration merges cleanly & promotes to wide centered dialogue box
+    regions = [
+        {"id": 0, "text": "冒険記録を1枚、また1枚とめくるたびに、", "box": [630, 475, 860, 42], "norm_box": {"x": 630/1920, "y": 475/1080, "w": 860/1920, "h": 42/1080}},
+        {"id": 1, "text": "細い糸で不思議な品が綴しられているのに気付いた——", "box": [500, 527, 1120, 42], "norm_box": {"x": 500/1920, "y": 527/1080, "w": 1120/1920, "h": 42/1080}},
+        {"id": 2, "text": "オレンジ色の琥珀に封しられた胚胎、", "box": [690, 579, 740, 42], "norm_box": {"x": 690/1920, "y": 579/1080, "w": 740/1920, "h": 42/1080}},
+        {"id": 3, "text": "燃えるような美しい眼球、", "box": [800, 631, 520, 42], "norm_box": {"x": 800/1920, "y": 631/1080, "w": 520/1920, "h": 42/1080}},
+        {"id": 4, "text": "歪んた五体が生えた真紅のタマゴ、", "box": [710, 683, 700, 42], "norm_box": {"x": 710/1920, "y": 683/1080, "w": 700/1920, "h": 42/1080}},
+        {"id": 5, "text": "ささやくような金色の指輪・・", "box": [740, 735, 640, 42], "norm_box": {"x": 740/1920, "y": 735/1080, "w": 640/1920, "h": 42/1080}},
+    ]
+    grouped = filter_and_group_regions(regions, preset_id="azur-promilia", scan_mode="all")
+    assert len(grouped) == 1
+    assert grouped[0]["kind"] == "dialogue"
+    assert grouped[0]["align"] == "center"
+    assert "冒険記録" in grouped[0]["text"] and "金色の指輪・・" in grouped[0]["text"]
+
+    mon = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    covers = build_overlay_covers(
+        [{**grouped[0], "sentence": grouped[0]["text"], "display_translation": "As each page of the adventure log was turned, you noticed curious objects bound to it with fine thread..."}],
+        None,
+        mon,
+    )
+    assert len(covers) == 1
+    assert covers[0].w >= 800
+
+    # 2. {s} placeholders filled cleanly from extracted values
+    assert fill_template("Order limit: {s}/{s}", templatize("注文上限: 3/5")) == "Order limit: 3/5"
+    assert fill_template("Not dispatched: {s}", templatize("未派遣: 2")) == "Not dispatched: 2"
+
+    # 3. Long internal keybind tags (>28 chars inside brackets) stripped cleanly
+    assert clean_hud_keybind_label("Quick Wheel [Input Open Quick Wheel Action]", kind="hud") == "Quick Wheel"
+    assert clean_hud_keybind_label("Rotate [Page Player Preview Rotate]", kind="hud") == "Rotate"
+    assert clean_hud_keybind_label("Press [Evade]", kind="hud") == "Press [Evade]"
+
+
+def test_wait_for_dialogue_fade_in_settles_growing_line(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "settle.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (source TEXT PRIMARY KEY, translation TEXT NOT NULL, type TEXT, notes TEXT);
+            """
+        )
+        conn.execute(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("こんにちは世界！", "こんにちは世界！", None, "dialogue", 0, "Hello world!", "human", "batch"),
+        )
+        conn.commit()
+
+    hud_client.post(
+        "/api/hud/db/upload",
+        files={"file": ("azur-promilia.en.settle.sqlite", db_path.read_bytes(), "application/octet-stream")},
+    )
+    monkeypatch.setattr(main.runtime, "hud_game_preset", "azur-promilia")
+    monkeypatch.setattr(main.runtime, "wait_for_dialogue_settle", True)
+    monkeypatch.setattr(main.runtime, "overlay_db_only", False)
+
+    fake_img = SimpleRGBImage((64, 36), bytes([30, 30, 30] * (64 * 36)))
+    ocr_state = {"text": "この冒険記録と記念品は"}
+
+    def _mock_extract(_img: Any) -> Dict[str, Any]:
+        return {
+            "language": "ja",
+            "text": ocr_state["text"],
+            "regions": [
+                {
+                    "id": 0,
+                    "text": ocr_state["text"],
+                    "box": [400, 900, 900, 40],
+                    "norm_box": {"x": 400 / 1920, "y": 900 / 1080, "w": 900 / 1920, "h": 40 / 1080},
+                }
+            ],
+            "region_count": 1,
+            "engine": "mock",
+            "processing_ms": 1.0,
+            "warning": None,
+        }
+
+    monkeypatch.setattr(main.runtime.ocr_engine, "extract_regions", _mock_extract)
+
+    # Tick 1: incomplete growing line -> held (no dialogue cover yet)
+    r1 = main.runtime.process_image_pipeline(image=fake_img, source="auto_watch")
+    assert all(c["kind"] != "dialogue" for c in r1["overlay_covers"])
+
+    # Tick 2: still growing without ending punctuation -> still held
+    ocr_state["text"] = "この冒険記録と記念品はわしの大切なもので"
+    r2 = main.runtime.process_image_pipeline(image=fake_img, source="auto_watch")
+    assert all(c["kind"] != "dialogue" for c in r2["overlay_covers"])
+
+    # Tick 3: identical text on consecutive read (stopped growing) -> shown now!
+    r3 = main.runtime.process_image_pipeline(image=fake_img, source="auto_watch")
+    assert any(c["kind"] == "dialogue" for c in r3["overlay_covers"])
+
+    # Complete line with terminal punctuation & exact DB hit -> shown immediately on tick 1
+    ocr_state["text"] = "こんにちは世界！"
+    r4 = main.runtime.process_image_pipeline(image=fake_img, source="auto_watch")
+    dlg4 = [c for c in r4["overlay_covers"] if c["kind"] == "dialogue"]
+    assert len(dlg4) == 1 and dlg4[0]["text"] == "Hello world!"
+
+
+def test_pure_python_furigana_resolves_okurigana_and_compounds(tmp_path: Path) -> None:
+    from glossary_manager import GlossaryManager
+    from nlp_analyzer import JapaneseNLPAnalyzer
+
+    gm = GlossaryManager(tmp_path / "gloss")
+    nlp = JapaneseNLPAnalyzer(gm)
+    if nlp._jamdict is None:
+        pytest.skip("jamdict DB unavailable")
+    # Force pure-Python Windows Smart App Control tokenization path
+    nlp._tagger = None
+
+    expected = {
+        "細い": "ほそい",
+        "燃える": "もえる",
+        "生えた": "はえた",
+        "気付いた": "きづいた",
+        "真紅": "しんく",
+        "歪んだ": "ゆがんだ",
+    }
+    for word, want_hira in expected.items():
+        res = nlp.analyze_sentence(word, profile_name="general", reveal_all=True)
+        assert res["sentence_hiragana"] == want_hira, f"{word}: got {res['sentence_hiragana']!r}, expected {want_hira!r}"
+
+
+def test_diagnostics_summary_and_zip_bundle_fastapi_and_starlette_parity(
+    hud_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    import zipfile as _zf
+    import io as _io
+
+    # Verify UI controls are present
+    home = hud_client.get("/")
+    assert home.status_code == 200
+    for elem_id in (
+        'id="copyQuickReportBtn"',
+        'id="exportLogsZipBtn"',
+        'id="openLogsFolderBtn"',
+        'id="hudWaitDialogueCheck"',
+    ):
+        assert elem_id in home.text
+
+    # FastAPI endpoints
+    sum_res = hud_client.get("/api/logs/summary")
+    assert sum_res.status_code == 200
+    assert "LexiLens Diagnostics Report" in sum_res.json()["summary"]
+
+    zip_res = hud_client.get("/api/logs/bundle")
+    assert zip_res.status_code == 200
+    assert zip_res.headers.get("content-type") == "application/zip"
+    with _zf.ZipFile(_io.BytesIO(zip_res.content), "r") as zf:
+        assert "summary.txt" in zf.namelist()
+
+    open_res = hud_client.post("/api/logs/open-folder")
+    assert open_res.status_code == 200
+    assert "opened" in open_res.json()
+
+    # Starlette fallback parity
+    star_client = TestClient(main._create_starlette_app())
+    assert star_client.get("/api/logs/summary").status_code == 200
+    star_zip = star_client.get("/api/logs/bundle")
+    assert star_zip.status_code == 200
+    assert star_zip.headers.get("content-type") == "application/zip"
+    assert star_client.post("/api/logs/open-folder").status_code == 200
+
+
+
 
 
 

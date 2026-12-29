@@ -65,7 +65,14 @@ from game_profiles import (
     list_presets_summary,
 )
 from glossary_manager import GlossaryManager
-from logger_utils import get_logger, read_logs
+from logger_utils import (
+    LOGS_DIR,
+    build_diagnostics_summary,
+    build_diagnostics_zip,
+    get_logger,
+    open_logs_folder,
+    read_logs,
+)
 from nlp_analyzer import (
     DEFAULT_LANGUAGE,
     SUPPORTED_LANGUAGES,
@@ -234,6 +241,7 @@ class CompanionRuntime:
         self.selected_window_process: str = ""
         self.pause_on_unfocused: bool = True
         self.overlay_db_only: bool = True
+        self.wait_for_dialogue_settle: bool = True
         self.sticky_tracker = StickyCoverTracker()
         self.menu_recall = MenuRecallCache(storage_path=BASE_DIR / "data" / "menu_recall_cache.json")
         self.word_progress = WordProgressTracker(BASE_DIR / "data" / "learning_progress.json")
@@ -242,6 +250,8 @@ class CompanionRuntime:
         self.current_screen_lines: List[Dict[str, Any]] = []
         self.recent_live_lines: List[Dict[str, Any]] = []
         self._last_logged_windows_sig: str = ""
+        self._pending_dialogue_text: str = ""
+        self._pending_dialogue_since: float = 0.0
         self._load_hud_settings()
 
         self._kakasi = pykakasi.kakasi()
@@ -276,6 +286,7 @@ class CompanionRuntime:
             self.selected_window_process = str(data.get("selected_window_process") or "")
             self.pause_on_unfocused = bool(data.get("pause_on_unfocused", True))
             self.overlay_db_only = bool(data.get("overlay_db_only", True))
+            self.wait_for_dialogue_settle = bool(data.get("wait_for_dialogue_settle", True))
             self.overlay_hud.configure(
                 style=data.get("overlay_style"),
                 placement=data.get("placement"),
@@ -301,6 +312,7 @@ class CompanionRuntime:
                 "selected_window_process": self.selected_window_process,
                 "pause_on_unfocused": self.pause_on_unfocused,
                 "overlay_db_only": self.overlay_db_only,
+                "wait_for_dialogue_settle": self.wait_for_dialogue_settle,
                 "overlay_style": ov["style"],
                 "placement": ov["placement"],
                 "opacity": ov["opacity"],
@@ -359,6 +371,8 @@ class CompanionRuntime:
             with self._lock:
                 self._last_autowatch_signature = ""
                 self._last_autowatch_sentences = set()
+                self._pending_dialogue_text = ""
+                self._pending_dialogue_since = 0.0
             return {"region": None, "skip": True, "reason": target["status"]}
 
         self.overlay_hud.set_temporarily_hidden(False)
@@ -724,6 +738,8 @@ class CompanionRuntime:
                         self.overlay_hud.update_covers([])
                         self._last_autowatch_signature = ""
                         self._last_autowatch_sentences = set()
+                        self._pending_dialogue_text = ""
+                        self._pending_dialogue_since = 0.0
                         _LOG.info(
                             "Auto-Watch cleared stale overlay covers on empty scene transition (grid=%.2f%%).",
                             frame_change * 100.0,
@@ -848,6 +864,14 @@ class CompanionRuntime:
                     continue
             cover_blocks.append(blk)
 
+        dialogue_settling = False
+        if source == "auto_watch" and self.wait_for_dialogue_settle:
+            cover_blocks, dialogue_settling = self._apply_dialogue_settle(cover_blocks, time.monotonic())
+        elif source != "auto_watch":
+            with self._lock:
+                self._pending_dialogue_text = ""
+                self._pending_dialogue_since = 0.0
+
         raw_covers = build_overlay_covers(
             blocks=cover_blocks,
             capture_region=cap_dict,
@@ -889,7 +913,7 @@ class CompanionRuntime:
         cover_dicts = [c.to_dict() for c in covers]
         self.overlay_hud.update_covers(covers)
 
-        if source == "auto_watch" and covers:
+        if source == "auto_watch" and covers and not dialogue_settling:
             self.menu_recall.remember(image, covers, blocks, primary_idx, primary_analysis)
 
         if covers:
@@ -932,11 +956,60 @@ class CompanionRuntime:
         with self._lock:
             self.latest_capture = payload
             self._last_capture_region = capture_region
-            if sig:
+            if sig and not dialogue_settling:
                 self._last_autowatch_signature = sig
                 self._last_autowatch_sentences = sentence_set
         self.schedule_broadcast({"type": "capture_update", "payload": payload})
         return payload
+
+    _DLG_DONE_PUNCT = ("。", "！", "？", "!", "?", "…", "‥", "」", "』", ")", "）")
+
+    def _apply_dialogue_settle(
+        self,
+        cover_blocks: List[Dict[str, Any]],
+        now: float,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """Hold incomplete fading/typing dialogue lines until punctuation arrives, text stabilizes, or timeout."""
+        dlg_blocks = [b for b in cover_blocks if b.get("kind") == "dialogue"]
+        if not dlg_blocks:
+            with self._lock:
+                self._pending_dialogue_text = ""
+                self._pending_dialogue_since = 0.0
+            return cover_blocks, False
+
+        primary_dlg = max(dlg_blocks, key=lambda b: len(str(b.get("sentence") or "")))
+        norm_txt = re.sub(r"\s+", "", str(primary_dlg.get("sentence") or ""))
+        match_kind = str(primary_dlg.get("match_kind") or "")
+        is_complete = (
+            (norm_txt.endswith(self._DLG_DONE_PUNCT) or norm_txt.endswith("・・"))
+            and match_kind != "prefix"
+        )
+        if is_complete:
+            with self._lock:
+                self._pending_dialogue_text = ""
+                self._pending_dialogue_since = 0.0
+            return cover_blocks, False
+
+        with self._lock:
+            pending_txt = self._pending_dialogue_text
+            pending_since = self._pending_dialogue_since
+
+            if not pending_txt:
+                self._pending_dialogue_text = norm_txt
+                self._pending_dialogue_since = now
+                self.sticky_tracker.clear_kind("dialogue")
+                _LOG.info("Dialogue fade-in settle: waiting on incomplete line (%d chars).", len(norm_txt))
+                return [b for b in cover_blocks if b.get("kind") != "dialogue"], True
+
+            if norm_txt == pending_txt or (now - pending_since) >= 1.8:
+                self._pending_dialogue_text = ""
+                self._pending_dialogue_since = 0.0
+                return cover_blocks, False
+
+            self._pending_dialogue_text = norm_txt
+            self.sticky_tracker.clear_kind("dialogue")
+            _LOG.info("Dialogue fade-in settle: text still growing (%d -> %d chars).", len(pending_txt), len(norm_txt))
+            return [b for b in cover_blocks if b.get("kind") != "dialogue"], True
 
     def _on_desktop_capture(self, image: Any, region: CaptureRegion, source: str) -> None:
         self.process_image_pipeline(image=image, source=source, capture_region=region)
@@ -998,6 +1071,7 @@ class CompanionRuntime:
             "window_mode": self.window_mode,
             "pause_on_unfocused": self.pause_on_unfocused,
             "overlay_db_only": self.overlay_db_only,
+            "wait_for_dialogue_settle": self.wait_for_dialogue_settle,
             "sticky_cover_count": self.sticky_tracker.count(),
             "menu_recall_count": self.menu_recall.count(),
             "recall_hits": recall_hits,
@@ -1062,6 +1136,8 @@ class CompanionRuntime:
         with self._lock:
             self._last_autowatch_signature = ""
             self._last_autowatch_sentences = set()
+            self._pending_dialogue_text = ""
+            self._pending_dialogue_since = 0.0
         self._save_hud_settings()
         target = self.resolve_window_state()
         self.overlay_hud.set_temporarily_hidden(target["mode"] != "monitor" and not target["active"])
@@ -1092,6 +1168,8 @@ class CompanionRuntime:
             with self._lock:
                 self._last_autowatch_signature = ""
                 self._last_autowatch_sentences = set()
+                self._pending_dialogue_text = ""
+                self._pending_dialogue_since = 0.0
             cap_res = self.capture_manager.set_auto_watch(True, interval_sec=interval)
             self._reproject_latest_covers()
             warning = cap_res.get("warning")
@@ -1099,6 +1177,9 @@ class CompanionRuntime:
             self.overlay_hud.configure(enabled=False)
             self.capture_manager.set_auto_watch(False)
             self.sticky_tracker.clear()
+            with self._lock:
+                self._pending_dialogue_text = ""
+                self._pending_dialogue_since = 0.0
             warning = None
 
         self._save_hud_settings()
@@ -1124,6 +1205,9 @@ class CompanionRuntime:
         if "overlay_db_only" in data and data["overlay_db_only"] is not None:
             self.overlay_db_only = bool(data["overlay_db_only"])
             invalidate = True
+        if "wait_for_dialogue_settle" in data and data["wait_for_dialogue_settle"] is not None:
+            self.wait_for_dialogue_settle = bool(data["wait_for_dialogue_settle"])
+            invalidate = True
         if "player_name" in data and data["player_name"] is not None:
             self.player_name = str(data["player_name"]).strip()[:32]
         if any(k in data for k in ("style", "placement", "font_scale", "show_speaker", "show_hud_covers")):
@@ -1135,6 +1219,8 @@ class CompanionRuntime:
             with self._lock:
                 self._last_autowatch_signature = ""
                 self._last_autowatch_sentences = set()
+                self._pending_dialogue_text = ""
+                self._pending_dialogue_since = 0.0
 
         target_mon_idx = data.get("monitor_index")
         mon = self._get_target_monitor(int(target_mon_idx) if target_mon_idx is not None else None)
@@ -1992,6 +2078,30 @@ def _create_starlette_app() -> Starlette:
         except ApiError as exc:
             return _err(exc)
 
+    async def logs_summary(_req: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "summary": build_diagnostics_summary(runtime.handle_status()),
+                "logs_dir": str(LOGS_DIR),
+            },
+            headers=_NO_CACHE_HEADERS,
+        )
+
+    async def logs_bundle(_req: Request) -> Response:
+        zip_bytes, filename = build_diagnostics_zip(runtime.handle_status())
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                **_NO_CACHE_HEADERS,
+            },
+        )
+
+    async def logs_open_folder(_req: Request) -> JSONResponse:
+        opened, message = open_logs_folder()
+        return JSONResponse({"opened": opened, "path": str(LOGS_DIR), "message": message})
+
     routes: List[Any] = [
         Route("/", index, methods=["GET"]),
         Route("/overlay", overlay_page, methods=["GET"]),
@@ -2034,6 +2144,9 @@ def _create_starlette_app() -> Starlette:
         Route("/api/quiz/cards", quiz_cards, methods=["GET"]),
         Route("/api/quiz/review", quiz_review, methods=["POST"]),
         Route("/api/logs", logs_endpoint, methods=["GET"]),
+        Route("/api/logs/summary", logs_summary, methods=["GET"]),
+        Route("/api/logs/bundle", logs_bundle, methods=["GET"]),
+        Route("/api/logs/open-folder", logs_open_folder, methods=["POST"]),
     ]
     if UI_DIR.exists():
         routes.append(Mount("/static", app=NoCacheStaticFiles(directory=str(UI_DIR)), name="static"))
@@ -2113,6 +2226,7 @@ if HAS_FASTAPI:
         show_speaker: Optional[bool] = None
         show_hud_covers: Optional[bool] = None
         overlay_db_only: Optional[bool] = None
+        wait_for_dialogue_settle: Optional[bool] = None
         game_preset: Optional[str] = None
         scan_mode: Optional[str] = None
         player_name: Optional[str] = None
@@ -2360,6 +2474,33 @@ def _create_fastapi_app() -> Any:
     def get_logs(lines: int = 200) -> Dict[str, Any]:
         tail_lines = max(1, min(int(lines), 2000))
         return read_logs(tail_lines=tail_lines)
+
+    @fast.get("/api/logs/summary")
+    def get_logs_summary() -> Response:
+        return JSONResponse(
+            {
+                "summary": build_diagnostics_summary(runtime.handle_status()),
+                "logs_dir": str(LOGS_DIR),
+            },
+            headers=_NO_CACHE_HEADERS,
+        )
+
+    @fast.get("/api/logs/bundle")
+    def get_logs_bundle() -> Response:
+        zip_bytes, filename = build_diagnostics_zip(runtime.handle_status())
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                **_NO_CACHE_HEADERS,
+            },
+        )
+
+    @fast.post("/api/logs/open-folder")
+    def post_open_logs_folder() -> Dict[str, Any]:
+        opened, message = open_logs_folder()
+        return {"opened": opened, "path": str(LOGS_DIR), "message": message}
 
     @fast.get("/overlay")
     def serve_overlay() -> Response:

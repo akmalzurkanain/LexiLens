@@ -200,6 +200,10 @@ class StickyCoverTracker:
         with self._lock:
             self._items.clear()
 
+    def clear_kind(self, kind: str) -> None:
+        with self._lock:
+            self._items = [sc for sc in self._items if sc.cover.kind != kind]
+
     def count(self) -> int:
         with self._lock:
             return len(self._items)
@@ -296,8 +300,9 @@ class StickyCoverTracker:
                     sc = alive[match_idx]
                     used_alive_idxs.add(match_idx)
                     old_prio = _SOURCE_PRIORITY.get(sc.translation_source, 0)
-                    if old_prio >= new_prio:
-                        # Keep existing verified cover instead of flickering or downgrading
+                    same_text = cov.text.strip().lower() == sc.cover.text.strip().lower()
+                    if old_prio > new_prio or (old_prio == new_prio and same_text):
+                        # Keep existing verified cover to prevent downgrading to gloss or box jitter on identical text
                         sc.last_seen = ts
                         merged_items.append(sc)
                         preserved += 1
