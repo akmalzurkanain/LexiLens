@@ -773,6 +773,7 @@ try {
 
     function Invoke-WinRtRecognize([string]$path) {
         $st = $null
+        $dec = $null
         $bm = $null
         try {
             $fl = AwaitFast ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) $mFile
@@ -790,8 +791,9 @@ try {
                 lines = @($lines)
             }
         } finally {
-            if ($null -ne $st) { try { $st.Dispose() } catch {} }
             if ($null -ne $bm) { try { $bm.Dispose() } catch {} }
+            if ($null -ne $dec -and ($dec -is [System.IDisposable])) { try { $dec.Dispose() } catch {} }
+            if ($null -ne $st) { try { $st.Dispose() } catch {} }
         }
     }
 
@@ -834,6 +836,7 @@ try {
         if ($imgPath -eq '' ) { continue }
         if ($imgPath -eq '__QUIT__') { break }
         $tmpRetry = $null
+        $srcStream = $null
         $srcBmp = $null
         try {
             $rec = Invoke-WinRtRecognize $imgPath
@@ -842,51 +845,59 @@ try {
             $outLines = @($rec.lines)
 
             if ($outLines.Count -eq 0 -and $hasDrawing -and $w -ge 320 -and $h -ge 200) {
-                $tmpRetry = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ('lexilens_retry_' + [Guid]::NewGuid().ToString('N') + '.bmp'))
-                $srcBmp = [System.Drawing.Bitmap]::new($imgPath)
+                try {
+                    $tmpRetry = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ('lexilens_retry_' + [Guid]::NewGuid().ToString('N') + '.bmp'))
+                    $rawBytes = [System.IO.File]::ReadAllBytes($imgPath)
+                    $srcStream = New-Object System.IO.MemoryStream(,$rawBytes)
+                    $srcBmp = New-Object System.Drawing.Bitmap($srcStream)
 
-                # Pass 2: 1.5x upscaled bottom dialogue band (y: 66%..99%, x: 10%..90%)
-                $cropX = [int][Math]::Floor($w * 0.10)
-                $cropY = [int][Math]::Floor($h * 0.66)
-                $cropW = [int][Math]::Max(1, [Math]::Floor($w * 0.80))
-                $cropH = [int][Math]::Max(1, [Math]::Floor($h * 0.33))
-                if (($cropX + $cropW) -gt $w) { $cropW = $w - $cropX }
-                if (($cropY + $cropH) -gt $h) { $cropH = $h - $cropY }
-                $bandScale = 1.5
-                Save-UpscaledBmp $srcBmp $cropX $cropY $cropW $cropH $bandScale $tmpRetry
-                $rec2 = Invoke-WinRtRecognize $tmpRetry
-                if ($rec2.lines.Count -gt 0) {
-                    $mapped = @()
-                    foreach ($rl in $rec2.lines) {
-                        $mapped += @{
-                            text = $rl.text
-                            x = [int]($cropX + [Math]::Round($rl.x / $bandScale))
-                            y = [int]($cropY + [Math]::Round($rl.y / $bandScale))
-                            w = [int][Math]::Max(1, [Math]::Round($rl.w / $bandScale))
-                            h = [int][Math]::Max(1, [Math]::Round($rl.h / $bandScale))
-                        }
-                    }
-                    $outLines = @($mapped)
-                } elseif ($w -le 2560) {
-                    # Pass 3: 1.5x upscaled full frame (max width 2880px)
-                    $fullScale = [Math]::Min(1.5, 2880.0 / [double]$w)
-                    if ($fullScale -gt 1.05) {
-                        Save-UpscaledBmp $srcBmp 0 0 $w $h $fullScale $tmpRetry
-                        $rec3 = Invoke-WinRtRecognize $tmpRetry
-                        if ($rec3.lines.Count -gt 0) {
-                            $mapped3 = @()
-                            foreach ($rl in $rec3.lines) {
-                                $mapped3 += @{
-                                    text = $rl.text
-                                    x = [int][Math]::Round($rl.x / $fullScale)
-                                    y = [int][Math]::Round($rl.y / $fullScale)
-                                    w = [int][Math]::Max(1, [Math]::Round($rl.w / $fullScale))
-                                    h = [int][Math]::Max(1, [Math]::Round($rl.h / $fullScale))
-                                }
+                    # Pass 2: 1.5x upscaled bottom dialogue band (y: 66%..99%, x: 10%..90%)
+                    $cropX = [int][Math]::Floor($w * 0.10)
+                    $cropY = [int][Math]::Floor($h * 0.66)
+                    $cropW = [int][Math]::Max(1, [Math]::Floor($w * 0.80))
+                    $cropH = [int][Math]::Max(1, [Math]::Floor($h * 0.33))
+                    if (($cropX + $cropW) -gt $w) { $cropW = $w - $cropX }
+                    if (($cropY + $cropH) -gt $h) { $cropH = $h - $cropY }
+                    $bandScale = 1.5
+                    Save-UpscaledBmp $srcBmp $cropX $cropY $cropW $cropH $bandScale $tmpRetry
+                    $rec2 = Invoke-WinRtRecognize $tmpRetry
+                    if ($rec2.lines.Count -gt 0) {
+                        $mapped = @()
+                        foreach ($rl in $rec2.lines) {
+                            $mapped += @{
+                                text = $rl.text
+                                x = [int]($cropX + [Math]::Round($rl.x / $bandScale))
+                                y = [int]($cropY + [Math]::Round($rl.y / $bandScale))
+                                w = [int][Math]::Max(1, [Math]::Round($rl.w / $bandScale))
+                                h = [int][Math]::Max(1, [Math]::Round($rl.h / $bandScale))
                             }
-                            $outLines = @($mapped3)
+                        }
+                        $outLines = @($mapped)
+                    } elseif ($w -le 2560) {
+                        # Pass 3: 1.5x upscaled full frame (max width 2880px)
+                        $fullScale = [Math]::Min(1.5, 2880.0 / [double]$w)
+                        if ($fullScale -gt 1.05) {
+                            Save-UpscaledBmp $srcBmp 0 0 $w $h $fullScale $tmpRetry
+                            $rec3 = Invoke-WinRtRecognize $tmpRetry
+                            if ($rec3.lines.Count -gt 0) {
+                                $mapped3 = @()
+                                foreach ($rl in $rec3.lines) {
+                                    $mapped3 += @{
+                                        text = $rl.text
+                                        x = [int][Math]::Round($rl.x / $fullScale)
+                                        y = [int][Math]::Round($rl.y / $fullScale)
+                                        w = [int][Math]::Max(1, [Math]::Round($rl.w / $fullScale))
+                                        h = [int][Math]::Max(1, [Math]::Round($rl.h / $fullScale))
+                                    }
+                                }
+                                $outLines = @($mapped3)
+                            }
                         }
                     }
+                } finally {
+                    if ($null -ne $srcBmp) { try { $srcBmp.Dispose() } catch {}; $srcBmp = $null }
+                    if ($null -ne $srcStream) { try { $srcStream.Dispose() } catch {}; $srcStream = $null }
+                    if ($null -ne $tmpRetry) { try { Remove-Item -LiteralPath $tmpRetry -Force -ErrorAction SilentlyContinue } catch {}; $tmpRetry = $null }
                 }
             }
 
@@ -905,6 +916,7 @@ try {
             [Console]::Out.Flush()
         } finally {
             if ($null -ne $srcBmp) { try { $srcBmp.Dispose() } catch {} }
+            if ($null -ne $srcStream) { try { $srcStream.Dispose() } catch {} }
             if ($null -ne $tmpRetry) { try { Remove-Item -LiteralPath $tmpRetry -Force -ErrorAction SilentlyContinue } catch {} }
         }
     }
@@ -921,7 +933,32 @@ class _WindowsWinRTWorker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[str]] = None
+        self._stale_temps: List[Path] = []
         atexit.register(self.close)
+
+    def _safe_unlink(self, path: Path) -> None:
+        for attempt in range(2):
+            try:
+                path.unlink(missing_ok=True)
+                return
+            except OSError:
+                if attempt == 0:
+                    time.sleep(0.02)
+        if path not in self._stale_temps:
+            self._stale_temps.append(path)
+            if len(self._stale_temps) > 64:
+                self._stale_temps = self._stale_temps[-64:]
+
+    def _sweep_stale_temps(self) -> None:
+        if not self._stale_temps:
+            return
+        remaining: List[Path] = []
+        for stale in list(self._stale_temps):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                remaining.append(stale)
+        self._stale_temps = remaining[-64:]
 
     def _is_alive_locked(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
@@ -1013,6 +1050,7 @@ class _WindowsWinRTWorker:
     def close(self) -> None:
         with self._lock:
             self._close_locked()
+            self._sweep_stale_temps()
 
     def recognize(
         self,
@@ -1025,6 +1063,8 @@ class _WindowsWinRTWorker:
 
         tmp_path: Optional[Path] = None
         try:
+            with self._lock:
+                self._sweep_stale_temps()
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
                 tf.write(image_bytes)
                 tmp_path = Path(tf.name)
@@ -1059,7 +1099,8 @@ class _WindowsWinRTWorker:
                 return None, last_err or "worker failed"
         finally:
             if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+                with self._lock:
+                    self._safe_unlink(tmp_path)
 
 
 _WINRT_WORKER = _WindowsWinRTWorker()

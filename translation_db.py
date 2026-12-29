@@ -749,6 +749,7 @@ class TranslationDBManager:
         self._names_types: Dict[str, str] = {}
         self._names_bare_map: Dict[str, str] = {}
         self._names_bare_types: Dict[str, str] = {}
+        self._speaker_bare_set: set[str] = set()
         self._lru: "OrderedDict[str, Optional[Dict[str, Any]]]" = OrderedDict()
 
         # Self-learning memory (user overrides + auto-learned OCR rescues)
@@ -904,6 +905,7 @@ class TranslationDBManager:
                 self._names_types.clear()
                 self._names_bare_map.clear()
                 self._names_bare_types.clear()
+                self._speaker_bare_set.clear()
                 self._lru.clear()
             return self.get_status()
 
@@ -916,6 +918,7 @@ class TranslationDBManager:
         names_types: Dict[str, str] = {}
         names_bare_map: Dict[str, str] = {}
         names_bare_types: Dict[str, str] = {}
+        speaker_bare_set: set[str] = set()
         loaded_lines = 0
 
         uri = f"file:{urllib.parse.quote(str(target.resolve()))}?mode=ro"
@@ -938,6 +941,10 @@ class TranslationDBManager:
                     raw_key = str(row["key"] or "").strip()
                     src_txt = str(row["source_text"] or "").strip()
                     spk = str(row["speaker"]).strip() if row["speaker"] else None
+                    if spk:
+                        sb = bare_key(normalize_key(spk))
+                        if len(sb) >= 2:
+                            speaker_bare_set.add(sb)
                     tier = str(row["tier"] or "machine").lower()
                     loaded_lines += 1
 
@@ -1027,6 +1034,7 @@ class TranslationDBManager:
             self._names_types = names_types
             self._names_bare_map = names_bare_map
             self._names_bare_types = names_bare_types
+            self._speaker_bare_set = speaker_bare_set
             self._lru.clear()
 
         _LOG.info(
@@ -1553,17 +1561,30 @@ class TranslationDBManager:
                     self._lru.popitem(last=False)
             return result
 
+    _CHARACTER_NAME_TYPES = frozenset({"character", "char", "npc", "person", "speaker"})
+
     def is_character_name(self, text: str) -> bool:
-        """Return True if ``text`` matches a ``type='character'`` entry in the DB names table."""
-        nk = normalize_key(text or "")
-        if not nk:
+        """Return True if ``text`` matches a character entry in names or a speaker in lines."""
+        raw = (text or "").strip()
+        if not raw:
             return False
-        bk = bare_key(nk)
+        candidates = [raw]
+        trimmed = strip_ocr_edge_noise(raw)
+        if trimmed and trimmed != raw:
+            candidates.append(trimmed)
         with self._lock:
-            if self._names_types.get(nk) == "character":
-                return True
-            if bk and self._names_bare_types.get(bk) == "character":
-                return True
+            for cand in candidates:
+                nk = normalize_key(cand)
+                if not nk:
+                    continue
+                if self._names_types.get(nk) in self._CHARACTER_NAME_TYPES:
+                    return True
+                bk = bare_key(nk)
+                if bk:
+                    if self._names_bare_types.get(bk) in self._CHARACTER_NAME_TYPES:
+                        return True
+                    if bk in self._speaker_bare_set:
+                        return True
         return False
 
     def lookup_name(self, speaker: str) -> Optional[str]:

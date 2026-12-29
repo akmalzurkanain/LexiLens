@@ -29,6 +29,41 @@ except ImportError:
 _SOURCE_PRIORITY = {"override": 4, "db": 3, "live": 2, "live_cache": 2, "gloss": 1}
 
 
+def compute_max_tile_diff_ratio(
+    grid_a: List[int],
+    grid_b: List[int],
+    grid_w: int = 32,
+    grid_h: int = 18,
+    tiles_x: int = 4,
+    tiles_y: int = 3,
+    luma_threshold: int = 22,
+) -> float:
+    """Return the maximum changed-cell fraction across a ``tiles_x x tiles_y`` grid partition."""
+    if not grid_a or not grid_b or len(grid_a) != len(grid_b) or len(grid_a) != grid_w * grid_h:
+        return 1.0
+    max_ratio = 0.0
+    for ty in range(tiles_y):
+        y0 = (ty * grid_h) // tiles_y
+        y1 = ((ty + 1) * grid_h) // tiles_y
+        for tx in range(tiles_x):
+            x0 = (tx * grid_w) // tiles_x
+            x1 = ((tx + 1) * grid_w) // tiles_x
+            total = 0
+            changed = 0
+            for y in range(y0, y1):
+                row_off = y * grid_w
+                for x in range(x0, x1):
+                    idx = row_off + x
+                    total += 1
+                    if abs(grid_a[idx] - grid_b[idx]) >= luma_threshold:
+                        changed += 1
+            if total > 0:
+                ratio = changed / total
+                if ratio > max_ratio:
+                    max_ratio = ratio
+    return max_ratio
+
+
 def compute_patch_stats(
     image: Any,
     norm_box: Dict[str, float],
@@ -445,7 +480,8 @@ class MenuRecallCache:
         primary_idx: int,
         primary_analysis: Dict[str, Any],
         min_verified: int = 3,
-        dedupe_diff_ratio: float = 0.035,
+        dedupe_diff_ratio: float = 0.024,
+        max_tile_diff_ratio: float = 0.20,
     ) -> bool:
         if image is None or not covers:
             return False
@@ -475,7 +511,10 @@ class MenuRecallCache:
                 diff = compute_grid_change_ratio(
                     existing["grid"], grid, grid_w=self.grid_w, grid_h=self.grid_h, luma_threshold=22
                 )
-                if diff <= dedupe_diff_ratio:
+                tile_diff = compute_max_tile_diff_ratio(
+                    existing["grid"], grid, grid_w=self.grid_w, grid_h=self.grid_h, luma_threshold=22
+                )
+                if diff <= dedupe_diff_ratio and tile_diff < max_tile_diff_ratio:
                     self._entries[eid] = entry
                     self._entries.move_to_end(eid)
                     self._save_to_disk_locked()
@@ -492,7 +531,8 @@ class MenuRecallCache:
     def recall(
         self,
         image: Any,
-        max_diff_ratio: float = 0.035,
+        max_diff_ratio: float = 0.024,
+        max_tile_diff_ratio: float = 0.20,
     ) -> Optional[Dict[str, Any]]:
         if image is None:
             return None
@@ -513,6 +553,11 @@ class MenuRecallCache:
                 existing["grid"], grid, grid_w=self.grid_w, grid_h=self.grid_h, luma_threshold=22
             )
             if diff <= max_diff_ratio and diff < best_diff:
+                tile_diff = compute_max_tile_diff_ratio(
+                    existing["grid"], grid, grid_w=self.grid_w, grid_h=self.grid_h, luma_threshold=22
+                )
+                if tile_diff >= max_tile_diff_ratio:
+                    continue
                 best_diff = diff
                 best_id = eid
                 best_entry = existing

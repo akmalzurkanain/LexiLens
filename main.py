@@ -836,7 +836,7 @@ class CompanionRuntime:
                 if blk.get("kind") == "speaker":
                     continue
                 if blk.get("kind") != "dialogue" and (
-                    blk.get("name_type") == "character"
+                    str(blk.get("name_type") or "").lower() in ("character", "char", "npc", "person", "speaker")
                     or self.translation_db.is_character_name(str(blk.get("sentence") or ""))
                 ):
                     continue

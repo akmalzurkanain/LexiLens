@@ -1738,6 +1738,255 @@ def test_smart_autodetect_skips_game_launcher_windows() -> None:
     assert manual["window"]["process_name"] == "AZUPRO_JP_Gamelauncher.exe"
 
 
+def test_winrt_worker_safe_unlink_defers_locked_temp_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ocr_engine import _WINRT_WORKER_PS, _WindowsWinRTWorker
+
+    # Worker PS script must load retry bitmap via MemoryStream and dispose before writing JSON
+    assert "System.IO.MemoryStream" in _WINRT_WORKER_PS
+    assert "[System.IO.File]::ReadAllBytes($imgPath)" in _WINRT_WORKER_PS
+    assert "$srcBmp = [System.Drawing.Bitmap]::new($imgPath)" not in _WINRT_WORKER_PS
+    dispose_idx = _WINRT_WORKER_PS.index("$srcBmp.Dispose()")
+    writeline_idx = _WINRT_WORKER_PS.index("[Console]::Out.WriteLine($outObj)")
+    assert dispose_idx < writeline_idx
+
+    worker = _WindowsWinRTWorker()
+    locked_file = tmp_path / "locked_frame.bmp"
+    locked_file.write_bytes(b"BMtest")
+
+    real_unlink = Path.unlink
+    fail_lock = {"active": True}
+
+    def _mock_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == locked_file and fail_lock["active"]:
+            raise PermissionError(32, "The process cannot access the file because it is being used by another process")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _mock_unlink)
+    monkeypatch.setattr("ocr_engine.time.sleep", lambda _s: None)
+
+    # While locked: _safe_unlink must NOT raise and must defer the path
+    worker._safe_unlink(locked_file)
+    assert locked_file.exists()
+    assert locked_file in worker._stale_temps
+
+    # Once unlocked: _sweep_stale_temps cleans it up
+    fail_lock["active"] = False
+    worker._sweep_stale_temps()
+    assert not locked_file.exists()
+    assert locked_file not in worker._stale_temps
+
+
+def test_ascii_dialogue_punct_trailing_comma_speaker_and_close_button_protection(
+    tmp_path: Path,
+) -> None:
+    from game_profiles import filter_and_group_regions
+    from translation_db import TranslationDBManager
+
+    # 1. ASCII '!' in dialogue line merges with the main dialogue row below it
+    dlg_regions = [
+        {
+            "id": 0,
+            "text": "ディティ、",
+            "box": [887, 836, 120, 28],
+            "norm_box": {"x": 887 / 1920, "y": 836 / 1080, "w": 120 / 1920, "h": 28 / 1080},
+        },
+        {
+            "id": 1,
+            "text": "そうなんです!",
+            "box": [860, 880, 200, 32],
+            "norm_box": {"x": 860 / 1920, "y": 880 / 1080, "w": 200 / 1920, "h": 32 / 1080},
+        },
+        {
+            "id": 2,
+            "text": "鷹の連峰にはすごくいい星輝鉱がたくさんあるんですって!",
+            "box": [400, 940, 1100, 36],
+            "norm_box": {"x": 400 / 1920, "y": 940 / 1080, "w": 1100 / 1920, "h": 36 / 1080},
+        },
+    ]
+    grouped_dlg = filter_and_group_regions(dlg_regions, preset_id="azur-promilia", scan_mode="all")
+    dlg_items = [r for r in grouped_dlg if r["kind"] == "dialogue"]
+    assert len(dlg_items) == 1
+    assert "そうなんです!" in dlg_items[0]["text"]
+    assert "鷹の連峰" in dlg_items[0]["text"]
+    assert dlg_items[0]["speaker"] == "ディティ、"
+    assert dlg_items[0]["norm_box"]["y"] <= 880 / 1080 + 0.001
+
+    # 2. OCR-corrupted close button '閉しる' below tutorial paragraph stays a separate HUD item
+    tut_regions = [
+        {
+            "id": 0,
+            "text": "特に注意すべき点として、緊急依頼には制限時間が存在します。早めにフレンドへシェアし、協力して挑戦をクリアしましょう。",
+            "box": [460, 810, 1000, 36],
+            "norm_box": {"x": 460 / 1920, "y": 810 / 1080, "w": 1000 / 1920, "h": 36 / 1080},
+        },
+        {
+            "id": 1,
+            "text": "閉しる",
+            "box": [900, 895, 110, 32],
+            "norm_box": {"x": 900 / 1920, "y": 895 / 1080, "w": 110 / 1920, "h": 32 / 1080},
+        },
+    ]
+    grouped_tut = filter_and_group_regions(tut_regions, preset_id="azur-promilia", scan_mode="all")
+    tut_dlg = [r for r in grouped_tut if r["kind"] == "dialogue"]
+    tut_hud = [r for r in grouped_tut if r["kind"] == "hud"]
+    assert len(tut_dlg) == 1
+    assert "閉しる" not in tut_dlg[0]["text"]
+    assert any(r["text"] == "閉しる" for r in tut_hud)
+
+    # 3. is_character_name catches trailing punctuation & npc/lines.speaker entries
+    db_path = tmp_path / "spk_check.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (
+                source TEXT PRIMARY KEY,
+                translation TEXT NOT NULL,
+                type TEXT,
+                notes TEXT
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("こんにちは", "こんにちは", "ディティ", "dialogue", 0, "Hello", "human", "batch"),
+        )
+        conn.execute("INSERT INTO names VALUES (?, ?, ?, ?)", ("ボアラーガ", "Boaraga", "npc", ""))
+        conn.execute("INSERT INTO names VALUES (?, ?, ?, ?)", ("星結の丘", "Starbond Hill", "place", ""))
+        conn.commit()
+
+    mgr = TranslationDBManager(data_dir=tmp_path / "dbs", config_path=tmp_path / "cfg.json")
+    mgr.load_active_db(db_path)
+    assert mgr.is_character_name("ディティ、") is True
+    assert mgr.is_character_name("ボアラーガ") is True
+    assert mgr.is_character_name("星結の丘") is False
+
+
+def test_wrapped_tutorial_tooltip_merges_and_above_keeps_tall_paragraph_in_place() -> None:
+    from game_profiles import filter_and_group_regions
+    from overlay_hud import build_overlay_covers, clean_hud_keybind_label
+
+    # 1. Clean redundant trailing [Action] keybind tags while preserving action sentences
+    assert clean_hud_keybind_label("Recall Kibo [Hide Show Pet]", kind="hud") == "Recall Kibo"
+    assert clean_hud_keybind_label("Quick Wheel [Input OpenWheel]", kind="hud") == "Quick Wheel"
+    assert clean_hud_keybind_label("Ascend [Fly Up]", kind="hud") == "Ascend"
+    assert clean_hud_keybind_label("Descend [Fly Fall]", kind="hud") == "Descend"
+    assert clean_hud_keybind_label("Press [Evade]", kind="hud") == "Press [Evade]"
+
+    # 2. 4-line wrapped tutorial tooltip merges into 1 region without swallowing bulleted objectives
+    tooltip_regions = [
+        {
+            "id": 0,
+            "text": "危機討伐と危機討伐-緊急依頼",
+            "box": [1040, 100, 360, 26],
+            "norm_box": {"x": 1040 / 1920, "y": 100 / 1080, "w": 360 / 1920, "h": 26 / 1080},
+        },
+        {
+            "id": 1,
+            "text": "の報酬を受け取るには、それそ",
+            "box": [1040, 134, 360, 26],
+            "norm_box": {"x": 1040 / 1920, "y": 134 / 1080, "w": 360 / 1920, "h": 26 / 1080},
+        },
+        {
+            "id": 2,
+            "text": "れ晶鍵石と異彩の品鍵石を消費",
+            "box": [1040, 168, 360, 26],
+            "norm_box": {"x": 1040 / 1920, "y": 168 / 1080, "w": 360 / 1920, "h": 26 / 1080},
+        },
+        {
+            "id": 3,
+            "text": "する必要があるんだ。",
+            "box": [1040, 202, 260, 26],
+            "norm_box": {"x": 1040 / 1920, "y": 202 / 1080, "w": 260 / 1920, "h": 26 / 1080},
+        },
+        {
+            "id": 4,
+            "text": "◆依頼を完了する",
+            "box": [1040, 238, 220, 26],
+            "norm_box": {"x": 1040 / 1920, "y": 238 / 1080, "w": 220 / 1920, "h": 26 / 1080},
+        },
+    ]
+    grouped = filter_and_group_regions(tooltip_regions, preset_id="azur-promilia", scan_mode="all")
+    assert len(grouped) == 2
+    assert grouped[0]["text"] == "危機討伐と危機討伐-緊急依頼の報酬を受け取るには、それそれ晶鍵石と異彩の品鍵石を消費する必要があるんだ。"
+    assert grouped[1]["text"] == "◆依頼を完了する"
+
+    # 3. placement="above" floats compact labels above, but keeps tall paragraphs centered in place
+    mon = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    blocks = [
+        {
+            "sentence": "マップ",
+            "display_translation": "Map",
+            "kind": "hud",
+            "align": "left",
+            "box": [1500, 500, 60, 26],
+            "norm_box": {"x": 1500 / 1920, "y": 500 / 1080, "w": 60 / 1920, "h": 26 / 1080},
+        },
+        {
+            "sentence": "長い説明",
+            "display_translation": "Lately I have been camped out near the Giant Tree Ruins, keeping watch for anything unusual and strange going on with the Kibo living nearby at night.",
+            "kind": "hud",
+            "align": "left",
+            "box": [700, 520, 500, 120],
+            "norm_box": {"x": 700 / 1920, "y": 520 / 1080, "w": 500 / 1920, "h": 120 / 1080},
+        },
+    ]
+    covers = build_overlay_covers(blocks, None, mon, placement="above")
+    compact = next(c for c in covers if c.text == "Map")
+    tall = next(c for c in covers if c.text.startswith("Lately I have been"))
+    assert compact.y + compact.h <= 500
+    # Tall multi-line paragraph must remain overlapping its own y=[520..640] box, not pushed above 520
+    assert tall.y >= 500 and tall.y <= 600
+
+
+def test_menu_recall_rejects_localized_popup_change() -> None:
+    from overlay_hud import OverlayCover
+    from overlay_stability import MenuRecallCache
+
+    w, h = 64, 36
+    # Base menu image
+    base_buf = bytearray([40, 40, 40] * (w * h))
+    img_menu = SimpleRGBImage((w, h), bytes(base_buf))
+
+    # Copy with a bright popup card in the top-right corner (~3% global diff, >30% inside top-right tile)
+    popup_buf = bytearray(base_buf)
+    for r in range(0, 7):
+        for c in range(48, 60):
+            off = (r * w + c) * 3
+            popup_buf[off : off + 3] = b"\xf0\xf0\xf0"
+    img_popup = SimpleRGBImage((w, h), bytes(popup_buf))
+
+    covers = [
+        OverlayCover(x=100, y=100, w=200, h=40, text="Shop", source_jp="ショップ", norm_x=0.05, norm_y=0.09, norm_w=0.1, norm_h=0.04),
+        OverlayCover(x=100, y=160, w=200, h=40, text="Bag", source_jp="バッグ", norm_x=0.05, norm_y=0.15, norm_w=0.1, norm_h=0.04),
+        OverlayCover(x=100, y=220, w=200, h=40, text="Party", source_jp="編成", norm_x=0.05, norm_y=0.20, norm_w=0.1, norm_h=0.04),
+    ]
+    blocks = [
+        {"sentence": "ショップ", "display_translation": "Shop", "translation_source": "db"},
+        {"sentence": "バッグ", "display_translation": "Bag", "translation_source": "db"},
+        {"sentence": "編成", "display_translation": "Party", "translation_source": "db"},
+    ]
+
+    cache = MenuRecallCache(max_entries=8, grid_w=32, grid_h=18)
+    assert cache.remember(img_menu, covers, blocks, 0, {"sentence": "ショップ"}) is True
+    assert cache.recall(img_menu) is not None
+    assert cache.recall(img_popup) is None
+
+
+
 
 
 

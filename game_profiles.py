@@ -287,7 +287,17 @@ def filter_and_group_regions(
         cy = snb["y"] + snb["h"] / 2.0
         text = str(reg.get("text") or "").strip()
 
-        has_dlg_punct = any(p in text for p in ("。", "！", "？", "…", "、"))
+        has_sentence_punct = any(p in text for p in ("。", "！", "？", "…", "!", "?"))
+        has_internal_comma = "、" in text.strip("、.,・ ")
+        has_dlg_punct = has_sentence_punct or has_internal_comma
+
+        if _is_ui_action_word(text):
+            item = dict(reg)
+            item["kind"] = "hud"
+            item["align"] = "center" if 0.30 <= cx <= 0.70 else _guess_alignment(cx, preset_id, cy)
+            hud_items.append(item)
+            continue
+
         is_centered_short = (
             len(text) <= 16
             and 0.30 <= cx <= 0.70
@@ -321,12 +331,36 @@ def filter_and_group_regions(
         speaker_candidates.sort(key=lambda pair: pair[1]["y"])
         spk_reg, spk_snb = speaker_candidates[0]
         min_dlg_y = min(p[1]["y"] for p in dialogue_rows)
+        max_dlg_bottom = max(p[1]["y"] + p[1]["h"] for p in dialogue_rows)
         if spk_snb["y"] < min_dlg_y + 0.015:
             speaker_text = str(spk_reg.get("text") or "").strip()
             for extra_reg, extra_snb in speaker_candidates[1:]:
-                dialogue_rows.append((extra_reg, extra_snb))
+                extra_txt = str(extra_reg.get("text") or "").strip()
+                extra_has_punct = any(p in extra_txt for p in ("。", "！", "？", "…", "!", "?"))
+                extra_gap = extra_snb["y"] - max_dlg_bottom
+                if (len(extra_txt) <= 6 and not extra_has_punct) or extra_gap > 0.035:
+                    ecx = extra_snb["x"] + extra_snb["w"] / 2.0
+                    ecy = extra_snb["y"] + extra_snb["h"] / 2.0
+                    item = dict(extra_reg)
+                    item["kind"] = "hud"
+                    item["align"] = "center" if 0.30 <= ecx <= 0.70 else _guess_alignment(ecx, preset_id, ecy)
+                    hud_items.append(item)
+                else:
+                    dialogue_rows.append((extra_reg, extra_snb))
         else:
-            dialogue_rows.extend(speaker_candidates)
+            for extra_reg, extra_snb in speaker_candidates:
+                extra_txt = str(extra_reg.get("text") or "").strip()
+                extra_has_punct = any(p in extra_txt for p in ("。", "！", "？", "…", "!", "?"))
+                extra_gap = extra_snb["y"] - max_dlg_bottom
+                if (len(extra_txt) <= 6 and not extra_has_punct) or extra_gap > 0.035:
+                    ecx = extra_snb["x"] + extra_snb["w"] / 2.0
+                    ecy = extra_snb["y"] + extra_snb["h"] / 2.0
+                    item = dict(extra_reg)
+                    item["kind"] = "hud"
+                    item["align"] = "center" if 0.30 <= ecx <= 0.70 else _guess_alignment(ecx, preset_id, ecy)
+                    hud_items.append(item)
+                else:
+                    dialogue_rows.append((extra_reg, extra_snb))
     elif speaker_candidates and not dialogue_rows:
         # Short centered labels without dialogue below them: tag nameplates as "speaker"
         # while keeping known UI buttons (Close/Back/Confirm) as "hud".
@@ -336,21 +370,52 @@ def filter_and_group_regions(
             for spk_reg, spk_snb in speaker_candidates:
                 cx = spk_snb["x"] + spk_snb["w"] / 2.0
                 cy = spk_snb["y"] + spk_snb["h"] / 2.0
-                bare_spk = re.sub(
-                    r"[\s。、！？!?…・「」『』()（）.,\-_=+]",
-                    "",
-                    str(spk_reg.get("text") or ""),
-                )
                 item = dict(spk_reg)
-                if bare_spk in _UI_ACTION_WORDS:
+                if _is_ui_action_word(str(spk_reg.get("text") or "")):
                     item["kind"] = "hud"
-                    item["align"] = _guess_alignment(cx, preset_id, cy)
+                    item["align"] = "center" if 0.30 <= cx <= 0.70 else _guess_alignment(cx, preset_id, cy)
                 else:
                     item["kind"] = "speaker"
                     item["align"] = "center"
                 hud_items.append(item)
 
     if dialogue_rows:
+        # Pull contiguous centered tutorial/body lines sitting just above dialogue_rows (bottom-up)
+        pulled_any = True
+        while pulled_any:
+            pulled_any = False
+            min_dlg_y = min(p[1]["y"] for p in dialogue_rows)
+            candidate_idxs: List[Tuple[float, int]] = []
+            for h_idx, h_item in enumerate(hud_items):
+                if h_item.get("kind") == "speaker":
+                    continue
+                h_nb = h_item.get("norm_box")
+                if not isinstance(h_nb, dict):
+                    continue
+                h_txt = str(h_item.get("text") or "").strip()
+                if _is_ui_action_word(h_txt):
+                    continue
+                h_cx = float(h_nb["x"]) + float(h_nb["w"]) / 2.0
+                h_cy = float(h_nb["y"]) + float(h_nb["h"]) / 2.0
+                h_bottom = float(h_nb["y"]) + float(h_nb["h"])
+                h_has_punct = any(p in h_txt for p in ("。", "！", "？", "…", "!", "?")) or (
+                    "、" in h_txt.strip("、.,・ ")
+                )
+                row_gap = min_dlg_y - h_bottom
+                if (
+                    0.66 <= h_cy <= 0.76
+                    and 0.22 <= h_cx <= 0.78
+                    and (len(h_txt) >= 14 or h_has_punct)
+                    and 0.0 <= row_gap <= 0.025
+                ):
+                    candidate_idxs.append((h_bottom, h_idx))
+            if candidate_idxs:
+                candidate_idxs.sort(reverse=True)
+                best_idx = candidate_idxs[0][1]
+                pulled_item = hud_items.pop(best_idx)
+                dialogue_rows.append((pulled_item, pulled_item["norm_box"]))
+                pulled_any = True
+
         # Only merge stacked dialogue lines that sit close vertically (never side-by-side buttons)
         dialogue_rows.sort(key=lambda pair: (round(pair[1]["y"] / 0.025), pair[1]["x"]))
         groups: List[List[Tuple[Dict[str, Any], Dict[str, float]]]] = []
@@ -399,6 +464,7 @@ def filter_and_group_regions(
                 hud_items.append(item)
 
     hud_items = _merge_wrapped_quest_lines(hud_items, preset_id=preset_id)
+    hud_items = _merge_wrapped_hud_paragraphs(hud_items, preset_id=preset_id)
     for item in hud_items:
         item["id"] = len(result)
         result.append(item)
@@ -407,12 +473,27 @@ def filter_and_group_regions(
 
 
 _QUEST_BULLET_PREFIXES = ("◆", "◇", "・", "●", "★", "-", "=")
+_PARAGRAPH_STOP_PREFIXES = _QUEST_BULLET_PREFIXES + ("十", "+", "◆", "◇", "・", "推奨", "Lv", "LV")
 _UI_ACTION_WORDS = frozenset(
     {
-        "閉じる", "戻る", "確認", "スキップ", "次へ", "はい", "いいえ",
-        "決定", "キャンセル", "詳細", "完了", "受け取る", "開始", "終了",
+        "閉じる", "閉しる", "とじる", "戻る", "もどる", "確認", "スキップ", "次へ",
+        "続ける", "はい", "いいえ", "決定", "キャンセル", "詳細", "完了", "受け取る",
+        "開始", "終了",
     }
 )
+_DAKUTEN_FOLD = str.maketrans("じづどばでぐごだ", "しつとはてくこた")
+_UI_ACTION_WORDS_FOLDED = frozenset(w.translate(_DAKUTEN_FOLD) for w in _UI_ACTION_WORDS)
+_UI_STRIP_RE = re.compile(r"[\s。、！？!?…・「」『』()（）.,\-_=+◆◇●○■□▲△▼▽★☆•※►▶→⇒]+")
+_LEADING_BTN_LETTER_RE = re.compile(r"^[ABXYabxy](?=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff])")
+
+
+def _is_ui_action_word(text: str) -> bool:
+    """Return True if text matches a common UI action button (tolerating missing dakuten / button glyph)."""
+    bare = _UI_STRIP_RE.sub("", str(text or ""))
+    if not bare:
+        return False
+    bare = _LEADING_BTN_LETTER_RE.sub("", bare)
+    return bare.translate(_DAKUTEN_FOLD) in _UI_ACTION_WORDS_FOLDED
 
 
 def _merge_wrapped_quest_lines(
@@ -479,6 +560,91 @@ def _merge_wrapped_quest_lines(
         else:
             prev_idx = cur_idx
 
+    for idx, item in enumerate(hud_items):
+        if idx in removed:
+            continue
+        merged_out.append(replaced.get(idx, item))
+    return merged_out
+
+
+def _merge_wrapped_hud_paragraphs(
+    hud_items: List[Dict[str, Any]],
+    preset_id: str,
+) -> List[Dict[str, Any]]:
+    """Merge multi-line wrapped tutorial/tooltip paragraphs for Azur Promilia HUD items."""
+    if preset_id != "azur-promilia" or len(hud_items) < 2:
+        return hud_items
+
+    eligible_idxs: List[int] = []
+    for idx, item in enumerate(hud_items):
+        if item.get("kind") == "speaker":
+            continue
+        nb = item.get("norm_box")
+        if not isinstance(nb, dict):
+            continue
+        txt = str(item.get("text") or "").strip()
+        if _is_ui_action_word(txt):
+            continue
+        x = float(nb.get("x", 0.0))
+        y = float(nb.get("y", 0.0))
+        if x >= 0.72:
+            continue
+        if x <= 0.32 and 0.15 <= y <= 0.58:
+            continue
+        eligible_idxs.append(idx)
+
+    if len(eligible_idxs) < 2:
+        return hud_items
+
+    eligible_idxs.sort(key=lambda i: (float(hud_items[i]["norm_box"]["y"]), float(hud_items[i]["norm_box"]["x"])))
+    removed: set[int] = set()
+    replaced: Dict[int, Dict[str, Any]] = {}
+
+    prev_idx = eligible_idxs[0]
+    last_line_h = float(hud_items[prev_idx]["norm_box"].get("h", 0.0))
+    for cur_idx in eligible_idxs[1:]:
+        prev_item = replaced.get(prev_idx, hud_items[prev_idx])
+        cur_item = hud_items[cur_idx]
+        p_nb = prev_item["norm_box"]
+        c_nb = cur_item["norm_box"]
+        p_txt = str(prev_item.get("text") or "").strip()
+        c_txt = str(cur_item.get("text") or "").strip()
+
+        row_gap = float(c_nb["y"]) - (float(p_nb["y"]) + float(p_nb["h"]))
+        p_cx = float(p_nb["x"]) + float(p_nb["w"]) / 2.0
+        c_cx = float(c_nb["x"]) + float(c_nb["w"]) / 2.0
+        aligned = abs(float(c_nb["x"]) - float(p_nb["x"])) <= 0.035 or (
+            0.25 <= p_cx <= 0.75 and abs(c_cx - p_cx) <= 0.06 and float(p_nb["w"]) >= 0.18
+        )
+        c_h = float(c_nb.get("h", 0.0))
+        min_h = min(last_line_h, c_h)
+        max_h = max(last_line_h, c_h)
+        similar_height = min_h > 0.0 and (max_h / min_h) <= 1.55
+
+        can_merge = (
+            len(p_txt) >= 10
+            and not p_txt.endswith(("。", "！", "？", "!", "?"))
+            and len(c_txt) >= 3
+            and not _is_ui_action_word(c_txt)
+            and not c_txt.startswith(_PARAGRAPH_STOP_PREFIXES)
+            and 0.0 <= row_gap <= 0.018
+            and aligned
+            and similar_height
+        )
+        if can_merge:
+            union_box, union_norm = _union_boxes([prev_item, cur_item])
+            new_item = dict(prev_item)
+            new_item["text"] = f"{p_txt}{c_txt}"
+            new_item["box"] = union_box
+            new_item["norm_box"] = union_norm
+            replaced[prev_idx] = new_item
+            removed.add(cur_idx)
+            last_line_h = c_h
+        else:
+            prev_idx = cur_idx
+            last_line_h = c_h
+
+    merged_out: List[Dict[str, Any]] = []
     for idx, item in enumerate(hud_items):
         if idx in removed:
             continue

@@ -102,6 +102,31 @@ class OverlayCover:
         return asdict(self)
 
 
+import re
+
+_TRAILING_KEYBIND_RE = re.compile(r"\s+\[[A-Za-z][A-Za-z0-9 _/+.-]{1,28}\]\s*$")
+_KEYBIND_REQUIRED_TAIL_RE = re.compile(
+    r"(?:\b(?:press|hold|tap|use|with|or|and)|[+/:])\s*$",
+    re.I,
+)
+
+
+def clean_hud_keybind_label(text: str, kind: str = "hud") -> str:
+    """Strip redundant trailing engine action tags (e.g. ``[Hide Show Pet]``) on compact HUD labels."""
+    raw = str(text or "")
+    if kind != "hud" or len(raw) > 56:
+        return raw
+    m = _TRAILING_KEYBIND_RE.search(raw)
+    if not m:
+        return raw
+    prefix = raw[: m.start()].rstrip()
+    if len(re.findall(r"[A-Za-z]", prefix)) < 3:
+        return raw
+    if _KEYBIND_REQUIRED_TAIL_RE.search(prefix):
+        return raw
+    return prefix
+
+
 def estimate_cover_box(
     x: int,
     y: int,
@@ -128,7 +153,7 @@ def estimate_cover_box(
     pad_est = 24 if is_dlg else 16
     desired_text_w = int(math.ceil(text_len * char_w)) + pad_est
     if is_dlg:
-        max_w = int(mon_w * 0.64)
+        max_w = int(mon_w * 0.58)
         min_w = int(mon_w * 0.42)
         target_w = max(w, min_w, min(max_w, desired_text_w))
         cx = x + w / 2.0
@@ -164,7 +189,7 @@ def estimate_cover_box(
     else:
         needed_h = wrapped_lines * line_h + 10
         nh = max(24, min(max(24, mon_h - 16), needed_h))
-        if placement == "above":
+        if placement == "above" and wrapped_lines <= 2 and nh <= 48:
             ny = y - nh - 4
             if ny < 4:
                 ny = min(mon_h - nh - 4, y + h + 4)
@@ -235,6 +260,7 @@ def build_overlay_covers(
             continue
 
         text = str(blk.get("display_translation") or blk.get("sentence_translation") or "").strip()
+        text = clean_hud_keybind_label(text, kind=kind)
         if not text:
             continue
 
@@ -677,6 +703,7 @@ class OverlayHUDManager:
                         # Measure text with DT_CALCRECT; expand height or step font down to 12px
                         hfont = None
                         old_font = None
+                        measured_h = 0
                         while True:
                             cand_font = gdi32.CreateFontW(
                                 -font_px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
@@ -692,7 +719,8 @@ class OverlayHUDManager:
 
                             calc_rc = wintypes.RECT(0, 0, inner_w, 0)
                             user32.DrawTextW(hdc, cov.text, -1, ctypes.byref(calc_rc), dt_flags | DT_CALCRECT)
-                            needed_h = int(calc_rc.bottom - calc_rc.top) + pad_y * 2
+                            measured_h = int(calc_rc.bottom - calc_rc.top)
+                            needed_h = measured_h + pad_y * 2
                             if needed_h <= draw_h:
                                 break
                             if needed_h <= max_box_h:
@@ -714,7 +742,9 @@ class OverlayHUDManager:
                             gdi32.DeleteObject(box_brush)
                             gdi32.DeleteObject(border_pen)
 
-                            trc = wintypes.RECT(draw_x + pad_x, draw_y + pad_y, draw_x + draw_w - pad_x, draw_y + draw_h - pad_y)
+                            inner_h = max(1, draw_h - pad_y * 2)
+                            v_off = max(0, (inner_h - measured_h) // 2)
+                            trc = wintypes.RECT(draw_x + pad_x, draw_y + pad_y + v_off, draw_x + draw_w - pad_x, draw_y + draw_h - pad_y)
                             gdi32.SetTextColor(hdc, COLOR_TEXT_LIGHT)
                             user32.DrawTextW(hdc, cov.text, -1, ctypes.byref(trc), dt_flags)
                         else:
