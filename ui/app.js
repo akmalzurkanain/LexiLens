@@ -1690,6 +1690,39 @@ function bindEvents() {
     });
   }
 
+  if ($("downloadBugSnapshotBtn")) {
+    $("downloadBugSnapshotBtn").addEventListener("click", async () => {
+      const btn = $("downloadBugSnapshotBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch(`/api/logs/snapshot?t=${Date.now()}`);
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const errJson = await res.json();
+            detail = errJson.detail || errJson.error || detail;
+          } catch (_) {}
+          showToast(`Bug Snapshot unavailable: ${detail}`);
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "lexilens-snapshot.zip";
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast("Downloaded Bug Snapshot (.zip) — attach it straight into chat!");
+      } catch (err) {
+        showToast(`Bug Snapshot failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
   if ($("openLogsFolderBtn")) {
     $("openLogsFolderBtn").addEventListener("click", async () => {
       try {

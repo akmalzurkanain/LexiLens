@@ -185,12 +185,13 @@ def estimate_cover_box(
     line_h = max(16, int(round(font_px * 1.38)))
     if is_dlg:
         needed_h = wrapped_lines * line_h + 14
-        nh = max(min(h, 140), 42, needed_h)
+        max_dlg_h = max(140, int(mon_h * 0.24))
+        nh = max(min(h, max_dlg_h), 42, needed_h)
         nh = min(nh, max(28, mon_h - 16))
         ny = max(4, min(mon_h - nh - 4, y))
     else:
-        needed_h = wrapped_lines * line_h + 10
-        nh = max(24, min(max(24, mon_h - 16), needed_h))
+        needed_h = wrapped_lines * line_h + (6 if wrapped_lines == 1 else 10)
+        nh = max(22, min(max(22, mon_h - 16), needed_h))
         if placement == "above" and wrapped_lines <= 2 and nh <= 48:
             ny = y - nh - 4
             if ny < 4:
@@ -205,7 +206,7 @@ def resolve_cover_overlaps(
     covers: List[OverlayCover],
     mon_w: int,
     mon_h: int,
-    gap: int = 6,
+    gap: int = 4,
     max_nudge: int = 56,
 ) -> List[OverlayCover]:
     """Nudge colliding boxes vertically so English labels never stack far from their source text."""
@@ -222,7 +223,12 @@ def resolve_cover_overlaps(
                 continue
             prev_bottom = prev.y + prev.h
             if cur.y < prev_bottom + gap and prev.y < cur.y + cur.h + gap:
-                new_y = min(orig_y + max_nudge, prev_bottom + gap)
+                pair_max_nudge = (
+                    min(max_nudge, 14)
+                    if (prev.kind == "hud" and cur.kind == "hud" and prev.h <= 32 and cur.h <= 32)
+                    else max_nudge
+                )
+                new_y = min(orig_y + pair_max_nudge, prev_bottom + gap)
                 if new_y + cur.h <= mon_h - 4:
                     cur.y = new_y
                 else:
@@ -240,6 +246,7 @@ def build_overlay_covers(
     show_speaker: bool = True,
     font_scale: float = 1.0,
     placement: str = "cover",
+    apply_overlap_resolution: bool = True,
 ) -> List[OverlayCover]:
     """Project analyzed OCR blocks from ``capture_region`` coordinates onto ``monitor``."""
     mon_left = int(monitor.get("left", 0))
@@ -286,20 +293,22 @@ def build_overlay_covers(
             align = "left"
 
         if kind == "dialogue":
-            pad_x, pad_y = 10, 4
+            pad_x, pad_top, pad_bottom = 10, 6, 14
             raw_x = max(0, int(round(abs_x - mon_left - pad_x)))
-            raw_y = max(0, int(round(abs_y - mon_top - pad_y)))
+            raw_y = max(0, int(round(abs_y - mon_top - pad_top)))
             raw_w = max(40, int(round(abs_w + pad_x * 2)))
-            raw_h = max(24, int(round(abs_h + pad_y * 2)))
+            raw_h = max(24, int(round(abs_h + pad_top + pad_bottom)))
         else:
-            # Icon-safe inward padding: never bleed outward onto adjacent keycaps or icons
+            # Icon-safe inward padding: keep right edge tight against keycaps/icons
             pad_x, pad_y = 2, 2
             if align == "left":
                 raw_x = max(0, int(round(abs_x - mon_left)))
                 raw_w = max(28, int(round(abs_w + pad_x)))
             elif align == "right":
-                raw_x = max(0, int(round(abs_x - mon_left - pad_x)))
-                raw_w = max(28, int(round(abs_w + pad_x)))
+                # Expand strictly leftward so leading JP glyph is covered while [RB]+[Y] stays clear
+                left_pad = max(14, int(round(abs_h * 0.7)))
+                raw_x = max(0, int(round(abs_x - mon_left - left_pad)))
+                raw_w = max(28, int(round(abs_w + left_pad + pad_x)))
             else:
                 raw_x = max(0, int(round(abs_x - mon_left - pad_x)))
                 raw_w = max(28, int(round(abs_w + pad_x * 2)))
@@ -343,7 +352,9 @@ def build_overlay_covers(
                 norm_h=round(lh / mon_h, 4),
             )
         )
-    return resolve_cover_overlaps(covers, mon_w=mon_w, mon_h=mon_h, gap=6)
+    if not apply_overlap_resolution:
+        return covers
+    return resolve_cover_overlaps(covers, mon_w=mon_w, mon_h=mon_h, gap=4)
 
 
 class OverlayHUDManager:

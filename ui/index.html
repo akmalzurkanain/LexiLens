@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LexiLens — Game &amp; Media Companion</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.3.6" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.3.7" />
 </head>
 <body>
   <!-- Single Clean Header -->
@@ -13,7 +13,7 @@
       <div class="brand">
         <span class="brand-mark">L</span>
         <span class="brand-title">LexiLens</span>
-        <span id="appVersionBadge" class="version-badge" title="Installed LexiLens version">v1.3.6</span>
+        <span id="appVersionBadge" class="version-badge" title="Installed LexiLens version">v1.3.7</span>
         <span id="liveStatusPill" class="status-dot-pill" title="Monitor 1 → Monitor 2 Live Sync">
           <span class="dot"></span>
           <span id="liveStatusText">Live</span>
@@ -559,6 +559,7 @@
         <div class="topbar-right">
           <button id="copyQuickReportBtn" class="btn btn-primary btn-sm" type="button" title="Copy compact Markdown report to paste straight into chat">📋 Copy Quick Report</button>
           <button id="exportLogsZipBtn" class="btn btn-secondary btn-sm" type="button" title="Download compact diagnostics .zip (summary + logs)">📦 Export .zip</button>
+          <button id="downloadBugSnapshotBtn" class="btn btn-secondary btn-sm" type="button" title="Download annotated game frame (OCR + overlay boxes) + frame debug JSON + logs .zip">📸 Bug Snapshot</button>
           <button id="openLogsFolderBtn" class="btn btn-ghost btn-sm" type="button" title="Open logs folder in File Explorer">📁 Open Folder</button>
           <button id="refreshLogsBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
           <button id="copyLogsBtn" class="btn btn-ghost btn-sm" type="button">Copy Raw</button>
@@ -591,6 +592,6 @@
 
   <div id="toastContainer" class="toast-container"></div>
   <audio id="ttsAudioPlayer" hidden></audio>
-  <script src="/static/app.js?v=1.3.6"></script>
+  <script src="/static/app.js?v=1.3.7"></script>
 </body>
 </html>

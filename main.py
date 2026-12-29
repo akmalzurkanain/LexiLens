@@ -68,6 +68,7 @@ from game_profiles import (
 from glossary_manager import GlossaryManager
 from logger_utils import (
     LOGS_DIR,
+    build_debug_snapshot_zip,
     build_diagnostics_summary,
     build_diagnostics_zip,
     get_logger,
@@ -271,6 +272,7 @@ class CompanionRuntime:
         self.reveal_all_default = False
         self.latest_capture: Optional[Dict[str, Any]] = None
         self._last_capture_region: Optional[CaptureRegion] = None
+        self._last_debug_frame: Optional[Dict[str, Any]] = None
         self._last_autowatch_signature: str = ""
         self._last_autowatch_sentences: Set[str] = set()
         self.ws_clients: Set[WebSocket] = set()
@@ -919,7 +921,9 @@ class CompanionRuntime:
                 self._last_shown_dialogue_jp = ""
                 self._last_shown_dialogue_en = ""
 
-        raw_covers = build_overlay_covers(
+        import copy as _copy
+
+        pre_nudge_covers = build_overlay_covers(
             blocks=cover_blocks,
             capture_region=cap_dict,
             monitor=overlay_rect,
@@ -927,10 +931,16 @@ class CompanionRuntime:
             show_speaker=self.overlay_hud.show_speaker,
             font_scale=self.overlay_hud.font_scale,
             placement=self.overlay_hud.placement,
+            apply_overlap_resolution=False,
         )
         mon_size = (
             int(overlay_rect.get("width", 1920)),
             int(overlay_rect.get("height", 1080)),
+        )
+        raw_covers = resolve_cover_overlaps(
+            [_copy.copy(c) for c in pre_nudge_covers],
+            mon_size[0],
+            mon_size[1],
         )
         raw_covers = self.scene_learner.stabilize_covers(game_key, raw_covers, mon_size[0], mon_size[1])
         cover_sources: List[str] = []
@@ -971,9 +981,9 @@ class CompanionRuntime:
                 self._last_shown_dialogue_jp = ""
                 self._last_shown_dialogue_en = ""
 
-        if covers and not dialogue_settling:
-            obs_sources = [src_by_jp.get(c.source_jp, "gloss") for c in covers]
-            self.scene_learner.observe(game_key, covers, obs_sources)
+        if pre_nudge_covers and not dialogue_settling:
+            pre_obs_sources = [src_by_jp.get(c.source_jp, "gloss") for c in pre_nudge_covers]
+            self.scene_learner.observe(game_key, pre_nudge_covers, pre_obs_sources)
 
         if source == "auto_watch" and covers and not dialogue_settling:
             self.menu_recall.remember(image, covers, blocks, primary_idx, primary_analysis)
@@ -1018,11 +1028,27 @@ class CompanionRuntime:
         with self._lock:
             self.latest_capture = payload
             self._last_capture_region = capture_region
+            self._last_debug_frame = {
+                "timestamp": ts,
+                "image": image,
+                "raw_regions": raw_regions,
+                "regions": regions,
+                "blocks": blocks,
+                "overlay_covers": cover_dicts,
+                "overlay_rect": dict(overlay_rect),
+            }
             if sig and not dialogue_settling:
                 self._last_autowatch_signature = sig
                 self._last_autowatch_sentences = sentence_set
         self.schedule_broadcast({"type": "capture_update", "payload": payload})
         return payload
+
+    def get_last_debug_frame(self) -> Optional[Dict[str, Any]]:
+        """Return a shallow snapshot of the latest processed frame for on-demand Bug Snapshot."""
+        with self._lock:
+            if not self._last_debug_frame:
+                return None
+            return dict(self._last_debug_frame)
 
     _DLG_DONE_PUNCT = ("。", "！", "？", "!", "?", "…", "‥", "」", "』", ")", "）", "~", "～", ".")
     _DLG_TAIL_NOISE_RE = re.compile(r"[・,、\-_=+ー`'\"》〉>\]）】\d]+$")
@@ -2208,6 +2234,24 @@ def _create_starlette_app() -> Starlette:
             },
         )
 
+    async def logs_snapshot(_req: Request) -> Response:
+        frame = runtime.get_last_debug_frame()
+        if frame is None:
+            return JSONResponse(
+                {"detail": "No captured frame yet. Run a capture or enable Auto-Watch first."},
+                status_code=404,
+                headers=_NO_CACHE_HEADERS,
+            )
+        zip_bytes, filename = build_debug_snapshot_zip(runtime.handle_status(), frame)
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                **_NO_CACHE_HEADERS,
+            },
+        )
+
     async def logs_open_folder(_req: Request) -> JSONResponse:
         opened, message = open_logs_folder()
         return JSONResponse({"opened": opened, "path": str(LOGS_DIR), "message": message})
@@ -2256,6 +2300,7 @@ def _create_starlette_app() -> Starlette:
         Route("/api/logs", logs_endpoint, methods=["GET"]),
         Route("/api/logs/summary", logs_summary, methods=["GET"]),
         Route("/api/logs/bundle", logs_bundle, methods=["GET"]),
+        Route("/api/logs/snapshot", logs_snapshot, methods=["GET"]),
         Route("/api/logs/open-folder", logs_open_folder, methods=["POST"]),
     ]
     if UI_DIR.exists():
@@ -2601,6 +2646,25 @@ def _create_fastapi_app() -> Any:
     @fast.get("/api/logs/bundle")
     def get_logs_bundle() -> Response:
         zip_bytes, filename = build_diagnostics_zip(runtime.handle_status())
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                **_NO_CACHE_HEADERS,
+            },
+        )
+
+    @fast.get("/api/logs/snapshot")
+    def get_logs_snapshot() -> Response:
+        frame = runtime.get_last_debug_frame()
+        if frame is None:
+            return JSONResponse(
+                {"detail": "No captured frame yet. Run a capture or enable Auto-Watch first."},
+                status_code=404,
+                headers=_NO_CACHE_HEADERS,
+            )
+        zip_bytes, filename = build_debug_snapshot_zip(runtime.handle_status(), frame)
         return Response(
             content=zip_bytes,
             media_type="application/zip",

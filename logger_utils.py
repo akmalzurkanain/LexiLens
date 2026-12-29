@@ -222,6 +222,225 @@ def build_diagnostics_zip(
     return buf.getvalue(), filename
 
 
+def _draw_rect_border_rgb(
+    buf: bytearray,
+    width: int,
+    height: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    color: Tuple[int, int, int],
+    thickness: int = 2,
+) -> None:
+    if width <= 0 or height <= 0 or w <= 0 or h <= 0:
+        return
+    r, g, b = color
+    x1 = max(0, min(width - 1, int(x)))
+    y1 = max(0, min(height - 1, int(y)))
+    x2 = max(x1, min(width - 1, int(x + w - 1)))
+    y2 = max(y1, min(height - 1, int(y + h - 1)))
+    row_bytes = width * 3
+    t = max(1, int(thickness))
+    span_w = x2 - x1 + 1
+    top_slice = bytes((r, g, b)) * span_w
+
+    for dy in range(t):
+        for py in (y1 + dy, y2 - dy):
+            if 0 <= py < height:
+                start = py * row_bytes + x1 * 3
+                buf[start : start + span_w * 3] = top_slice
+    for py in range(y1, y2 + 1):
+        base = py * row_bytes
+        for dx in range(t):
+            for px in (x1 + dx, x2 - dx):
+                if 0 <= px < width:
+                    idx = base + px * 3
+                    buf[idx] = r
+                    buf[idx + 1] = g
+                    buf[idx + 2] = b
+
+
+def _extract_rect_xywh(
+    item: Dict[str, Any],
+    img_w: int,
+    img_h: int,
+    overlay_rect: Optional[Dict[str, Any]] = None,
+    is_overlay_cover: bool = False,
+) -> Optional[Tuple[int, int, int, int]]:
+    if not isinstance(item, dict):
+        return None
+    if is_overlay_cover:
+        mon_w = float((overlay_rect or {}).get("width") or img_w or 1)
+        mon_h = float((overlay_rect or {}).get("height") or img_h or 1)
+        if {"x", "y", "w", "h"}.issubset(item.keys()):
+            sx = img_w / max(1.0, mon_w)
+            sy = img_h / max(1.0, mon_h)
+            return (
+                int(round(float(item["x"]) * sx)),
+                int(round(float(item["y"]) * sy)),
+                int(round(float(item["w"]) * sx)),
+                int(round(float(item["h"]) * sy)),
+            )
+        return None
+    nb = item.get("norm_box")
+    if isinstance(nb, dict) and {"x", "y", "w", "h"}.issubset(nb.keys()):
+        return (
+            int(round(float(nb["x"]) * img_w)),
+            int(round(float(nb["y"]) * img_h)),
+            int(round(float(nb["w"]) * img_w)),
+            int(round(float(nb["h"]) * img_h)),
+        )
+    box = item.get("box")
+    if isinstance(box, (list, tuple)) and len(box) >= 4:
+        return (int(round(float(box[0]))), int(round(float(box[1]))), int(round(float(box[2]))), int(round(float(box[3]))))
+    return None
+
+
+def draw_debug_boxes_png(
+    image: Any,
+    raw_regions: Optional[List[Dict[str, Any]]] = None,
+    overlay_covers: Optional[List[Dict[str, Any]]] = None,
+    overlay_rect: Optional[Dict[str, Any]] = None,
+    max_size: Tuple[int, int] = (1280, 720),
+) -> bytes:
+    """Draw OCR (green), dialogue cover (cyan), and HUD cover (amber) boxes on a frame as PNG."""
+    from ocr_engine import SimpleRGBImage
+
+    if image is None:
+        return b""
+
+    if isinstance(image, SimpleRGBImage):
+        work = image.copy()
+    elif hasattr(image, "convert") and hasattr(image, "tobytes") and hasattr(image, "size"):
+        rgb_im = image.convert("RGB")
+        work = SimpleRGBImage(tuple(rgb_im.size), rgb_im.tobytes())
+    else:
+        return b""
+
+    orig_w, orig_h = work.size
+    if orig_w <= 0 or orig_h <= 0 or not work.rgb_bytes:
+        return b""
+
+    work.thumbnail(max_size)
+    w, h = work.size
+    if w <= 0 or h <= 0 or not work.rgb_bytes:
+        return b""
+
+    sx = w / max(1.0, float(orig_w))
+    sy = h / max(1.0, float(orig_h))
+    buf = bytearray(work.rgb_bytes)
+
+    # Green = raw WinRT OCR boxes
+    for reg in raw_regions or []:
+        rect = _extract_rect_xywh(reg, w, h)
+        if rect is None:
+            continue
+        if isinstance(reg.get("norm_box"), dict):
+            rx, ry, rw, rh = rect
+        else:
+            rx, ry, rw, rh = (
+                int(round(rect[0] * sx)),
+                int(round(rect[1] * sy)),
+                int(round(rect[2] * sx)),
+                int(round(rect[3] * sy)),
+            )
+        _draw_rect_border_rgb(buf, w, h, rx, ry, rw, rh, (34, 197, 94), thickness=2)
+
+    # Cyan = dialogue covers, Amber = HUD covers
+    for cov in overlay_covers or []:
+        rect = _extract_rect_xywh(cov, w, h, overlay_rect=overlay_rect, is_overlay_cover=True)
+        if rect is None:
+            continue
+        color = (56, 189, 248) if str(cov.get("kind") or "") == "dialogue" else (250, 204, 21)
+        _draw_rect_border_rgb(buf, w, h, rect[0], rect[1], rect[2], rect[3], color, thickness=2)
+
+    annotated = SimpleRGBImage((w, h), bytes(buf))
+    return annotated.to_png_bytes()
+
+
+def _trim_blocks_for_snapshot(blocks: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    trimmed: List[Dict[str, Any]] = []
+    for blk in blocks or []:
+        if not isinstance(blk, dict):
+            continue
+        trimmed.append(
+            {
+                "kind": blk.get("kind"),
+                "align": blk.get("align"),
+                "sentence": blk.get("sentence"),
+                "sentence_translation": blk.get("sentence_translation"),
+                "display_translation": blk.get("display_translation"),
+                "translation_source": blk.get("translation_source"),
+                "box": blk.get("box"),
+                "norm_box": blk.get("norm_box"),
+            }
+        )
+    return trimmed
+
+
+def build_debug_snapshot_zip(
+    status_snapshot: Optional[Dict[str, Any]] = None,
+    debug_frame: Optional[Dict[str, Any]] = None,
+) -> Tuple[bytes, str]:
+    """Bundle annotated frame PNG, frame_debug.json, summary.txt, and recent logs into a ZIP."""
+    import json
+
+    ensure_logging_configured()
+    status = status_snapshot or {}
+    hud = status.get("hud") or {}
+    frame = debug_frame or {}
+    ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(status.get("version") or hud.get("version") or "unknown"))
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    filename = f"lexilens-snapshot-v{ver}-{ts}.zip"
+
+    ov = hud.get("overlay") or {}
+    frame_debug = {
+        "captured_at": frame.get("timestamp"),
+        "version": ver,
+        "legend": {
+            "green": "raw_regions (WinRT OCR)",
+            "cyan": "dialogue overlay_covers",
+            "amber": "hud overlay_covers",
+        },
+        "active_settings": {
+            "game_preset": hud.get("game_preset"),
+            "scan_mode": hud.get("scan_mode"),
+            "auto_watch_interval": hud.get("auto_watch_interval"),
+            "overlay_db_only": hud.get("overlay_db_only"),
+            "wait_for_dialogue_settle": hud.get("wait_for_dialogue_settle"),
+            "overlay": ov,
+        },
+        "overlay_rect": frame.get("overlay_rect"),
+        "raw_regions": frame.get("raw_regions") or [],
+        "regions": frame.get("regions") or [],
+        "blocks": _trim_blocks_for_snapshot(frame.get("blocks")),
+        "overlay_covers": frame.get("overlay_covers") or [],
+    }
+
+    png_bytes = draw_debug_boxes_png(
+        image=frame.get("image"),
+        raw_regions=frame.get("raw_regions"),
+        overlay_covers=frame.get("overlay_covers"),
+        overlay_rect=frame.get("overlay_rect"),
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if png_bytes:
+            zf.writestr("snapshot_annotated.png", png_bytes)
+        zf.writestr("frame_debug.json", json.dumps(frame_debug, ensure_ascii=False, indent=2).encode("utf-8"))
+        zf.writestr(
+            "summary.txt",
+            build_diagnostics_summary(status_snapshot=status_snapshot, tail_lines=100).encode("utf-8"),
+        )
+        for name in ("install.log", "runtime.log"):
+            lp = LOGS_DIR / name
+            if lp.exists():
+                zf.write(lp, arcname=name)
+    return buf.getvalue(), filename
+
+
 def open_logs_folder() -> Tuple[bool, str]:
     """Open the local logs/ folder in Windows Explorer (safe no-op elsewhere)."""
     ensure_logging_configured()

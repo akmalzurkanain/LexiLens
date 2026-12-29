@@ -2881,3 +2881,289 @@ def test_ocr_worker_low_char_contrast_retry_and_batch_prune_learned_fixes(
     # One more crosses buffer (9 > 5+3): batch-pruned back to 5
     mgr._record_ocr_fix_locked("テスト項目8", "fuzzy", "Item 8")
     assert len(mgr._ocr_fixes_map) == 5
+
+
+def test_v137_no_doubled_multi_sentence_and_chapter_numeral_and_leading_digit_protection(
+    tmp_path: Path,
+) -> None:
+    db_dir = tmp_path / "dbs"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    db_path = db_dir / "v137.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (source TEXT PRIMARY KEY, translation TEXT NOT NULL, type TEXT, notes TEXT);
+            """
+        )
+        conn.executemany(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "初めて来た場所だしゆっくり見て回ろう。いろいろ発見があるかもしれないね。",
+                    "初めて来た場所だし、ゆっくり見て回ろう。いろいろ発見があるかもしれないね。",
+                    "",
+                    "dialogue",
+                    0,
+                    "This is my first time here, so let's take our time looking around. We might find all sorts of things.",
+                    "human",
+                    "batch",
+                ),
+                (
+                    "星絆の道のり・序",
+                    "星絆の道のり・序",
+                    "",
+                    "quest",
+                    0,
+                    "Starbond Path: Prelude",
+                    "human",
+                    "batch",
+                ),
+                (
+                    "シャルル村へ移動",
+                    "シャルル村へ移動",
+                    "",
+                    "hud",
+                    0,
+                    "Move to Charlulu Village",
+                    "human",
+                    "batch",
+                ),
+                (
+                    "{n}シャルル村へ移動",
+                    "{n}秒後にシャルル村へ移動",
+                    "",
+                    "hud",
+                    1,
+                    "Moving to Charlulu Village in {n}s",
+                    "human",
+                    "batch",
+                ),
+            ],
+        )
+        conn.commit()
+
+    mgr = TranslationDBManager(data_dir=db_dir, config_path=tmp_path / "tr.json")
+    mgr.load_active_db(db_path)
+
+    # 1. Multi-sentence split must never duplicate identical translation text
+    dup_hit = mgr.lookup("初めて来た場所だしゆっくり見て回ろう。いろいろ発見があるかもしれないよ。")
+    assert dup_hit is not None
+    txt = str(dup_hit["translation"])
+    assert txt.count("This is my first time here") == 1
+    multi_hit = mgr._lookup_multi_sentence_in_db("初めて来た場所だしゆっくり見て回ろう。いろいろ発見があるかもしれないよ。")
+    assert multi_hit is not None
+    assert str(multi_hit["translation"]).count("This is my first time here") == 1
+
+    # 2. Mismatched chapter suffix (・三 vs ・序) must NOT fuzzy-match Prelude
+    chap_hit = mgr.lookup("星絆の道のり・三")
+    assert chap_hit is None
+
+    # 3. Leading OCR digit noise prefers non-template exact match over {n}s timer template
+    nav_hit = mgr.lookup("9シャルル村へ移動")
+    assert nav_hit is not None
+    assert nav_hit["translation"] == "Move to Charlulu Village"
+
+
+def test_v137_dialogue_geometry_lock_3line_height_and_speaker_peel(tmp_path: Path) -> None:
+    import json
+    from ocr_engine import SimpleRGBImage
+    from overlay_hud import OverlayCover, estimate_cover_box
+    from overlay_stability import SceneLayoutLearner, StickyCoverTracker
+
+    # 1. 3-line dialogue height can expand past the old 140px cap up to ~24% of monitor height
+    _x, _y, _w, h_3line = estimate_cover_box(
+        x=460,
+        y=780,
+        w=1000,
+        h=190,
+        text="Line one is quite long and keeps going.\nLine two continues the thought nicely.\nLine three finishes the full paragraph.",
+        kind="dialogue",
+        align="center",
+        font_scale=0.9,
+        mon_w=1920,
+        mon_h=1080,
+    )
+    assert h_3line > 140
+    assert h_3line <= int(1080 * 0.24)
+
+    # 2. StickyCoverTracker locks fuller dialogue bbox when OCR drops Line 1 on same English line
+    img = SimpleRGBImage((64, 36), bytes([40, 40, 40] * (64 * 36)))
+    tracker = StickyCoverTracker()
+    full_cov = OverlayCover(
+        x=460, y=899, w=1000, h=82,
+        text="This is my first time here, let's look around.",
+        source_jp="初めて来た場所だしゆっくり見て回ろう。",
+        kind="dialogue", align="center",
+        norm_x=460 / 1920, norm_y=899 / 1080, norm_w=1000 / 1920, norm_h=82 / 1080,
+    )
+    tracker.merge_with_new(img, [full_cov], ["db"], monitor_size=(1920, 1080), frame_change=0.10)
+    dropped_line1 = OverlayCover(
+        x=500, y=944, w=920, h=38,
+        text="This is my first time here, let's look around.",
+        source_jp="ゆっくり見て回ろう。",
+        kind="dialogue", align="center",
+        norm_x=500 / 1920, norm_y=944 / 1080, norm_w=920 / 1920, norm_h=38 / 1080,
+    )
+    merged, _kept = tracker.merge_with_new(img, [dropped_line1], ["db"], monitor_size=(1920, 1080), frame_change=0.12)
+    assert len(merged) == 1
+    assert merged[0].y == 899
+    assert merged[0].h >= 82
+
+    # 3. Centered narrow speaker nameplate peels cleanly above wide dialogue lines
+    grouped = filter_and_group_regions(
+        [
+            {"id": 0, "text": "カニア", "box": [890, 818, 140, 32], "norm_box": {"x": 890 / 1920, "y": 818 / 1080, "w": 140 / 1920, "h": 32 / 1080}},
+            {"id": 1, "text": "ここは昔から続く港町なんだ。", "box": [520, 864, 880, 40], "norm_box": {"x": 520 / 1920, "y": 864 / 1080, "w": 880 / 1920, "h": 40 / 1080}},
+            {"id": 2, "text": "ゆっくりしていってくれよな。", "box": [540, 912, 840, 40], "norm_box": {"x": 540 / 1920, "y": 912 / 1080, "w": 840 / 1920, "h": 40 / 1080}},
+        ],
+        preset_id="azur-promilia",
+        scan_mode="all",
+    )
+    dialogues = [g for g in grouped if g.get("kind") == "dialogue"]
+    assert len(dialogues) == 1
+    assert dialogues[0].get("speaker") == "カニア"
+    assert "カニア" not in dialogues[0]["text"]
+
+    # 4. SceneLayoutLearner v2 discards stale v1 anchors on load
+    store = tmp_path / "scene_layouts.json"
+    store.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "games": {
+                    "azurpromiliajp.exe": {
+                        "anchors": {
+                            "クエスト": {"x": 0.05, "y": 0.25, "w": 0.1, "h": 0.03, "count": 10}
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    learner = SceneLayoutLearner(storage_path=store)
+    assert learner.get_summary("azurpromiliajp.exe")["anchor_count"] == 0
+
+
+def test_v137_right_side_choices_merge_left_align_and_right_keyhint_left_pad() -> None:
+    from overlay_hud import build_overlay_covers
+
+    # 1. Right-side wrapped dialogue choice (x=0.73) merges tightly and stays left-aligned
+    grouped = filter_and_group_regions(
+        [
+            {
+                "id": 0,
+                "text": "村長の話が聞きたいから、行かな",
+                "box": [1402, 620, 380, 30],
+                "norm_box": {"x": 1402 / 1920, "y": 620 / 1080, "w": 380 / 1920, "h": 30 / 1080},
+            },
+            {
+                "id": 1,
+                "text": "いよ。",
+                "box": [1404, 656, 70, 30],
+                "norm_box": {"x": 1404 / 1920, "y": 656 / 1080, "w": 70 / 1920, "h": 30 / 1080},
+            },
+            {
+                "id": 2,
+                "text": "マップ",
+                "box": [1740, 220, 110, 28],
+                "norm_box": {"x": 1740 / 1920, "y": 220 / 1080, "w": 110 / 1920, "h": 28 / 1080},
+            },
+        ],
+        preset_id="azur-promilia",
+        scan_mode="all",
+    )
+    choice = next(g for g in grouped if "村長の話" in g["text"])
+    assert choice["text"] == "村長の話が聞きたいから、行かないよ。"
+    assert choice["align"] == "left"
+
+    keyhint = next(g for g in grouped if g["text"] == "マップ")
+    assert keyhint["align"] == "right"
+
+    # 2. Right-aligned HUD key hint expands leftward (>= 14px) while keeping right edge tight
+    mon = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    cov = build_overlay_covers(
+        [
+            {
+                "sentence": "マップ",
+                "display_translation": "Map",
+                "kind": "hud",
+                "align": "right",
+                "box": [1740, 220, 110, 28],
+                "norm_box": {"x": 1740 / 1920, "y": 220 / 1080, "w": 110 / 1920, "h": 28 / 1080},
+            }
+        ],
+        None,
+        mon,
+    )[0]
+    assert cov.x <= 1740 - 14
+    assert cov.x + cov.w <= 1740 + 110 + 4
+
+
+def test_v137_bug_snapshot_endpoint_fastapi_and_starlette_parity(
+    hud_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import json
+    import zipfile
+    from ocr_engine import SimpleRGBImage
+
+    star_app = main._create_starlette_app()
+    star_client = TestClient(star_app)
+
+    # Clear debug frame -> both FastAPI and Starlette return 404
+    monkeypatch.setattr(main.runtime, "_last_debug_frame", None)
+    assert hud_client.get("/api/logs/snapshot").status_code == 404
+    assert star_client.get("/api/logs/snapshot").status_code == 404
+
+    # Process a sample frame so _last_debug_frame is populated
+    img = SimpleRGBImage((128, 72), bytes([32, 48, 64] * (128 * 72)))
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {
+            "language": "ja",
+            "text": "こんにちは",
+            "regions": [
+                {
+                    "id": 0,
+                    "text": "こんにちは",
+                    "box": [400, 900, 260, 42],
+                    "norm_box": {"x": 400 / 1920, "y": 900 / 1080, "w": 260 / 1920, "h": 42 / 1080},
+                }
+            ],
+            "region_count": 1,
+            "engine": "mock",
+            "processing_ms": 1.0,
+            "warning": None,
+        },
+    )
+    main.runtime.process_image_pipeline(image=img, source="manual")
+
+    for client in (hud_client, star_client):
+        resp = client.get("/api/logs/snapshot")
+        assert resp.status_code == 200
+        assert "application/zip" in resp.headers.get("content-type", "")
+        with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
+            names = set(zf.namelist())
+            assert "snapshot_annotated.png" in names
+            assert "frame_debug.json" in names
+            assert "summary.txt" in names
+            png = zf.read("snapshot_annotated.png")
+            assert png.startswith(b"\x89PNG\r\n\x1a\n")
+            dbg = json.loads(zf.read("frame_debug.json").decode("utf-8"))
+            assert len(dbg["raw_regions"]) == 1
+            assert dbg["legend"]["green"]
+

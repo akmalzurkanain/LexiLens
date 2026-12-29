@@ -190,14 +190,21 @@ def _union_boxes(items: List[Dict[str, Any]]) -> Tuple[Optional[List[int]], Opti
     return union_box, union_norm
 
 
-def _guess_alignment(cx: float, preset_id: str, cy: float) -> str:
+def _guess_alignment(cx: float, preset_id: str, cy: float, w: float = 0.0, x: float = 0.0) -> str:
     if preset_id == "azur-promilia":
         key_hints = GAME_PRESETS["azur-promilia"]["regions"].get("key_hints")
         if key_hints and _in_rect(cx, cy, key_hints, pad=0.04):
-            return "right"
+            # Keep wide right-side dialogue choice pills left-aligned so they stay inside the pill
+            is_compact_right_hint = x >= 0.80 or (0.0 < w < 0.16 and (x + w) >= 0.86)
+            return "right" if is_compact_right_hint else "left"
         quest = GAME_PRESETS["azur-promilia"]["regions"].get("quest_tracker")
         if quest and _in_rect(cx, cy, quest, pad=0.04):
             return "left"
+        if x >= 0.82 or (cx >= 0.82 and (w == 0.0 or w < 0.18)):
+            return "right"
+        if 0.30 <= cx <= 0.70 and cy >= 0.68:
+            return "center"
+        return "left"
     if cx >= 0.72:
         return "right"
     if 0.30 <= cx <= 0.70 and cy >= 0.68:
@@ -336,7 +343,7 @@ def filter_and_group_regions(
         else:
             item = dict(reg)
             item["kind"] = "hud"
-            item["align"] = _guess_alignment(cx, preset_id, cy)
+            item["align"] = _guess_alignment(cx, preset_id, cy, w=snb["w"], x=snb["x"])
             hud_items.append(item)
 
     result: List[Dict[str, Any]] = []
@@ -359,7 +366,7 @@ def filter_and_group_regions(
                     ecy = extra_snb["y"] + extra_snb["h"] / 2.0
                     item = dict(extra_reg)
                     item["kind"] = "hud"
-                    item["align"] = "center" if 0.30 <= ecx <= 0.70 else _guess_alignment(ecx, preset_id, ecy)
+                    item["align"] = "center" if 0.30 <= ecx <= 0.70 else _guess_alignment(ecx, preset_id, ecy, w=extra_snb["w"], x=extra_snb["x"])
                     hud_items.append(item)
                 else:
                     dialogue_rows.append((extra_reg, extra_snb))
@@ -373,7 +380,7 @@ def filter_and_group_regions(
                     ecy = extra_snb["y"] + extra_snb["h"] / 2.0
                     item = dict(extra_reg)
                     item["kind"] = "hud"
-                    item["align"] = "center" if 0.30 <= ecx <= 0.70 else _guess_alignment(ecx, preset_id, ecy)
+                    item["align"] = "center" if 0.30 <= ecx <= 0.70 else _guess_alignment(ecx, preset_id, ecy, w=extra_snb["w"], x=extra_snb["x"])
                     hud_items.append(item)
                 else:
                     dialogue_rows.append((extra_reg, extra_snb))
@@ -389,7 +396,7 @@ def filter_and_group_regions(
                 item = dict(spk_reg)
                 if _is_ui_action_word(str(spk_reg.get("text") or "")):
                     item["kind"] = "hud"
-                    item["align"] = "center" if 0.30 <= cx <= 0.70 else _guess_alignment(cx, preset_id, cy)
+                    item["align"] = "center" if 0.30 <= cx <= 0.70 else _guess_alignment(cx, preset_id, cy, w=spk_snb["w"], x=spk_snb["x"])
                 else:
                     item["kind"] = "speaker"
                     item["align"] = "center"
@@ -453,7 +460,24 @@ def filter_and_group_regions(
 
         # Pick largest/lowest group as primary dialogue, keep any other separated items as HUD
         groups.sort(key=lambda g: (sum(len(str(p[0].get("text") or "")) for p in g), g[0][1]["y"]), reverse=True)
-        main_grp = groups[0]
+        main_grp = sorted(groups[0], key=lambda pair: (pair[1]["y"], pair[1]["x"]))
+        # Peel off a narrow centered topmost speaker nameplate (e.g. カニア) accidentally grouped into dialogue
+        if len(main_grp) >= 2 and not speaker_text:
+            top_reg, top_snb = main_grp[0]
+            top_cx = float(top_snb["x"]) + float(top_snb["w"]) / 2.0
+            top_w = float(top_snb["w"])
+            top_bare = _UI_STRIP_RE.sub("", str(top_reg.get("text") or ""))
+            top_has_punct = any(p in str(top_reg.get("text") or "") for p in ("。", "！", "？", "!", "?"))
+            max_other_w = max(float(p[1]["w"]) for p in main_grp[1:])
+            if (
+                top_w <= 0.22
+                and 0.36 <= top_cx <= 0.64
+                and 1 <= len(top_bare) <= 10
+                and not top_has_punct
+                and max_other_w >= top_w * 1.6
+            ):
+                speaker_text = str(top_reg.get("text") or "").strip()
+                main_grp = main_grp[1:]
         regs_only = [p[0] for p in main_grp]
         union_box, union_norm = _union_boxes(regs_only)
         merged_text = "".join(str(r.get("text") or "").strip() for r in regs_only)
@@ -476,7 +500,7 @@ def filter_and_group_regions(
                 ecy = esnb["y"] + esnb["h"] / 2.0
                 item = dict(er)
                 item["kind"] = "hud"
-                item["align"] = _guess_alignment(ecx, preset_id, ecy)
+                item["align"] = _guess_alignment(ecx, preset_id, ecy, w=esnb["w"], x=esnb["x"])
                 hud_items.append(item)
 
     hud_items = _merge_wrapped_quest_lines(hud_items, preset_id=preset_id)
@@ -625,7 +649,7 @@ def _merge_wrapped_hud_paragraphs(
             continue
         x = float(nb.get("x", 0.0))
         y = float(nb.get("y", 0.0))
-        if x >= 0.72:
+        if x >= 0.86:
             continue
         if x <= 0.32 and float(nb.get("w", 0.0)) < 0.28 and 0.15 <= y <= 0.58:
             continue
@@ -649,23 +673,36 @@ def _merge_wrapped_hud_paragraphs(
         c_txt = str(cur_item.get("text") or "").strip()
 
         row_gap = float(c_nb["y"]) - (float(p_nb["y"]) + float(p_nb["h"]))
-        p_cx = float(p_nb["x"]) + float(p_nb["w"]) / 2.0
-        c_cx = float(c_nb["x"]) + float(c_nb["w"]) / 2.0
-        aligned = abs(float(c_nb["x"]) - float(p_nb["x"])) <= 0.035 or (
-            0.25 <= p_cx <= 0.75 and abs(c_cx - p_cx) <= 0.06 and float(p_nb["w"]) >= 0.18
-        )
+        p_x = float(p_nb["x"])
+        c_x = float(c_nb["x"])
+        dx = abs(c_x - p_x)
+        p_cx = p_x + float(p_nb["w"]) / 2.0
+        c_cx = c_x + float(c_nb["w"]) / 2.0
+        is_right_choice = p_x >= 0.60 or c_x >= 0.60
+        if is_right_choice:
+            aligned = p_x >= 0.60 and c_x >= 0.60 and dx <= 0.025
+            max_gap = 0.016
+            min_p_len = 8
+            min_c_len = 2 if c_txt.endswith(("。", "！", "？", "!", "?")) else 3
+        else:
+            aligned = dx <= 0.035 or (
+                0.25 <= p_cx <= 0.75 and abs(c_cx - p_cx) <= 0.06 and float(p_nb["w"]) >= 0.18
+            )
+            max_gap = 0.018
+            min_p_len = 10
+            min_c_len = 3
         c_h = float(c_nb.get("h", 0.0))
         min_h = min(last_line_h, c_h)
         max_h = max(last_line_h, c_h)
         similar_height = min_h > 0.0 and (max_h / min_h) <= 1.55
 
         can_merge = (
-            len(p_txt) >= 10
+            len(p_txt) >= min_p_len
             and not p_txt.endswith(("。", "！", "？", "!", "?"))
-            and len(c_txt) >= 3
+            and len(c_txt) >= min_c_len
             and not _is_ui_action_word(c_txt)
             and not c_txt.startswith(_PARAGRAPH_STOP_PREFIXES)
-            and 0.0 <= row_gap <= 0.018
+            and 0.0 <= row_gap <= max_gap
             and aligned
             and similar_height
         )

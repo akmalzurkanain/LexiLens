@@ -334,13 +334,31 @@ class StickyCoverTracker:
                     if box_iou(nb, sc.norm_box) >= 0.30 or _center_inside(nb, sc.norm_box) or _center_inside(sc.norm_box, nb):
                         match_idx = a_idx
                         break
+                if match_idx is None and cov.kind == "dialogue":
+                    cov_txt_l = cov.text.strip().lower()
+                    if cov_txt_l:
+                        for a_idx, sc in enumerate(alive):
+                            if a_idx in used_alive_idxs or sc.cover.kind != "dialogue":
+                                continue
+                            if sc.cover.text.strip().lower() == cov_txt_l:
+                                match_idx = a_idx
+                                break
 
                 if match_idx is not None:
                     sc = alive[match_idx]
                     used_alive_idxs.add(match_idx)
                     old_prio = _SOURCE_PRIORITY.get(sc.translation_source, 0)
                     same_text = cov.text.strip().lower() == sc.cover.text.strip().lower()
-                    if old_prio > new_prio or (old_prio == new_prio and same_text):
+                    if cov.kind == "dialogue" and same_text and old_prio == new_prio:
+                        old_bottom = sc.cover.y + sc.cover.h
+                        new_bottom = cov.y + cov.h
+                        expands = cov.y < sc.cover.y - 4 or new_bottom > old_bottom + 6
+                        if not expands:
+                            sc.last_seen = ts
+                            merged_items.append(sc)
+                            preserved += 1
+                            continue
+                    elif old_prio > new_prio or (old_prio == new_prio and same_text):
                         # Keep existing verified cover to prevent downgrading to gloss or box jitter on identical text
                         sc.last_seen = ts
                         merged_items.append(sc)
@@ -677,7 +695,7 @@ class SceneLayoutLearner:
             return
         try:
             raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("games"), dict):
+            if isinstance(raw, dict) and int(raw.get("version", 1)) == 2 and isinstance(raw.get("games"), dict):
                 with self._lock:
                     self._games = raw["games"]
         except Exception:
@@ -688,7 +706,7 @@ class SceneLayoutLearner:
             return
         try:
             self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"version": 1, "games": self._games}
+            payload = {"version": 2, "games": self._games}
             tmp_path = self.storage_path.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp_path.replace(self.storage_path)

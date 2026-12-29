@@ -200,6 +200,19 @@ CREATE TABLE IF NOT EXISTS ocr_fixes (
 MAX_OCR_FIX_ROWS = 5000
 MAX_OCR_FIX_PRUNE_BUFFER = 400
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])")
+_CHAPTER_NUMERAL_RE = re.compile(r"[・･\-－:：]\s*([一二三四五六七八九十百序前後上下甲乙丙丁\d]+)\s*$")
+_LEADING_DIGIT_NOISE_RE = re.compile(r"^[0-9０-９・•◆◇\-_=+]+")
+
+
+def _extract_chapter_suffix(text: str) -> str:
+    """Extract trailing chapter/part numeral after '・'/'-'/'：' from raw pre-folded text."""
+    m = _CHAPTER_NUMERAL_RE.search((text or "").strip())
+    return m.group(1) if m else ""
+
+
+def _has_mismatched_chapter_suffix(suf_a: str, suf_b: str) -> bool:
+    """Return True when both texts end in explicit chapter/part suffixes that differ (e.g. 三 vs 序)."""
+    return bool(suf_a) and bool(suf_b) and suf_a != suf_b
 
 
 def normalize_text(text: str) -> str:
@@ -744,6 +757,8 @@ class TranslationDBManager:
         self._bare_map: Dict[str, Tuple[str, str, Optional[str]]] = {}
         self._bare_sorted_keys: List[str] = []
         self._length_buckets: Dict[int, List[Tuple[str, str, str]]] = {}
+        self._folded_chapter_suffix: Dict[str, str] = {}
+        self._bare_chapter_suffix: Dict[str, str] = {}
         self._trigram_entries: List[Tuple[str, str, str]] = []
         self._trigram_index: Dict[str, List[int]] = {}
         self._names_map: Dict[str, str] = {}
@@ -904,6 +919,8 @@ class TranslationDBManager:
                 self._bare_map.clear()
                 self._bare_sorted_keys.clear()
                 self._length_buckets.clear()
+                self._folded_chapter_suffix.clear()
+                self._bare_chapter_suffix.clear()
                 self._names_map.clear()
                 self._names_types.clear()
                 self._names_bare_map.clear()
@@ -917,6 +934,8 @@ class TranslationDBManager:
         folded_candidates: Dict[str, List[Tuple[str, str, Optional[str]]]] = {}
         bare_candidates: Dict[str, List[Tuple[str, str, Optional[str]]]] = {}
         buckets: Dict[int, List[Tuple[str, str, str]]] = {}
+        folded_chapter_suffix: Dict[str, str] = {}
+        bare_chapter_suffix: Dict[str, str] = {}
         names_map: Dict[str, str] = {}
         names_types: Dict[str, str] = {}
         names_bare_map: Dict[str, str] = {}
@@ -951,6 +970,7 @@ class TranslationDBManager:
                     tier = str(row["tier"] or "machine").lower()
                     loaded_lines += 1
 
+                    chap_suf = _extract_chapter_suffix(src_txt or raw_key)
                     # Re-normalize key while preserving {n}/{player} placeholders
                     tmpl_key = self._renorm_template_key(raw_key or src_txt)
                     lit_key = normalize_key(src_txt) if src_txt else tmpl_key
@@ -960,9 +980,21 @@ class TranslationDBManager:
                             exact[tmpl_key] = (tr_s, tier, spk)
                         fk = fold_key(tmpl_key)
                         folded_candidates.setdefault(fk, []).append((tr_s, tier, spk))
+                        if chap_suf:
+                            prev_fs = folded_chapter_suffix.get(fk)
+                            if prev_fs is None:
+                                folded_chapter_suffix[fk] = chap_suf
+                            elif prev_fs != chap_suf:
+                                folded_chapter_suffix[fk] = ""
                         bk = bare_key(tmpl_key)
                         if bk:
                             bare_candidates.setdefault(bk, []).append((tr_s, tier, spk))
+                            if chap_suf:
+                                prev_bs = bare_chapter_suffix.get(bk)
+                                if prev_bs is None:
+                                    bare_chapter_suffix[bk] = chap_suf
+                                elif prev_bs != chap_suf:
+                                    bare_chapter_suffix[bk] = ""
                         buckets.setdefault(len(fk), []).append((fk, tr_s, tier))
 
                     if lit_key:
@@ -1031,6 +1063,8 @@ class TranslationDBManager:
             self._bare_map = bare
             self._bare_sorted_keys = sorted(bare.keys())
             self._length_buckets = buckets
+            self._folded_chapter_suffix = folded_chapter_suffix
+            self._bare_chapter_suffix = bare_chapter_suffix
             self._trigram_entries = trigram_entries
             self._trigram_index = trigram_index
             self._names_map = names_map
@@ -1228,9 +1262,12 @@ class TranslationDBManager:
                 if len(candidates) >= FUZZY_CANDIDATE_LIMIT:
                     break
 
+            query_chap = _extract_chapter_suffix(text)
             best_ratio = 0.0
             best_entry: Optional[Tuple[str, str, str]] = None
             for ek, tr_s, tier in candidates:
+                if query_chap and _has_mismatched_chapter_suffix(query_chap, self._folded_chapter_suffix.get(ek, "")):
+                    continue
                 sm = difflib.SequenceMatcher(None, fk, ek)
                 if sm.quick_ratio() < FUZZY_MIN_RATIO:
                     continue
@@ -1279,17 +1316,21 @@ class TranslationDBManager:
             for entry_idx in self._trigram_index[tri]:
                 counts[entry_idx] += 1
 
+        query_chap = _extract_chapter_suffix(text)
         is_long_line = len(bk) >= 18
         min_hits = max(2, len(active_tris) // (4 if is_long_line else 3))
         best_score = 0.0
         best_rank = -1
         best_len_diff = 999999
         best_tr: Optional[str] = None
+        best_len_ratio = 1.0
 
         for entry_idx, hit_count in counts.most_common(40):
             if hit_count < min_hits:
                 break
             cand_bk, tr_s, tier = self._trigram_entries[entry_idx]
+            if query_chap and _has_mismatched_chapter_suffix(query_chap, self._bare_chapter_suffix.get(cand_bk, "")):
+                continue
             sm = difflib.SequenceMatcher(None, bk, cand_bk)
             full_ratio = sm.ratio()
             longest = sm.find_longest_match(0, len(bk), 0, len(cand_bk)).size
@@ -1331,6 +1372,7 @@ class TranslationDBManager:
                 best_rank = tier_rank
                 best_len_diff = len_diff
                 best_tr = tr_s
+                best_len_ratio = len(cand_bk) / max(1, len(bk))
 
         if best_tr is None:
             return None
@@ -1338,6 +1380,7 @@ class TranslationDBManager:
             "translation": format_key_prompts(fill_template(best_tr, tmpl)),
             "match_kind": "trigram",
             "score": round(best_score, 3),
+            "length_ratio": round(best_len_ratio, 3),
             "source": "db",
         }
 
@@ -1346,7 +1389,7 @@ class TranslationDBManager:
         text: str,
         player_name: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Split multi-sentence blocks on terminal punctuation and join matched DB translations."""
+        """Split multi-sentence blocks on terminal punctuation and join distinct DB translations."""
         raw = (text or "").strip()
         if not raw or not (self._exact_map or self._literal_map):
             return None
@@ -1364,7 +1407,8 @@ class TranslationDBManager:
         if total_jp <= 0:
             return None
 
-        matched_translations: List[str] = []
+        distinct_translations: List[str] = []
+        seen_norms: List[str] = []
         matched_jp = 0
         matched_count = 0
         for clause, jp_len in clauses:
@@ -1376,13 +1420,43 @@ class TranslationDBManager:
                 if hit is None:
                     hit = self._lookup_trigram_in_db(c_trim or clause, player_name=player_name)
             if hit is not None and hit.get("translation"):
-                matched_translations.append(str(hit["translation"]).strip())
+                tr_txt = str(hit["translation"]).strip()
+                tr_norm = re.sub(r"\s+", " ", tr_txt).lower()
+                if not tr_norm:
+                    continue
                 matched_jp += jp_len
                 matched_count += 1
+                is_dup = False
+                replace_idx: Optional[int] = None
+                for i, prev_norm in enumerate(seen_norms):
+                    if tr_norm == prev_norm:
+                        is_dup = True
+                        break
+                    if len(tr_norm) >= 12 and tr_norm in prev_norm:
+                        is_dup = True
+                        break
+                    if len(prev_norm) >= 12 and prev_norm in tr_norm:
+                        replace_idx = i
+                        break
+                if is_dup:
+                    continue
+                if replace_idx is not None:
+                    distinct_translations[replace_idx] = tr_txt
+                    seen_norms[replace_idx] = tr_norm
+                else:
+                    distinct_translations.append(tr_txt)
+                    seen_norms.append(tr_norm)
 
-        if matched_count < 2 or (matched_jp / total_jp) < 0.70:
+        if matched_count < 2 or (matched_jp / total_jp) < 0.70 or not distinct_translations:
             return None
-        joined = " ".join(t for t in matched_translations if t).strip()
+        if len(distinct_translations) == 1:
+            return {
+                "translation": format_key_prompts(distinct_translations[0]),
+                "match_kind": "trigram",
+                "score": 0.88,
+                "source": "db",
+            }
+        joined = " ".join(t for t in distinct_translations if t).strip()
         if not joined:
             return None
         return {
@@ -1537,7 +1611,28 @@ class TranslationDBManager:
             result: Optional[Dict[str, Any]] = None
             trimmed = ""
             if self._exact_map or self._literal_map:
-                result = self._lookup_single_in_db(raw, player_name=player_name)
+                if _LEADING_DIGIT_NOISE_RE.match(raw):
+                    cand_trim = strip_ocr_edge_noise(raw)
+                    if cand_trim:
+                        trimmed = cand_trim
+                        t_tmpl = templatize(cand_trim, player_name=player_name)
+                        t_lit = normalize_key(cand_trim)
+                        if "{n}" not in t_tmpl.key:
+                            t_hit = self._lookup_single_in_db(cand_trim, player_name=player_name)
+                            if t_hit is not None and t_hit.get("match_kind") in ("exact", "literal", "folded", "bare"):
+                                result = {
+                                    **t_hit,
+                                    "match_kind": f"{t_hit['match_kind']}+trimmed",
+                                }
+                        elif t_lit in self._literal_map:
+                            result = {
+                                "translation": format_key_prompts(self._literal_map[t_lit][0]),
+                                "match_kind": "literal+trimmed",
+                                "score": 1.0,
+                                "source": "db",
+                            }
+                if result is None:
+                    result = self._lookup_single_in_db(raw, player_name=player_name)
                 if result is None:
                     base, suffix = strip_count_suffix(raw)
                     if suffix:
@@ -1549,7 +1644,8 @@ class TranslationDBManager:
                                 "match_kind": f"{base_hit['match_kind']}+count",
                             }
                 if result is None:
-                    trimmed = strip_ocr_edge_noise(raw)
+                    if not trimmed:
+                        trimmed = strip_ocr_edge_noise(raw)
                     if trimmed:
                         trim_hit = self._lookup_single_in_db(trimmed, player_name=player_name)
                         if trim_hit is not None:
@@ -1568,9 +1664,19 @@ class TranslationDBManager:
                                         "match_kind": f"{tb_hit['match_kind']}+count+trimmed",
                                     }
                 if result is None:
-                    result = self._lookup_multi_sentence_in_db(raw, player_name=player_name)
-                if result is None:
-                    result = self._lookup_trigram_in_db(trimmed or raw, player_name=player_name)
+                    tri_hit = self._lookup_trigram_in_db(trimmed or raw, player_name=player_name)
+                    if (
+                        tri_hit is not None
+                        and 0.72 <= float(tri_hit.get("length_ratio", 1.0)) <= 1.35
+                        and float(tri_hit.get("score", 0.0)) >= 0.72
+                    ):
+                        result = tri_hit
+                    else:
+                        ms_hit = self._lookup_multi_sentence_in_db(raw, player_name=player_name)
+                        if ms_hit is not None and ms_hit.get("match_kind") == "multi_sentence":
+                            result = ms_hit
+                        else:
+                            result = tri_hit or ms_hit
 
                 if result is None and self._names_map:
                     cand_norms = [norm_raw]
