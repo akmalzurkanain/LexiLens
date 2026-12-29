@@ -19,6 +19,22 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DWMWA_CLOAKED = 14
 IGNORED_TITLES = {"LexiLens HUD Overlay", "Program Manager", "Default IME", "MSCTFIME UI"}
 _LAUNCHER_PROC_RE = re.compile(r"(?:launcher|updater|patcher|installer|setup)", re.I)
+_NON_GAME_TITLE_PROCS = frozenset(
+    {
+        # Web browsers
+        "opera.exe", "opera_gx.exe", "chrome.exe", "msedge.exe", "firefox.exe",
+        "brave.exe", "vivaldi.exe", "arc.exe", "waterfox.exe", "zen.exe",
+        "thorium.exe", "chromium.exe", "iexplore.exe", "safari.exe",
+        # Chat / social / communication
+        "discord.exe", "discordptb.exe", "discordcanary.exe",
+        "whatsapp.root.exe", "whatsapp.exe", "telegram.exe", "slack.exe",
+        "teams.exe", "ms-teams.exe", "line.exe",
+        # File managers, shells, terminals, editors, capture tools
+        "explorer.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+        "windowsterminal.exe", "code.exe", "notepad.exe", "notepad++.exe",
+        "obs64.exe", "obs32.exe", "steamwebhelper.exe",
+    }
+)
 
 
 @dataclass
@@ -252,7 +268,10 @@ def match_preset_window(
 
     if title_pats:
         title_hits = [
-            w for w in non_launchers if any(pat.search(w.title or "") for pat in title_pats)
+            w
+            for w in non_launchers
+            if (w.process_name or "").lower() not in _NON_GAME_TITLE_PROCS
+            and any(pat.search(w.title or "") for pat in title_pats)
         ]
         best = _pick_best(title_hits)
         if best is not None:

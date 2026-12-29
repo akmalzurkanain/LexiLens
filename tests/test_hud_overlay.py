@@ -1986,6 +1986,85 @@ def test_menu_recall_rejects_localized_popup_change() -> None:
     assert cache.recall(img_popup) is None
 
 
+def test_smart_autodetect_skips_browsers_and_non_game_apps_on_title_match() -> None:
+    from game_profiles import GAME_PRESETS, get_preset
+    from window_tracker import WindowInfo, match_preset_window, resolve_target_window
+
+    preset = get_preset("azur-promilia")
+    opera = WindowInfo(
+        hwnd=101,
+        title="Azur Promilia - Google Gemini - Opera",
+        process_name="opera.exe",
+        left=0,
+        top=0,
+        width=1920,
+        height=1032,
+        is_foreground=True,
+    )
+    chrome = WindowInfo(
+        hwnd=102,
+        title="Azur Promilia Wiki - Google Chrome",
+        process_name="chrome.exe",
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+    )
+    discord = WindowInfo(
+        hwnd=103,
+        title="Azur Promilia | General - Discord",
+        process_name="Discord.exe",
+        left=0,
+        top=0,
+        width=1280,
+        height=800,
+    )
+    explorer = WindowInfo(
+        hwnd=104,
+        title="Azur Promilia - File Explorer",
+        process_name="explorer.exe",
+        left=0,
+        top=0,
+        width=1000,
+        height=700,
+    )
+    game = WindowInfo(
+        hwnd=200,
+        title="AzurPromiliaJP",
+        process_name="AzurPromiliaJP.exe",
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+        is_foreground=False,
+    )
+
+    non_game_windows = [opera, chrome, discord, explorer]
+    assert match_preset_window(non_game_windows, preset) is None
+    waiting = resolve_target_window(
+        mode="auto",
+        preset=preset,
+        windows=non_game_windows,
+        all_presets=GAME_PRESETS,
+    )
+    assert waiting["status"] == "waiting"
+
+    # Manual picker still allows selecting Opera explicitly
+    manual = resolve_target_window(
+        mode="manual",
+        preset=preset,
+        windows=non_game_windows,
+        manual_hwnd=opera.hwnd,
+        all_presets=GAME_PRESETS,
+    )
+    assert manual["status"] == "matched"
+    assert manual["window"]["process_name"] == "opera.exe"
+
+    # With the real game running alongside Opera, Auto-Detect picks the game client
+    assert match_preset_window([*non_game_windows, game], preset) == game
+
+
+
 
 
 
