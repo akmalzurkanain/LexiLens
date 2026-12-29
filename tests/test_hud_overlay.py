@@ -274,17 +274,20 @@ def hud_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
             config_path=tmp_path / "translator_config.json",
         ),
     )
-    from overlay_stability import MenuRecallCache, StickyCoverTracker
+    from overlay_stability import MenuRecallCache, SceneLayoutLearner, StickyCoverTracker
     from quiz_manager import WordProgressTracker
 
     monkeypatch.setattr(main.runtime, "overlay_hud", OverlayHUDManager())
     monkeypatch.setattr(main.runtime, "sticky_tracker", StickyCoverTracker())
     monkeypatch.setattr(main.runtime, "menu_recall", MenuRecallCache(storage_path=tmp_path / "menu_recall.json"))
+    monkeypatch.setattr(main.runtime, "scene_learner", SceneLayoutLearner(storage_path=tmp_path / "scene_layouts.json"))
     monkeypatch.setattr(main.runtime, "word_progress", WordProgressTracker(tmp_path / "learning_progress.json"))
     monkeypatch.setattr(main.runtime, "current_screen_lines", [])
     monkeypatch.setattr(main.runtime, "recent_live_lines", [])
     monkeypatch.setattr(main.runtime, "_hud_settings_path", tmp_path / "hud_settings.json")
     monkeypatch.setattr(main.runtime, "hud_game_preset", "generic")
+    monkeypatch.setattr(main.runtime, "_preset_explicit", False)
+    monkeypatch.setattr(main.runtime, "_pending_dialogue_last_seen", 0.0)
     monkeypatch.setattr(main.runtime, "hud_scan_mode", "all")
     monkeypatch.setattr(main.runtime, "active_profile", "general")
     return TestClient(main.app)
@@ -2466,10 +2469,415 @@ def test_centered_dialogue_snaps_dead_center_and_quick_report_reads_db_keys() ->
     assert "5000 OCR fixes" in report
 
 
+def test_hud_settings_save_scan_speed_and_explicit_generic_preset_parity(
+    hud_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from window_tracker import WindowInfo
+
+    # Simulate Azur Promilia window open in background while user explicitly picks 'generic'
+    fake_win = WindowInfo(
+        hwnd=999,
+        title="AzurPromiliaJP",
+        process_name="AzurPromiliaJP.exe",
+        left=0,
+        top=0,
+        width=1920,
+        height=1080,
+        is_foreground=True,
+    )
+    monkeypatch.setattr(main, "list_open_windows", lambda: [fake_win])
+    monkeypatch.setattr(main.runtime, "window_mode", "auto")
+
+    # FastAPI /api/hud/overlay saves scan speed and explicit generic preset
+    res = hud_client.post(
+        "/api/hud/overlay",
+        json={
+            "game_preset": "generic",
+            "auto_watch_interval": 1.5,
+            "opacity": 0.85,
+            "show_speaker": False,
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["game_preset"] == "generic"
+    assert body["auto_watch_interval"] == 1.5
+    assert body["overlay"]["show_speaker"] is False
+    assert "scene_layout" in body
+
+    # Calling resolve_window_state must NOT override explicit 'generic' preset back to 'azur-promilia'
+    main.runtime.resolve_window_state(windows=[fake_win])
+    assert main.runtime.hud_game_preset == "generic"
+
+    # Reload from disk and verify persistence
+    main.runtime.hud_game_preset = "azur-promilia"
+    main.runtime._preset_explicit = False
+    main.runtime.capture_manager.set_auto_watch_interval(0.8)
+    main.runtime._load_hud_settings()
+    assert main.runtime.hud_game_preset == "generic"
+    assert main.runtime._preset_explicit is True
+    assert main.runtime.capture_manager._auto_watch_interval == 1.5
+
+    # Starlette fallback parity for /api/hud/overlay and /api/capture/autowatch
+    star_client = TestClient(main._create_starlette_app())
+    star_res = star_client.post(
+        "/api/hud/overlay",
+        json={"game_preset": "generic", "auto_watch_interval": 2.5},
+    )
+    assert star_res.status_code == 200
+    assert star_res.json()["auto_watch_interval"] == 2.5
+    assert star_res.json()["game_preset"] == "generic"
+
+    aw_res = star_client.post("/api/capture/autowatch", json={"enabled": False, "interval_sec": 3.5})
+    assert aw_res.status_code == 200
+    assert aw_res.json()["auto_watch_interval"] == 3.5
+    main.runtime.capture_manager.set_auto_watch_interval(0.8)
+    main.runtime._load_hud_settings()
+    assert main.runtime.capture_manager._auto_watch_interval == 3.5
 
 
+def test_autowatch_skips_png_encoding_and_fast_thumbnail(
+    hud_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+
+    rgb = bytes([120, 140, 160]) * (1920 * 1080)
+    big = SimpleRGBImage((1920, 1080), rgb)
+    t0 = _time.perf_counter()
+    big.thumbnail((1280, 720))
+    elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+    assert big.size[0] <= 1280 and big.size[1] <= 720
+    assert len(big.rgb_bytes) == big.size[0] * big.size[1] * 3
+    assert elapsed_ms < 250.0, f"thumbnail too slow: {elapsed_ms:.1f}ms"
+
+    small = SimpleRGBImage((64, 36), bytes([40, 50, 60] * (64 * 36)))
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {
+            "language": "ja",
+            "text": "テスト表示",
+            "regions": [
+                {
+                    "id": 0,
+                    "text": "テスト表示",
+                    "box": [100, 100, 180, 32],
+                    "norm_box": {"x": 100 / 1920, "y": 100 / 1080, "w": 180 / 1920, "h": 32 / 1080},
+                }
+            ],
+            "region_count": 1,
+            "engine": "mock",
+            "processing_ms": 1.0,
+            "warning": None,
+        },
+    )
+    monkeypatch.setattr(main.runtime, "hud_game_preset", "azur-promilia")
+    monkeypatch.setattr(main.runtime, "overlay_db_only", False)
+    r_aw = main.runtime.process_image_pipeline(image=small, source="auto_watch")
+    assert r_aw["image_data_url"] == ""
+
+    r_manual = main.runtime.process_image_pipeline(image=small, source="upload")
+    assert r_manual["image_data_url"].startswith("data:image/png;base64,")
 
 
+def test_dialogue_settle_instant_full_db_match_with_ocr_noise_and_short_bang_wait(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "settle_v136.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (source TEXT PRIMARY KEY, translation TEXT NOT NULL, type TEXT, notes TEXT);
+            """
+        )
+        conn.executemany(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "鍛冶に料理に土いじりなんだってできる",
+                    "鍛冶に料理に土いじり、なんだってできる！",
+                    None,
+                    "dialogue",
+                    0,
+                    "Blacksmithing, cooking, farming—you can do anything!",
+                    "human",
+                    "batch",
+                ),
+                (
+                    "すごい",
+                    "すごい！",
+                    None,
+                    "dialogue",
+                    0,
+                    "Amazing!",
+                    "human",
+                    "batch",
+                ),
+                (
+                    "ここはとても静かな場所だね",
+                    "ここはとても静かな場所だね。",
+                    None,
+                    "dialogue",
+                    0,
+                    "This is a very quiet place.",
+                    "human",
+                    "batch",
+                ),
+            ],
+        )
+        conn.commit()
+
+    hud_client.post(
+        "/api/hud/db/upload",
+        files={"file": ("azur-promilia.en.settle136.sqlite", db_path.read_bytes(), "application/octet-stream")},
+    )
+    monkeypatch.setattr(main.runtime, "hud_game_preset", "azur-promilia")
+    monkeypatch.setattr(main.runtime, "wait_for_dialogue_settle", True)
+    monkeypatch.setattr(main.runtime, "overlay_db_only", True)
+
+    fake_img = SimpleRGBImage((64, 36), bytes([40, 40, 40] * (64 * 36)))
+
+    # 1. Full DB match >= 12 chars ending with garbled OCR tail displays immediately on tick 1
+    out1, wait1 = main.runtime._apply_dialogue_settle(
+        [
+            {
+                "kind": "dialogue",
+                "sentence": "鍛冶に料理に土いじり、なんだってできる!ー・",
+                "display_translation": "Blacksmithing, cooking, farming—you can do anything!",
+                "translation_source": "db",
+                "match_kind": "fuzzy",
+            }
+        ],
+        now=10.0,
+    )
+    assert wait1 is False
+    assert len(out1) == 1
+
+    # 2. Short <= 6 char prefix match ending in '!' holds for one quick beat (2nd sentence still fading in)
+    out2, wait2 = main.runtime._apply_dialogue_settle(
+        [
+            {
+                "kind": "dialogue",
+                "sentence": "すごい！",
+                "display_translation": "Amazing!",
+                "translation_source": "db",
+                "match_kind": "prefix",
+            }
+        ],
+        now=20.0,
+    )
+    assert wait2 is True
+    assert out2 == []
+
+    # 3. Single transient noisy frame (no dialogue block) MUST NOT wipe pending timer
+    main.runtime._apply_dialogue_settle([], now=20.4)
+    assert main.runtime._pending_dialogue_since == 20.0
+
+    # After >= 0.75s, short '!' line releases
+    out3, wait3 = main.runtime._apply_dialogue_settle(
+        [
+            {
+                "kind": "dialogue",
+                "sentence": "すごい！",
+                "display_translation": "Amazing!",
+                "translation_source": "db",
+                "match_kind": "prefix",
+            }
+        ],
+        now=20.8,
+    )
+    assert wait3 is False
+    assert len(out3) == 1
+
+    # 4. Stale bottom-center cover gets evicted when a new dialogue cover arrives
+    from overlay_hud import OverlayCover
+    from overlay_stability import StickyCoverTracker
+
+    tracker = StickyCoverTracker()
+    stale = OverlayCover(
+        x=714, y=974, w=220, h=28, text="Hehe, Starborn, th...",
+        source_jp="ふふっ、星臨者", kind="hud", align="center",
+        norm_x=714 / 1920, norm_y=974 / 1080, norm_w=220 / 1920, norm_h=28 / 1080,
+    )
+    tracker.merge_with_new(fake_img, [stale], ["db"], now=1.0)
+    assert tracker.count() == 1
+
+    new_dlg = OverlayCover(
+        x=480, y=900, w=960, h=64, text="This is a very quiet place.",
+        source_jp="ここはとても静かな場所だね。", kind="dialogue", align="center",
+        norm_x=480 / 1920, norm_y=900 / 1080, norm_w=960 / 1920, norm_h=64 / 1080,
+    )
+    merged, _preserved = tracker.merge_with_new(fake_img, [new_dlg], ["db"], now=2.0)
+    assert len(merged) == 1
+    assert merged[0].text == "This is a very quiet place."
 
 
+def test_multi_sentence_clause_split_db_lookup_and_long_trigram_rescue(tmp_path: Path) -> None:
+    db_path = tmp_path / "dorm_multi.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (source TEXT PRIMARY KEY, translation TEXT NOT NULL, type TEXT, notes TEXT);
+            """
+        )
+        conn.executemany(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "寮を建設するとキャラクターを入居させられます",
+                    "寮を建設すると、キャラクターを入居させられます。",
+                    None,
+                    "tutorial",
+                    0,
+                    "Once you build a Dorm, you can move characters in.",
+                    "human",
+                    "batch",
+                ),
+                (
+                    "入居後は寮でキャラクターを訪問できます",
+                    "入居後は、寮でキャラクターを訪問できます。",
+                    None,
+                    "tutorial",
+                    0,
+                    "Afterward, you can visit them inside the Dorm.",
+                    "human",
+                    "batch",
+                ),
+                (
+                    "まったくこの狼しっぽ娘のカシフォンを見つけられたのはほんとに運がよかったのだ",
+                    "まったく、この狼しっぽ娘のカシフォンを見つけられたのは、ほんとに運がよかったのだ……",
+                    None,
+                    "dialogue",
+                    0,
+                    "Honestly, we were really lucky to find this wolf-tailed girl Kashifon...",
+                    "human",
+                    "batch",
+                ),
+            ],
+        )
+        conn.commit()
 
+    mgr = TranslationDBManager(data_dir=tmp_path / "dbs", config_path=tmp_path / "tr.json")
+    mgr.load_active_db(db_path)
+
+    # Multi-sentence Dorm tutorial joined as one OCR block resolves via clause-split DB fallback
+    joined = "寮を建設すると、キャラクターを入居させられます。入居後は、寮でキャラクターを訪問できます。"
+    hit = mgr.lookup(joined)
+    assert hit is not None
+    assert hit["match_kind"] == "multi_sentence"
+    assert "Once you build a Dorm" in hit["translation"]
+    assert "visit them inside the Dorm" in hit["translation"]
+
+    # Heavily OCR-noisy long dialogue line rescues via relaxed long-line trigram threshold
+    noisy_long = "ったく、この狼しつほ娘のカシフォンを見つけられたのは、ほんとにがよかっこのだ・・・"
+    tr_hit = mgr.lookup(noisy_long)
+    assert tr_hit is not None
+    assert "wolf-tailed girl Kashifon" in tr_hit["translation"]
+
+
+def test_scene_layout_learner_learns_dialogue_band_and_snaps_hud_anchors(tmp_path: Path) -> None:
+    from overlay_hud import OverlayCover
+    from overlay_stability import SceneLayoutLearner
+
+    store = tmp_path / "scene_layouts.json"
+    learner = SceneLayoutLearner(storage_path=store)
+
+    dlg = OverlayCover(
+        x=480, y=880, w=960, h=70, text="Sample line",
+        source_jp="これはサンプルのセリフです。", kind="dialogue", align="center",
+        norm_x=480 / 1920, norm_y=880 / 1080, norm_w=960 / 1920, norm_h=70 / 1080,
+    )
+    # 5 verified dialogue observations learn the dialogue band
+    for _ in range(5):
+        learner.observe("mygame.exe", [dlg], ["db"])
+    band = learner.get_dialogue_band("mygame.exe")
+    assert band is not None
+    assert band["y"] <= 880 / 1080 <= band["y"] + band["h"]
+
+    # Generic preset auto-promotes centered lines inside the learned dialogue band
+    grouped = filter_and_group_regions(
+        [
+            {
+                "id": 0,
+                "text": "これは新しいゲームの会話です。",
+                "box": [500, 900, 820, 44],
+                "norm_box": {"x": 500 / 1920, "y": 900 / 1080, "w": 820 / 1920, "h": 44 / 1080},
+            }
+        ],
+        preset_id="generic",
+        scan_mode="all",
+        learned_dialogue_band=band,
+    )
+    assert grouped[0]["kind"] == "dialogue"
+    assert grouped[0]["align"] == "center"
+
+    # HUD anchor snaps jittered positions after 3 verified hits
+    for x_px in (100, 102, 101):
+        hc = OverlayCover(
+            x=x_px, y=200, w=120, h=28, text="Quest",
+            source_jp="クエスト", kind="hud", align="left",
+            norm_x=x_px / 1920, norm_y=200 / 1080, norm_w=120 / 1920, norm_h=28 / 1080,
+        )
+        learner.observe("mygame.exe", [hc], ["db"])
+    learner.save()
+
+    jittered = OverlayCover(
+        x=118, y=214, w=120, h=28, text="Quest",
+        source_jp="クエスト", kind="hud", align="left",
+        norm_x=118 / 1920, norm_y=214 / 1080, norm_w=120 / 1920, norm_h=28 / 1080,
+    )
+    reloaded = SceneLayoutLearner(storage_path=store)
+    snapped = reloaded.stabilize_covers("mygame.exe", [jittered], 1920, 1080)[0]
+    assert abs(snapped.x - 101) <= 2
+    assert abs(snapped.y - 200) <= 2
+
+
+def test_ocr_worker_low_char_contrast_retry_and_batch_prune_learned_fixes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ocr_engine
+    import translation_db
+
+    # Verify WinRT worker script contains ColorMatrix contrast boost and low-char trigger
+    ps = ocr_engine._WINRT_WORKER_PS
+    assert "System.Drawing.Imaging.ColorMatrix" in ps
+    assert "$outLines.Count -le 3 -and $charTotal -lt 10" in ps
+
+    # Verify batch pruning respects buffer and trims back to MAX_OCR_FIX_ROWS cleanly
+    monkeypatch.setattr(translation_db, "MAX_OCR_FIX_ROWS", 5)
+    monkeypatch.setattr(translation_db, "MAX_OCR_FIX_PRUNE_BUFFER", 3)
+    mgr = TranslationDBManager(data_dir=tmp_path / "dbs", config_path=tmp_path / "tr.json")
+    for i in range(8):
+        mgr._record_ocr_fix_locked(f"テスト項目{i}", "fuzzy", f"Item {i}")
+    # Within buffer (8 <= 5+3): not pruned yet
+    assert len(mgr._ocr_fixes_map) == 8
+    # One more crosses buffer (9 > 5+3): batch-pruned back to 5
+    mgr._record_ocr_fix_locked("テスト項目8", "fuzzy", "Item 8")
+    assert len(mgr._ocr_fixes_map) == 5

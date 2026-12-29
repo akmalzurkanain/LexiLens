@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
+import difflib
 import json
 import os
 import re
@@ -87,7 +88,7 @@ from ocr_engine import (
     open_image_bytes,
 )
 from overlay_hud import OverlayHUDManager, build_overlay_covers, resolve_cover_overlaps
-from overlay_stability import MenuRecallCache, StickyCoverTracker
+from overlay_stability import MenuRecallCache, SceneLayoutLearner, StickyCoverTracker
 from quiz_manager import QuizManager, WordProgressTracker
 from screen_capture import CaptureRegion, ScreenCaptureManager
 from translation_db import TranslationDBManager, format_key_prompts, is_valid_hud_db_query
@@ -233,6 +234,7 @@ class CompanionRuntime:
         self.overlay_hud = OverlayHUDManager()
         self._hud_settings_path = BASE_DIR / "data" / "hud_settings.json"
         self.hud_game_preset = "generic"
+        self._preset_explicit: bool = False
         self.hud_scan_mode = "all"  # "all" | "dialogue"
         self.player_name = ""
         self.window_mode = "auto"  # "auto" | "manual" | "monitor"
@@ -243,7 +245,13 @@ class CompanionRuntime:
         self.overlay_db_only: bool = True
         self.wait_for_dialogue_settle: bool = True
         self.sticky_tracker = StickyCoverTracker()
-        self.menu_recall = MenuRecallCache(storage_path=BASE_DIR / "data" / "menu_recall_cache.json")
+        self.menu_recall = MenuRecallCache(
+            max_entries=64,
+            storage_path=BASE_DIR / "data" / "menu_recall_cache.json",
+        )
+        self.scene_learner = SceneLayoutLearner(
+            storage_path=BASE_DIR / "data" / "scene_layouts.json",
+        )
         self.word_progress = WordProgressTracker(BASE_DIR / "data" / "learning_progress.json")
         self._recall_hits: int = 0
         self._sticky_preserved: int = 0
@@ -252,6 +260,7 @@ class CompanionRuntime:
         self._last_logged_windows_sig: str = ""
         self._pending_dialogue_text: str = ""
         self._pending_dialogue_since: float = 0.0
+        self._pending_dialogue_last_seen: float = 0.0
         self._last_shown_dialogue_jp: str = ""
         self._last_shown_dialogue_en: str = ""
         self._load_hud_settings()
@@ -272,6 +281,12 @@ class CompanionRuntime:
         self.capture_manager.set_capture_region_provider(self._resolve_auto_watch_region)
         self.capture_manager.set_overlay_toggle_callback(self._toggle_overlay_from_hotkey)
 
+    def _active_scene_game_key(self) -> str:
+        if self.hud_game_preset and self.hud_game_preset != "generic":
+            return self.hud_game_preset
+        proc = (self.selected_window_process or "").strip().lower()
+        return proc or "generic"
+
     def _load_hud_settings(self) -> None:
         if not self._hud_settings_path.exists():
             return
@@ -280,6 +295,7 @@ class CompanionRuntime:
             if not isinstance(data, dict):
                 return
             self.hud_game_preset = str(data.get("game_preset") or "generic")
+            self._preset_explicit = bool(data.get("preset_explicit", False))
             self.hud_scan_mode = "dialogue" if data.get("scan_mode") == "dialogue" else "all"
             self.player_name = str(data.get("player_name") or "")
             wmode = str(data.get("window_mode") or "auto").lower()
@@ -289,6 +305,8 @@ class CompanionRuntime:
             self.pause_on_unfocused = bool(data.get("pause_on_unfocused", True))
             self.overlay_db_only = bool(data.get("overlay_db_only", True))
             self.wait_for_dialogue_settle = bool(data.get("wait_for_dialogue_settle", True))
+            if data.get("auto_watch_interval") is not None:
+                self.capture_manager.set_auto_watch_interval(float(data["auto_watch_interval"]))
             self.overlay_hud.configure(
                 style=data.get("overlay_style"),
                 placement=data.get("placement"),
@@ -307,6 +325,7 @@ class CompanionRuntime:
             ov = self.overlay_hud.get_status()
             payload = {
                 "game_preset": self.hud_game_preset,
+                "preset_explicit": self._preset_explicit,
                 "scan_mode": self.hud_scan_mode,
                 "player_name": self.player_name,
                 "window_mode": self.window_mode,
@@ -315,6 +334,7 @@ class CompanionRuntime:
                 "pause_on_unfocused": self.pause_on_unfocused,
                 "overlay_db_only": self.overlay_db_only,
                 "wait_for_dialogue_settle": self.wait_for_dialogue_settle,
+                "auto_watch_interval": round(float(self.capture_manager._auto_watch_interval), 2),
                 "overlay_style": ov["style"],
                 "placement": ov["placement"],
                 "opacity": ov["opacity"],
@@ -354,6 +374,7 @@ class CompanionRuntime:
             and matched_pid
             and matched_pid != "generic"
             and self.hud_game_preset == "generic"
+            and not self._preset_explicit
         ):
             self.hud_game_preset = str(matched_pid)
             self._save_hud_settings()
@@ -663,7 +684,7 @@ class CompanionRuntime:
                     "capture_id": cap_id,
                     "timestamp": ts,
                     "source": source,
-                    "image_data_url": image_data_url or encode_image_data_url(image),
+                    "image_data_url": image_data_url or ("" if source == "auto_watch" else encode_image_data_url(image)),
                     "ocr": {
                         "language": DEFAULT_LANGUAGE,
                         "text": "\n".join(str(b.get("sentence") or "") for b in recalled["blocks"]),
@@ -686,6 +707,7 @@ class CompanionRuntime:
                 self.schedule_broadcast({"type": "capture_update", "payload": payload})
                 return payload
 
+        game_key = self._active_scene_game_key()
         ocr_result = self.ocr_engine.extract_regions(image)
         raw_regions = ocr_result.get("regions") or []
         norm_offset = self._compute_capture_norm_offset(capture_region, mon)
@@ -694,6 +716,7 @@ class CompanionRuntime:
             preset_id=self.hud_game_preset,
             scan_mode=self.hud_scan_mode,
             capture_norm_offset=norm_offset,
+            learned_dialogue_band=self.scene_learner.get_dialogue_band(game_key),
         )
         if ocr_result.get("warning"):
             _LOG.warning("OCR (%s) warning: %s", source, ocr_result["warning"])
@@ -710,6 +733,83 @@ class CompanionRuntime:
                 ocr_result.get("processing_ms"),
                 preview_txt,
             )
+
+        # Fast pre-NLP unchanged-frame & empty-scene exit for Auto-Watch
+        reg_sentences = [
+            re.sub(r"\s+", "", str(r.get("text") or ""))
+            for r in regions
+            if str(r.get("text") or "").strip()
+        ]
+        pre_sentence_set = set(reg_sentences)
+        pre_sig = "|".join(sorted(pre_sentence_set))
+        if source == "auto_watch":
+            with self._lock:
+                if not regions and self.latest_capture is not None:
+                    if frame_change >= 0.35:
+                        self.sticky_tracker.clear()
+                        self.current_screen_lines = []
+                        self.overlay_hud.update_covers([])
+                        self._last_autowatch_signature = ""
+                        self._last_autowatch_sentences = set()
+                        self._pending_dialogue_text = ""
+                        self._pending_dialogue_since = 0.0
+                        self._pending_dialogue_last_seen = 0.0
+                        self._last_shown_dialogue_jp = ""
+                        self._last_shown_dialogue_en = ""
+                        _LOG.info(
+                            "Auto-Watch cleared stale overlay covers on empty scene transition (grid=%.2f%%).",
+                            frame_change * 100.0,
+                        )
+                    else:
+                        _LOG.info("Auto-Watch skipped frame with 0 Japanese regions (keeping current screen).")
+                    return self.latest_capture
+                has_active_covers = self.overlay_hud.get_status()["cover_count"] > 0
+                old_primary = re.sub(
+                    r"\s+",
+                    "",
+                    str((self.latest_capture or {}).get("analysis", {}).get("sentence") or "").strip(),
+                )
+                pre_primary = ""
+                if regions:
+                    best_reg = max(
+                        regions,
+                        key=lambda r: (
+                            1 if r.get("kind") == "dialogue" else 0,
+                            len(str(r.get("text") or "")),
+                        ),
+                    )
+                    pre_primary = re.sub(r"\s+", "", str(best_reg.get("text") or "").strip())
+                overlap_ratio = (
+                    (len(pre_sentence_set & self._last_autowatch_sentences) / len(pre_sentence_set))
+                    if (pre_sentence_set and self._last_autowatch_sentences)
+                    else 0.0
+                )
+                has_new_dialogue = any(
+                    r.get("kind") == "dialogue"
+                    and re.sub(r"\s+", "", str(r.get("text") or "")) not in self._last_autowatch_sentences
+                    for r in regions
+                )
+                if self.latest_capture is not None and has_active_covers and not has_new_dialogue and (
+                    (pre_sig and pre_sig == self._last_autowatch_signature)
+                    or (
+                        self._last_autowatch_sentences
+                        and pre_sentence_set
+                        and pre_sentence_set.issubset(self._last_autowatch_sentences)
+                    )
+                    or (
+                        overlap_ratio >= 0.70
+                        and pre_primary
+                        and (pre_primary == old_primary or pre_primary in self._last_autowatch_sentences)
+                    )
+                ):
+                    _LOG.info(
+                        "Auto-Watch frame text unchanged (%d region(s), covers=%d, overlap=%.0f%%); skipping UI refresh.",
+                        len(regions),
+                        self.overlay_hud.get_status()["cover_count"],
+                        overlap_ratio * 100.0,
+                    )
+                    return self.latest_capture
+
         blocks_result = self.nlp_analyzer.analyze_blocks(
             regions=regions,
             profile_name=active_profile,
@@ -727,68 +827,6 @@ class CompanionRuntime:
                     blk["speaker"] = reg["speaker"]
 
         sig, sentence_set = self._compute_blocks_signature(blocks)
-        new_primary = re.sub(
-            r"\s+",
-            "",
-            str(blocks_result["primary_analysis"].get("sentence") or "").strip(),
-        )
-
-        if source == "auto_watch":
-            with self._lock:
-                if not blocks and self.latest_capture is not None:
-                    if frame_change >= 0.35:
-                        self.sticky_tracker.clear()
-                        self.current_screen_lines = []
-                        self.overlay_hud.update_covers([])
-                        self._last_autowatch_signature = ""
-                        self._last_autowatch_sentences = set()
-                        self._pending_dialogue_text = ""
-                        self._pending_dialogue_since = 0.0
-                        self._last_shown_dialogue_jp = ""
-                        self._last_shown_dialogue_en = ""
-                        _LOG.info(
-                            "Auto-Watch cleared stale overlay covers on empty scene transition (grid=%.2f%%).",
-                            frame_change * 100.0,
-                        )
-                    else:
-                        _LOG.info("Auto-Watch skipped frame with 0 Japanese regions (keeping current screen).")
-                    return self.latest_capture
-                has_active_covers = self.overlay_hud.get_status()["cover_count"] > 0
-                old_primary = re.sub(
-                    r"\s+",
-                    "",
-                    str((self.latest_capture or {}).get("analysis", {}).get("sentence") or "").strip(),
-                )
-                overlap_ratio = (
-                    (len(sentence_set & self._last_autowatch_sentences) / len(sentence_set))
-                    if (sentence_set and self._last_autowatch_sentences)
-                    else 0.0
-                )
-                has_new_dialogue = any(
-                    b.get("kind") == "dialogue"
-                    and re.sub(r"\s+", "", str(b.get("sentence") or "")) not in self._last_autowatch_sentences
-                    for b in blocks
-                )
-                if self.latest_capture is not None and has_active_covers and not has_new_dialogue and (
-                    (sig and sig == self._last_autowatch_signature)
-                    or (
-                        self._last_autowatch_sentences
-                        and sentence_set
-                        and sentence_set.issubset(self._last_autowatch_sentences)
-                    )
-                    or (
-                        overlap_ratio >= 0.70
-                        and new_primary
-                        and (new_primary == old_primary or new_primary in self._last_autowatch_sentences)
-                    )
-                ):
-                    _LOG.info(
-                        "Auto-Watch frame text unchanged (%d region(s), covers=%d, overlap=%.0f%%); skipping UI refresh.",
-                        len(blocks),
-                        self.overlay_hud.get_status()["cover_count"],
-                        overlap_ratio * 100.0,
-                    )
-                    return self.latest_capture
 
         # Enrich blocks with speaker English + DB / Live translation (fallback: gloss)
         live_calls = 0
@@ -877,6 +915,7 @@ class CompanionRuntime:
             with self._lock:
                 self._pending_dialogue_text = ""
                 self._pending_dialogue_since = 0.0
+                self._pending_dialogue_last_seen = 0.0
                 self._last_shown_dialogue_jp = ""
                 self._last_shown_dialogue_en = ""
 
@@ -889,6 +928,11 @@ class CompanionRuntime:
             font_scale=self.overlay_hud.font_scale,
             placement=self.overlay_hud.placement,
         )
+        mon_size = (
+            int(overlay_rect.get("width", 1920)),
+            int(overlay_rect.get("height", 1080)),
+        )
+        raw_covers = self.scene_learner.stabilize_covers(game_key, raw_covers, mon_size[0], mon_size[1])
         cover_sources: List[str] = []
         src_by_jp = {
             str(b.get("sentence") or ""): str(b.get("translation_source") or "gloss").lower()
@@ -900,10 +944,6 @@ class CompanionRuntime:
         if source == "auto_watch":
             if frame_change >= 0.45:
                 self.sticky_tracker.clear()
-            mon_size = (
-                int(overlay_rect.get("width", 1920)),
-                int(overlay_rect.get("height", 1080)),
-            )
             covers, preserved = self.sticky_tracker.merge_with_new(
                 image=image,
                 new_covers=raw_covers,
@@ -930,6 +970,10 @@ class CompanionRuntime:
             elif not dialogue_settling:
                 self._last_shown_dialogue_jp = ""
                 self._last_shown_dialogue_en = ""
+
+        if covers and not dialogue_settling:
+            obs_sources = [src_by_jp.get(c.source_jp, "gloss") for c in covers]
+            self.scene_learner.observe(game_key, covers, obs_sources)
 
         if source == "auto_watch" and covers and not dialogue_settling:
             self.menu_recall.remember(image, covers, blocks, primary_idx, primary_analysis)
@@ -962,7 +1006,7 @@ class CompanionRuntime:
             "capture_id": cap_id,
             "timestamp": ts,
             "source": source,
-            "image_data_url": image_data_url or encode_image_data_url(image),
+            "image_data_url": image_data_url or ("" if source == "auto_watch" else encode_image_data_url(image)),
             "ocr": ocr_result,
             "analysis": primary_analysis,
             "primary_block_index": primary_idx,
@@ -980,25 +1024,30 @@ class CompanionRuntime:
         self.schedule_broadcast({"type": "capture_update", "payload": payload})
         return payload
 
-    _DLG_DONE_PUNCT = ("。", "！", "？", "!", "?", "…", "‥", "」", "』", ")", "）")
+    _DLG_DONE_PUNCT = ("。", "！", "？", "!", "?", "…", "‥", "」", "』", ")", "）", "~", "～", ".")
+    _DLG_TAIL_NOISE_RE = re.compile(r"[・,、\-_=+ー`'\"》〉>\]）】\d]+$")
 
     def _apply_dialogue_settle(
         self,
         cover_blocks: List[Dict[str, Any]],
         now: float,
     ) -> Tuple[List[Dict[str, Any]], bool]:
-        """Hold incomplete fading/typing dialogue lines until punctuation arrives, text stabilizes, or timeout."""
+        """Hold incomplete fading/typing dialogue lines until complete, settled, or timeout."""
         dlg_blocks = [b for b in cover_blocks if b.get("kind") == "dialogue"]
         if not dlg_blocks:
             with self._lock:
-                self._pending_dialogue_text = ""
-                self._pending_dialogue_since = 0.0
+                # Tolerate transient noisy OCR frames without wiping the pending settle timer
+                if self._pending_dialogue_last_seen <= 0.0 or (now - self._pending_dialogue_last_seen) >= 1.5:
+                    self._pending_dialogue_text = ""
+                    self._pending_dialogue_since = 0.0
+                    self._pending_dialogue_last_seen = 0.0
             return cover_blocks, False
 
         primary_dlg = max(dlg_blocks, key=lambda b: len(str(b.get("sentence") or "")))
         norm_txt = re.sub(r"\s+", "", str(primary_dlg.get("sentence") or ""))
         dlg_en = str(primary_dlg.get("display_translation") or primary_dlg.get("sentence_translation") or "").strip().lower()
         with self._lock:
+            self._pending_dialogue_last_seen = now
             shown_jp = self._last_shown_dialogue_jp
             shown_en = self._last_shown_dialogue_en
         already_shown = (
@@ -1011,10 +1060,18 @@ class CompanionRuntime:
                 self._pending_dialogue_since = 0.0
             return cover_blocks, False
 
+        src_kind = str(primary_dlg.get("translation_source") or "gloss").lower()
         match_kind = str(primary_dlg.get("match_kind") or "")
+        tail_clean = self._DLG_TAIL_NOISE_RE.sub("", norm_txt)
+        has_terminal_punct = (
+            norm_txt.endswith(self._DLG_DONE_PUNCT)
+            or norm_txt.endswith("・・")
+            or (bool(tail_clean) and (tail_clean.endswith(self._DLG_DONE_PUNCT) or tail_clean.endswith("・・")))
+        )
+        is_full_db_match = src_kind in ("override", "db", "live", "live_cache") and match_kind != "prefix"
         is_complete = (
-            (norm_txt.endswith(self._DLG_DONE_PUNCT) or norm_txt.endswith("・・"))
-            and match_kind != "prefix"
+            (is_full_db_match and (len(norm_txt) >= 12 or has_terminal_punct))
+            or (not is_full_db_match and len(norm_txt) >= 7 and has_terminal_punct and match_kind != "prefix")
         )
         if is_complete:
             with self._lock:
@@ -1022,6 +1079,7 @@ class CompanionRuntime:
                 self._pending_dialogue_since = 0.0
             return cover_blocks, False
 
+        timeout_sec = 0.75 if (len(norm_txt) <= 6 and has_terminal_punct) else 1.1
         with self._lock:
             pending_txt = self._pending_dialogue_text
             pending_since = self._pending_dialogue_since
@@ -1030,10 +1088,15 @@ class CompanionRuntime:
                 self._pending_dialogue_text = norm_txt
                 self._pending_dialogue_since = now
                 self.sticky_tracker.clear_kind("dialogue")
+                self.sticky_tracker.clear_dialogue_band()
                 _LOG.info("Dialogue fade-in settle: waiting on incomplete line (%d chars).", len(norm_txt))
                 return [b for b in cover_blocks if b.get("kind") != "dialogue"], True
 
-            if norm_txt == pending_txt or (now - pending_since) >= 1.8:
+            is_similar_stable = (
+                len(norm_txt) <= len(pending_txt)
+                and difflib.SequenceMatcher(None, norm_txt, pending_txt).ratio() >= 0.72
+            )
+            if norm_txt == pending_txt or (now - pending_since) >= timeout_sec or is_similar_stable:
                 self._pending_dialogue_text = ""
                 self._pending_dialogue_since = 0.0
                 return cover_blocks, False
@@ -1114,6 +1177,7 @@ class CompanionRuntime:
             "current_screen_lines": current_lines,
             "recent_live_lines": feed,
             "learning": self.word_progress.get_summary(),
+            "scene_layout": self.scene_learner.get_summary(self._active_scene_game_key()),
             "presets": list_presets_summary(),
             "translation_db": self.translation_db.get_status(),
             "monitors": self.capture_manager.get_monitors(),
@@ -1233,6 +1297,7 @@ class CompanionRuntime:
             preset_id = str(data["game_preset"]).strip()
             get_preset(preset_id)  # validates fallback
             self.hud_game_preset = preset_id if preset_id in ("generic", "azur-promilia") else "generic"
+            self._preset_explicit = True
             self.capture_manager.reset_change_state()
             invalidate = True
         if "scan_mode" in data and data["scan_mode"] is not None:
@@ -1240,6 +1305,10 @@ class CompanionRuntime:
             self.hud_scan_mode = "dialogue" if mode == "dialogue" else "all"
             self.capture_manager.reset_change_state()
             invalidate = True
+        if "auto_watch_interval" in data and data["auto_watch_interval"] is not None:
+            self.capture_manager.set_auto_watch_interval(float(data["auto_watch_interval"]))
+        elif "interval_sec" in data and data["interval_sec"] is not None:
+            self.capture_manager.set_auto_watch_interval(float(data["interval_sec"]))
         if "overlay_db_only" in data and data["overlay_db_only"] is not None:
             self.overlay_db_only = bool(data["overlay_db_only"])
             invalidate = True
@@ -1259,6 +1328,7 @@ class CompanionRuntime:
                 self._last_autowatch_sentences = set()
                 self._pending_dialogue_text = ""
                 self._pending_dialogue_since = 0.0
+                self._pending_dialogue_last_seen = 0.0
                 self._last_shown_dialogue_jp = ""
                 self._last_shown_dialogue_en = ""
 
@@ -1874,12 +1944,12 @@ def _create_starlette_app() -> Starlette:
 
     async def cap_autowatch(req: Request) -> JSONResponse:
         body = await req.json()
-        return JSONResponse(
-            runtime.capture_manager.set_auto_watch(
-                enabled=bool(body.get("enabled", False)),
-                interval_sec=float(body.get("interval_sec", 0.8)),
-            )
+        res = runtime.capture_manager.set_auto_watch(
+            enabled=bool(body.get("enabled", False)),
+            interval_sec=float(body.get("interval_sec", 0.8)),
         )
+        runtime._save_hud_settings()
+        return JSONResponse(res)
 
     async def cap_simulate(req: Request) -> JSONResponse:
         body = await req.json()
@@ -2267,6 +2337,7 @@ if HAS_FASTAPI:
         show_hud_covers: Optional[bool] = None
         overlay_db_only: Optional[bool] = None
         wait_for_dialogue_settle: Optional[bool] = None
+        auto_watch_interval: Optional[float] = Field(default=None, ge=0.5, le=10.0)
         game_preset: Optional[str] = None
         scan_mode: Optional[str] = None
         player_name: Optional[str] = None
@@ -2417,7 +2488,9 @@ def _create_fastapi_app() -> Any:
 
     @fast.post("/api/capture/autowatch")
     def toggle_auto_watch(req: AutoWatchRequest) -> Dict[str, Any]:
-        return runtime.capture_manager.set_auto_watch(req.enabled, req.interval_sec)
+        res = runtime.capture_manager.set_auto_watch(req.enabled, req.interval_sec)
+        runtime._save_hud_settings()
+        return res
 
     @fast.post("/api/capture/simulate")
     def simulate_monitor1_capture(req: SimulateCaptureRequest) -> Dict[str, Any]:

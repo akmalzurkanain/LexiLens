@@ -11,6 +11,7 @@ Python stdlib so LexiLens stays 100% Smart App Control safe on Windows 11.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -204,6 +205,22 @@ class StickyCoverTracker:
         with self._lock:
             self._items = [sc for sc in self._items if sc.cover.kind != kind]
 
+    def clear_dialogue_band(
+        self,
+        y_min: float = 0.76,
+        x_min: float = 0.15,
+        x_max: float = 0.85,
+    ) -> None:
+        with self._lock:
+            kept: List[StickyCover] = []
+            for sc in self._items:
+                cx = float(sc.norm_box.get("x", 0.0)) + float(sc.norm_box.get("w", 0.0)) / 2.0
+                cy = float(sc.norm_box.get("y", 0.0)) + float(sc.norm_box.get("h", 0.0)) / 2.0
+                if x_min <= cx <= x_max and cy >= y_min:
+                    continue
+                kept.append(sc)
+            self._items = kept
+
     def count(self) -> int:
         with self._lock:
             return len(self._items)
@@ -344,8 +361,22 @@ class StickyCoverTracker:
                 )
 
             # Also keep alive sticky covers that OCR missed completely on this frame
+            # (except stale covers inside the dialogue band when new dialogue arrives)
+            new_dlg_covers = [c for c in new_covers if c.kind == "dialogue"]
+            dlg_y_min = (
+                min(0.76, min(float(c.norm_y) for c in new_dlg_covers) - 0.04)
+                if new_dlg_covers
+                else None
+            )
+            new_dlg_texts = {c.text.strip().lower() for c in new_dlg_covers if c.text}
             for a_idx, sc in enumerate(alive):
                 if a_idx not in used_alive_idxs:
+                    if dlg_y_min is not None:
+                        cx = float(sc.norm_box.get("x", 0.0)) + float(sc.norm_box.get("w", 0.0)) / 2.0
+                        cy = float(sc.norm_box.get("y", 0.0)) + float(sc.norm_box.get("h", 0.0)) / 2.0
+                        sc_txt = sc.cover.text.strip().lower()
+                        if 0.15 <= cx <= 0.85 and cy >= dlg_y_min and sc_txt not in new_dlg_texts:
+                            continue
                     merged_items.append(sc)
                     preserved += 1
 
@@ -395,11 +426,11 @@ _COVER_FIELDS = (
 
 
 class MenuRecallCache:
-    """Remembers menus with >=3 verified DB/Live/Override covers and restores them without OCR."""
+    """Remembers menus with verified DB/Live/Override covers and restores them without OCR."""
 
     def __init__(
         self,
-        max_entries: int = 32,
+        max_entries: int = 64,
         grid_w: int = 32,
         grid_h: int = 18,
         storage_path: Optional[Path | str] = None,
@@ -603,3 +634,283 @@ class MenuRecallCache:
             "primary_analysis": dict(best_entry["primary_analysis"]),
             "diff_ratio": round(best_diff, 4),
         }
+
+
+_ANCHOR_STRIP_RE = re.compile(r"[\s。、！？!?…・「」『』【】()（）.,\-_=+~〜:;|/\\◆◇●○■□▲△▼▽★☆•※►▶→⇒]+")
+
+
+def _normalize_anchor_jp(text: str) -> str:
+    return _ANCHOR_STRIP_RE.sub("", str(text or "")).strip()
+
+
+class SceneLayoutLearner:
+    """Pure-Python per-game scene & overlay layout learner (0% AI, 0% GPU).
+
+    Learns two things automatically from verified DB/Live/Override covers:
+    1. ``dialogue_band`` — vertical envelope where dialogue lines appear (useful for
+       generic / unsupported games once >= 5 verified dialogue observations accrue).
+    2. ``hud_anchors`` — canonical screen positions for recurring HUD labels keyed by
+       ``<bare_jp>@<grid_x>:<grid_y>`` so minor OCR jitter snaps cleanly in place.
+    """
+
+    def __init__(
+        self,
+        storage_path: Optional[Path | str] = None,
+        max_anchors_per_game: int = 200,
+    ) -> None:
+        self.storage_path = Path(storage_path) if storage_path else None
+        self.max_anchors_per_game = max(16, int(max_anchors_per_game))
+        self._lock = threading.RLock()
+        self._games: Dict[str, Dict[str, Any]] = {}
+        self._dirty_updates: int = 0
+        self._last_save_ts: float = time.monotonic()
+        if self.storage_path is not None:
+            self._load_from_disk()
+
+    @staticmethod
+    def _clean_game_key(game_key: Optional[str]) -> str:
+        raw = str(game_key or "generic").strip().lower()
+        return raw[:64] if raw else "generic"
+
+    def _load_from_disk(self) -> None:
+        if self.storage_path is None or not self.storage_path.exists():
+            return
+        try:
+            raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("games"), dict):
+                with self._lock:
+                    self._games = raw["games"]
+        except Exception:
+            pass
+
+    def _save_to_disk_locked(self) -> None:
+        if self.storage_path is None:
+            return
+        try:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"version": 1, "games": self._games}
+            tmp_path = self.storage_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_path.replace(self.storage_path)
+            self._dirty_updates = 0
+            self._last_save_ts = time.monotonic()
+        except Exception:
+            pass
+
+    def save(self) -> None:
+        with self._lock:
+            self._save_to_disk_locked()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._games.clear()
+            self._dirty_updates = 0
+            if self.storage_path is not None and self.storage_path.exists():
+                try:
+                    self.storage_path.unlink()
+                except Exception:
+                    pass
+
+    def observe(
+        self,
+        game_key: Optional[str],
+        covers: List[OverlayCover],
+        cover_sources: List[str],
+        now: Optional[float] = None,
+    ) -> None:
+        if not covers:
+            return
+        gk = self._clean_game_key(game_key)
+        ts = time.time() if now is None else float(now)
+        mono = time.monotonic()
+        updated = False
+
+        with self._lock:
+            game_entry = self._games.setdefault(
+                gk,
+                {"dialogue_band": None, "hud_anchors": {}},
+            )
+            anchors: Dict[str, Dict[str, Any]] = game_entry.setdefault("hud_anchors", {})
+
+            for idx, cov in enumerate(covers):
+                src = str(cover_sources[idx] if idx < len(cover_sources) else "gloss").lower()
+                if src not in ("override", "db", "live", "live_cache"):
+                    continue
+
+                nx = max(0.0, min(1.0, float(cov.norm_x)))
+                ny = max(0.0, min(1.0, float(cov.norm_y)))
+                nw = max(0.01, min(1.0, float(cov.norm_w)))
+                nh = max(0.01, min(1.0, float(cov.norm_h)))
+
+                if cov.kind == "dialogue":
+                    db = game_entry.get("dialogue_band")
+                    y_bottom = min(1.0, ny + nh)
+                    cx = nx + nw / 2.0
+                    if not isinstance(db, dict):
+                        game_entry["dialogue_band"] = {
+                            "obs": 1,
+                            "y_min": round(ny, 4),
+                            "y_max": round(y_bottom, 4),
+                            "cx_avg": round(cx, 4),
+                        }
+                    else:
+                        alpha = 0.15
+                        obs = int(db.get("obs", 0)) + 1
+                        prev_ymin = float(db.get("y_min", ny))
+                        prev_ymax = float(db.get("y_max", y_bottom))
+                        prev_cx = float(db.get("cx_avg", cx))
+                        # Envelope tracks min/max gently with EMA so outliers don't blow up the band
+                        new_ymin = min(prev_ymin, ny) if obs <= 5 else (prev_ymin * (1 - alpha) + min(prev_ymin, ny) * alpha)
+                        new_ymax = max(prev_ymax, y_bottom) if obs <= 5 else (prev_ymax * (1 - alpha) + max(prev_ymax, y_bottom) * alpha)
+                        db["obs"] = obs
+                        db["y_min"] = round(max(0.0, new_ymin), 4)
+                        db["y_max"] = round(min(1.0, new_ymax), 4)
+                        db["cx_avg"] = round(prev_cx * (1 - alpha) + cx * alpha, 4)
+                    updated = True
+                elif cov.kind == "hud":
+                    bare_jp = _normalize_anchor_jp(cov.source_jp)
+                    if len(bare_jp) < 2:
+                        continue
+                    cx = nx + nw / 2.0
+                    cy = ny + nh / 2.0
+                    gx = min(15, max(0, int(cx * 16)))
+                    gy = min(8, max(0, int(cy * 9)))
+                    akey = f"{bare_jp}@{gx}:{gy}"
+                    prev = anchors.get(akey)
+                    if not isinstance(prev, dict):
+                        anchors[akey] = {
+                            "x": round(nx, 4),
+                            "y": round(ny, 4),
+                            "w": round(nw, 4),
+                            "h": round(nh, 4),
+                            "align": cov.align,
+                            "hits": 1,
+                            "last_seen": ts,
+                        }
+                    else:
+                        hits = int(prev.get("hits", 1)) + 1
+                        alpha = 0.25
+                        prev["x"] = round(float(prev.get("x", nx)) * (1 - alpha) + nx * alpha, 4)
+                        prev["y"] = round(float(prev.get("y", ny)) * (1 - alpha) + ny * alpha, 4)
+                        prev["w"] = round(float(prev.get("w", nw)) * (1 - alpha) + nw * alpha, 4)
+                        prev["h"] = round(float(prev.get("h", nh)) * (1 - alpha) + nh * alpha, 4)
+                        prev["align"] = cov.align
+                        prev["hits"] = hits
+                        prev["last_seen"] = ts
+                    updated = True
+
+            if len(anchors) > self.max_anchors_per_game:
+                ordered = sorted(
+                    anchors.items(),
+                    key=lambda kv: (int(kv[1].get("hits", 0)), float(kv[1].get("last_seen", 0.0))),
+                    reverse=True,
+                )
+                game_entry["hud_anchors"] = dict(ordered[: self.max_anchors_per_game])
+
+            if updated:
+                self._dirty_updates += 1
+                if self._dirty_updates >= 10 or (mono - self._last_save_ts) >= 15.0:
+                    self._save_to_disk_locked()
+
+    def get_dialogue_band(self, game_key: Optional[str]) -> Optional[Dict[str, float]]:
+        gk = self._clean_game_key(game_key)
+        with self._lock:
+            db = (self._games.get(gk) or {}).get("dialogue_band")
+            if not isinstance(db, dict) or int(db.get("obs", 0)) < 5:
+                return None
+            y_min = float(db.get("y_min", 0.78))
+            y_max = float(db.get("y_max", 0.96))
+            band_y = max(0.0, y_min - 0.03)
+            band_h = min(0.35, max(0.08, (y_max - y_min) + 0.07))
+            return {
+                "x": 0.14,
+                "y": round(band_y, 4),
+                "w": 0.72,
+                "h": round(band_h, 4),
+            }
+
+    def stabilize_covers(
+        self,
+        game_key: Optional[str],
+        covers: List[OverlayCover],
+        mon_w: int,
+        mon_h: int,
+        max_dist: float = 0.035,
+    ) -> List[OverlayCover]:
+        if not covers:
+            return covers
+        gk = self._clean_game_key(game_key)
+        mw = max(1, int(mon_w))
+        mh = max(1, int(mon_h))
+        with self._lock:
+            anchors = (self._games.get(gk) or {}).get("hud_anchors")
+            if not isinstance(anchors, dict) or not anchors:
+                return covers
+
+            out: List[OverlayCover] = []
+            for cov in covers:
+                if cov.kind != "hud":
+                    out.append(cov)
+                    continue
+                bare_jp = _normalize_anchor_jp(cov.source_jp)
+                if len(bare_jp) < 2:
+                    out.append(cov)
+                    continue
+                cx = float(cov.norm_x) + float(cov.norm_w) / 2.0
+                cy = float(cov.norm_y) + float(cov.norm_h) / 2.0
+                gx = min(15, max(0, int(cx * 16)))
+                gy = min(8, max(0, int(cy * 9)))
+                best_anchor: Optional[Dict[str, Any]] = None
+                best_dist = max_dist + 1e-6
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        cand = anchors.get(f"{bare_jp}@{gx + dx}:{gy + dy}")
+                        if not isinstance(cand, dict) or int(cand.get("hits", 0)) < 3:
+                            continue
+                        acx = float(cand.get("x", 0.0)) + float(cand.get("w", 0.0)) / 2.0
+                        acy = float(cand.get("y", 0.0)) + float(cand.get("h", 0.0)) / 2.0
+                        dist = ((cx - acx) ** 2 + (cy - acy) ** 2) ** 0.5
+                        if dist <= max_dist and dist < best_dist:
+                            best_dist = dist
+                            best_anchor = cand
+                if best_anchor is not None:
+                    snapped_x = max(0, min(mw - cov.w, int(round(float(best_anchor["x"]) * mw))))
+                    snapped_y = max(0, min(mh - cov.h, int(round(float(best_anchor["y"]) * mh))))
+                    out.append(
+                        OverlayCover(
+                            x=snapped_x,
+                            y=snapped_y,
+                            w=cov.w,
+                            h=cov.h,
+                            text=cov.text,
+                            speaker=cov.speaker,
+                            source_jp=cov.source_jp,
+                            kind=cov.kind,
+                            align=cov.align,
+                            norm_x=round(snapped_x / mw, 4),
+                            norm_y=round(snapped_y / mh, 4),
+                            norm_w=cov.norm_w,
+                            norm_h=cov.norm_h,
+                        )
+                    )
+                else:
+                    out.append(cov)
+            return out
+
+    def get_summary(self, game_key: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            total_anchors = sum(
+                len((g or {}).get("hud_anchors") or {})
+                for g in self._games.values()
+            )
+            gk = self._clean_game_key(game_key) if game_key else None
+            g_entry = self._games.get(gk) if gk else None
+            db = (g_entry or {}).get("dialogue_band") if isinstance(g_entry, dict) else None
+            band = self.get_dialogue_band(gk) if gk else None
+            return {
+                "games_learned": len(self._games),
+                "anchor_count": total_anchors,
+                "dialogue_obs": int(db.get("obs", 0)) if isinstance(db, dict) else 0,
+                "dialogue_band": band,
+            }
+

@@ -198,6 +198,8 @@ CREATE TABLE IF NOT EXISTS ocr_fixes (
 );
 """
 MAX_OCR_FIX_ROWS = 5000
+MAX_OCR_FIX_PRUNE_BUFFER = 400
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])")
 
 
 def normalize_text(text: str) -> str:
@@ -782,6 +784,8 @@ class TranslationDBManager:
     def _init_learned_memory(self) -> None:
         try:
             with sqlite3.connect(str(self.learned_memory_path), timeout=5.0) as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.executescript(_LEARNED_MEMORY_SCHEMA)
                 ov_rows = conn.execute(
                     "SELECT key, bare_key, source_text, translation FROM user_overrides"
@@ -1275,7 +1279,8 @@ class TranslationDBManager:
             for entry_idx in self._trigram_index[tri]:
                 counts[entry_idx] += 1
 
-        min_hits = max(2, len(active_tris) // 3)
+        is_long_line = len(bk) >= 18
+        min_hits = max(2, len(active_tris) // (4 if is_long_line else 3))
         best_score = 0.0
         best_rank = -1
         best_len_diff = 999999
@@ -1293,7 +1298,7 @@ class TranslationDBManager:
             longer = max(len(bk), len(cand_bk))
 
             score = 0.0
-            if full_ratio >= 0.72:
+            if full_ratio >= (0.64 if is_long_line else 0.72):
                 score = full_ratio
             elif (
                 longest >= 5
@@ -1303,6 +1308,15 @@ class TranslationDBManager:
                 and longer <= shorter * 2.2
             ):
                 score = 0.68 + 0.30 * (matched / shorter) - 0.04 * ((longer - shorter) / max(1, longer))
+            elif (
+                is_long_line
+                and longest >= 4
+                and shorter >= 14
+                and (matched / shorter) >= 0.66
+                and (longest / shorter) >= 0.25
+                and longer <= shorter * 1.65
+            ):
+                score = 0.62 + 0.28 * (matched / shorter) - 0.04 * ((longer - shorter) / max(1, longer))
 
             if score <= 0.0:
                 continue
@@ -1327,6 +1341,57 @@ class TranslationDBManager:
             "source": "db",
         }
 
+    def _lookup_multi_sentence_in_db(
+        self,
+        text: str,
+        player_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Split multi-sentence blocks on terminal punctuation and join matched DB translations."""
+        raw = (text or "").strip()
+        if not raw or not (self._exact_map or self._literal_map):
+            return None
+        parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(raw) if p.strip()]
+        clauses: List[Tuple[str, int]] = []
+        for part in parts:
+            cleaned = strip_ocr_edge_noise(part) or part
+            jp_len = len(_JP_CHAR_RE.findall(cleaned))
+            if jp_len >= 4:
+                clauses.append((part, jp_len))
+        if not (2 <= len(clauses) <= 4):
+            return None
+
+        total_jp = sum(jl for _, jl in clauses)
+        if total_jp <= 0:
+            return None
+
+        matched_translations: List[str] = []
+        matched_jp = 0
+        matched_count = 0
+        for clause, jp_len in clauses:
+            hit = self._lookup_single_in_db(clause, player_name=player_name)
+            if hit is None:
+                c_trim = strip_ocr_edge_noise(clause)
+                if c_trim:
+                    hit = self._lookup_single_in_db(c_trim, player_name=player_name)
+                if hit is None:
+                    hit = self._lookup_trigram_in_db(c_trim or clause, player_name=player_name)
+            if hit is not None and hit.get("translation"):
+                matched_translations.append(str(hit["translation"]).strip())
+                matched_jp += jp_len
+                matched_count += 1
+
+        if matched_count < 2 or (matched_jp / total_jp) < 0.70:
+            return None
+        joined = " ".join(t for t in matched_translations if t).strip()
+        if not joined:
+            return None
+        return {
+            "translation": format_key_prompts(joined),
+            "match_kind": "multi_sentence",
+            "score": 0.90,
+            "source": "db",
+        }
+
     def _record_ocr_fix_locked(self, raw_text: str, match_kind: str, translation: str) -> None:
         raw_key = normalize_key(raw_text)
         if not raw_key or len(raw_key) < 4 or not translation:
@@ -1339,12 +1404,13 @@ class TranslationDBManager:
         now = time.time()
         try:
             with sqlite3.connect(str(self.learned_memory_path), timeout=5.0) as conn:
+                conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.execute(
                     "INSERT OR REPLACE INTO ocr_fixes (raw_key, raw_text, matched_key, translation, hit_count, updated_at) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     (raw_key, raw_text[:MAX_TEXT_LEN], match_kind[:64], translation[:MAX_TEXT_LEN], hit_count, now),
                 )
-                if len(self._ocr_fixes_map) > MAX_OCR_FIX_ROWS:
+                if len(self._ocr_fixes_map) > MAX_OCR_FIX_ROWS + MAX_OCR_FIX_PRUNE_BUFFER:
                     conn.execute(
                         "DELETE FROM ocr_fixes WHERE raw_key NOT IN ("
                         "SELECT raw_key FROM ocr_fixes ORDER BY hit_count DESC, updated_at DESC LIMIT ?"
@@ -1501,6 +1567,8 @@ class TranslationDBManager:
                                         "translation": f"{tb_hit['translation']}{t_suffix}",
                                         "match_kind": f"{tb_hit['match_kind']}+count+trimmed",
                                     }
+                if result is None:
+                    result = self._lookup_multi_sentence_in_db(raw, player_name=player_name)
                 if result is None:
                     result = self._lookup_trigram_in_db(trimmed or raw, player_name=player_name)
 

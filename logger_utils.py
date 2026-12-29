@@ -148,16 +148,18 @@ def build_diagnostics_summary(
             norm = re.sub(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+", "", line)[:140]
             warning_counts[norm] += 1
 
+    learning = hud.get("learning") or {}
+    scene = hud.get("scene_layout") or {}
     ocr_ms.sort()
     lines_out: List[str] = [
         f"## LexiLens Diagnostics Report (`v{version}` · `{now_str}`)",
         "",
         "### Active Settings",
         f"- **Preset / Scan Mode:** `{hud.get('game_preset', 'generic')}` / `{hud.get('scan_mode', 'all')}`",
-        f"- **Overlay:** enabled=`{ov.get('enabled')}`, style=`{ov.get('style')}`, placement=`{ov.get('placement')}`, opacity=`{ov.get('opacity')}`, font_scale=`{ov.get('font_scale')}`, show_speaker=`{ov.get('show_speaker')}`, db_only=`{hud.get('overlay_db_only')}`, wait_for_dialogue_settle=`{hud.get('wait_for_dialogue_settle')}`",
+        f"- **Overlay:** enabled=`{ov.get('enabled')}`, style=`{ov.get('style')}`, placement=`{ov.get('placement')}`, opacity=`{ov.get('opacity')}`, font_scale=`{ov.get('font_scale')}`, speed=`{hud.get('auto_watch_interval', 0.8)}s`, show_speaker=`{ov.get('show_speaker')}`, db_only=`{hud.get('overlay_db_only')}`, wait_for_dialogue_settle=`{hud.get('wait_for_dialogue_settle')}`",
         f"- **Target Window:** mode=`{win.get('mode', hud.get('window_mode'))}`, status=`{win.get('status')}`, label=`{(win.get('window') or {}).get('label') or win.get('message') or 'none'}`",
         f"- **Translation DB:** `{db.get('active_db') or db.get('active_db_name') or 'none'}` ({db.get('line_count', 0)} lines, {db.get('name_count', 0)} names)",
-        f"- **Learned Memory:** {db.get('learned_ocr_count', db.get('ocr_fix_count', 0))} OCR fixes · {db.get('user_override_count', 0)} overrides · {hud.get('menu_recall_count', 0)} menus · {learning.get('known_count', 0)} known",
+        f"- **Learned Memory:** {db.get('learned_ocr_count', db.get('ocr_fix_count', 0))} OCR fixes · {db.get('user_override_count', 0)} overrides · {hud.get('menu_recall_count', 0)} menus · {scene.get('anchor_count', 0)} anchors · {learning.get('known_count', 0)} known",
         "",
         "### Log Metrics (latest runtime logs)",
         f"- **Lines scanned:** {len(all_lines)} · **Startup/watch markers:** {sessions}",

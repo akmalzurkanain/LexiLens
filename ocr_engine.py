@@ -98,21 +98,26 @@ class SimpleRGBImage:
         mw, mh = max_size
         if w <= 0 or h <= 0 or (w <= mw and h <= mh):
             return
-        scale = min(mw / w, mh / h)
-        nw = max(1, int(w * scale))
-        nh = max(1, int(h * scale))
-        # Nearest-neighbor pure-Python downscale for crisp preview thumbnails
+        # Fast pure-Python stride downscale using C-level channel slicing (~100x faster than scalar loops)
+        step_x = (w + mw - 1) // max(1, mw)
+        step_y = (h + mh - 1) // max(1, mh)
+        step = max(2, step_x, step_y)
+        nw = (w + step - 1) // step
+        nh = (h + step - 1) // step
         src = self.rgb_bytes
-        out = bytearray(nw * nh * 3)
+        row_bytes = w * 3
+        stride3 = step * 3
+        dst_row_bytes = nw * 3
+        out = bytearray(dst_row_bytes * nh)
         for dy in range(nh):
-            sy = min(h - 1, int(dy * h / nh))
-            row_off = sy * w * 3
-            dst_row = dy * nw * 3
-            for dx in range(nw):
-                sx = min(w - 1, int(dx * w / nw))
-                s_idx = row_off + sx * 3
-                d_idx = dst_row + dx * 3
-                out[d_idx : d_idx + 3] = src[s_idx : s_idx + 3]
+            sy = dy * step
+            s_start = sy * row_bytes
+            s_end = s_start + row_bytes
+            d_start = dy * dst_row_bytes
+            d_end = d_start + dst_row_bytes
+            out[d_start:d_end:3] = src[s_start:s_end:stride3]
+            out[d_start + 1:d_end:3] = src[s_start + 1:s_end:stride3]
+            out[d_start + 2:d_end:3] = src[s_start + 2:s_end:stride3]
         self.size = (nw, nh)
         self.rgb_bytes = bytes(out)
         self.raw_bytes = None
@@ -797,21 +802,36 @@ try {
         }
     }
 
-    function Save-UpscaledBmp([System.Drawing.Bitmap]$src, [int]$cropX, [int]$cropY, [int]$cropW, [int]$cropH, [double]$scale, [string]$dstPath) {
+    function Save-UpscaledBmp([System.Drawing.Bitmap]$src, [int]$cropX, [int]$cropY, [int]$cropW, [int]$cropH, [double]$scale, [string]$dstPath, [bool]$boostContrast = $false) {
         $dstW = [int][Math]::Max(1, [Math]::Round($cropW * $scale))
         $dstH = [int][Math]::Max(1, [Math]::Round($cropH * $scale))
         $dst = $null
         $gfx = $null
+        $imgAttr = $null
         try {
             $dst = New-Object System.Drawing.Bitmap($dstW, $dstH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
             $gfx = [System.Drawing.Graphics]::FromImage($dst)
             $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
             $gfx.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-            $srcRect = New-Object System.Drawing.Rectangle($cropX, $cropY, $cropW, $cropH)
             $dstRect = New-Object System.Drawing.Rectangle(0, 0, $dstW, $dstH)
-            $gfx.DrawImage($src, $dstRect, $srcRect, [System.Drawing.GraphicsUnit]::Pixel)
+            if ($boostContrast) {
+                $cm = New-Object System.Drawing.Imaging.ColorMatrix
+                $cm.Matrix00 = 2.0
+                $cm.Matrix11 = 2.0
+                $cm.Matrix22 = 2.0
+                $cm.Matrix40 = -0.5
+                $cm.Matrix41 = -0.5
+                $cm.Matrix42 = -0.5
+                $imgAttr = New-Object System.Drawing.Imaging.ImageAttributes
+                $imgAttr.SetColorMatrix($cm)
+                $gfx.DrawImage($src, $dstRect, $cropX, $cropY, $cropW, $cropH, [System.Drawing.GraphicsUnit]::Pixel, $imgAttr)
+            } else {
+                $srcRect = New-Object System.Drawing.Rectangle($cropX, $cropY, $cropW, $cropH)
+                $gfx.DrawImage($src, $dstRect, $srcRect, [System.Drawing.GraphicsUnit]::Pixel)
+            }
             $dst.Save($dstPath, [System.Drawing.Imaging.ImageFormat]::Bmp)
         } finally {
+            if ($null -ne $imgAttr) { try { $imgAttr.Dispose() } catch {} }
             if ($null -ne $gfx) { try { $gfx.Dispose() } catch {} }
             if ($null -ne $dst) { try { $dst.Dispose() } catch {} }
         }
@@ -843,27 +863,35 @@ try {
             $w = [int]$rec.width
             $h = [int]$rec.height
             $outLines = @($rec.lines)
+            $charTotal = 0
+            foreach ($ol in $outLines) { $charTotal += ([string]$ol.text).Trim().Length }
 
-            if ($outLines.Count -eq 0 -and $hasDrawing -and $w -ge 320 -and $h -ge 200) {
+            if (($outLines.Count -eq 0 -or ($outLines.Count -le 3 -and $charTotal -lt 10)) -and $hasDrawing -and $w -ge 320 -and $h -ge 200) {
                 try {
                     $tmpRetry = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ('lexilens_retry_' + [Guid]::NewGuid().ToString('N') + '.bmp'))
                     $rawBytes = [System.IO.File]::ReadAllBytes($imgPath)
                     $srcStream = New-Object System.IO.MemoryStream(,$rawBytes)
                     $srcBmp = New-Object System.Drawing.Bitmap($srcStream)
 
-                    # Pass 2: 1.5x upscaled bottom dialogue band (y: 66%..99%, x: 10%..90%)
-                    $cropX = [int][Math]::Floor($w * 0.10)
-                    $cropY = [int][Math]::Floor($h * 0.66)
-                    $cropW = [int][Math]::Max(1, [Math]::Floor($w * 0.80))
-                    $cropH = [int][Math]::Max(1, [Math]::Floor($h * 0.33))
+                    # Pass 2: 1.5x upscaled bottom/center band (y: 62%..98%, x: 6%..94%) with contrast boost for white-on-light tutorials
+                    $cropX = [int][Math]::Floor($w * 0.06)
+                    $cropY = [int][Math]::Floor($h * 0.62)
+                    $cropW = [int][Math]::Max(1, [Math]::Floor($w * 0.88))
+                    $cropH = [int][Math]::Max(1, [Math]::Floor($h * 0.36))
                     if (($cropX + $cropW) -gt $w) { $cropW = $w - $cropX }
                     if (($cropY + $cropH) -gt $h) { $cropH = $h - $cropY }
                     $bandScale = 1.5
-                    Save-UpscaledBmp $srcBmp $cropX $cropY $cropW $cropH $bandScale $tmpRetry
+                    Save-UpscaledBmp $srcBmp $cropX $cropY $cropW $cropH $bandScale $tmpRetry $true
                     $rec2 = Invoke-WinRtRecognize $tmpRetry
+                    if ($rec2.lines.Count -eq 0 -and $outLines.Count -eq 0) {
+                        Save-UpscaledBmp $srcBmp $cropX $cropY $cropW $cropH $bandScale $tmpRetry $false
+                        $rec2 = Invoke-WinRtRecognize $tmpRetry
+                    }
                     if ($rec2.lines.Count -gt 0) {
                         $mapped = @()
+                        $charTotal2 = 0
                         foreach ($rl in $rec2.lines) {
+                            $charTotal2 += ([string]$rl.text).Trim().Length
                             $mapped += @{
                                 text = $rl.text
                                 x = [int]($cropX + [Math]::Round($rl.x / $bandScale))
@@ -872,12 +900,20 @@ try {
                                 h = [int][Math]::Max(1, [Math]::Round($rl.h / $bandScale))
                             }
                         }
-                        $outLines = @($mapped)
-                    } elseif ($w -le 2560) {
+                        if ($outLines.Count -eq 0 -or $charTotal2 -gt $charTotal) {
+                            $merged = @($mapped)
+                            foreach ($ol in $outLines) {
+                                if ([int]$ol.y -lt $cropY) {
+                                    $merged += $ol
+                                }
+                            }
+                            $outLines = @($merged)
+                        }
+                    } elseif ($outLines.Count -eq 0 -and $w -le 2560) {
                         # Pass 3: 1.5x upscaled full frame (max width 2880px)
                         $fullScale = [Math]::Min(1.5, 2880.0 / [double]$w)
                         if ($fullScale -gt 1.05) {
-                            Save-UpscaledBmp $srcBmp 0 0 $w $h $fullScale $tmpRetry
+                            Save-UpscaledBmp $srcBmp 0 0 $w $h $fullScale $tmpRetry $false
                             $rec3 = Invoke-WinRtRecognize $tmpRetry
                             if ($rec3.lines.Count -gt 0) {
                                 $mapped3 = @()

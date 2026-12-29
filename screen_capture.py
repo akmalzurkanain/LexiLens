@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -405,9 +406,16 @@ class ScreenCaptureManager:
                 self._auto_watch_thread.start()
             return self.get_status()
 
+    def set_auto_watch_interval(self, interval_sec: float) -> float:
+        """Update Auto-Watch polling interval without toggling enabled state."""
+        with self._lock:
+            self._auto_watch_interval = max(0.5, min(10.0, float(interval_sec)))
+            return self._auto_watch_interval
+
     def _auto_watch_loop(self) -> None:
         _LOG.info("Auto-Watch started (interval=%.2fs).", self._auto_watch_interval)
         while not self._auto_watch_stop.is_set() and self._auto_watch_enabled:
+            iter_start = time.monotonic()
             try:
                 provided = self._capture_region_provider() if self._capture_region_provider else None
                 if isinstance(provided, dict):
@@ -456,7 +464,9 @@ class ScreenCaptureManager:
             except Exception as exc:
                 self._last_error = str(exc)
                 _LOG.exception("Auto-Watch capture failed: %s", exc)
-            self._auto_watch_stop.wait(self._auto_watch_interval)
+            elapsed = time.monotonic() - iter_start
+            wait_sec = max(0.12, self._auto_watch_interval - elapsed)
+            self._auto_watch_stop.wait(wait_sec)
         _LOG.info("Auto-Watch stopped.")
 
     def get_status(self) -> Dict[str, Any]:

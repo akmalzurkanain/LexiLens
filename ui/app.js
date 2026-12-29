@@ -4,10 +4,12 @@ const state = {
   activeProfile: "general",
   profiles: [],
   revealAll: false,
-  handsFreeAutoReveal: false,
-  autoTts: false,
+  handsFreeAutoReveal: localStorage.getItem("lexilens_hands_free") === "1",
+  autoTts: localStorage.getItem("lexilens_auto_tts") === "1",
   autoWatch: false,
   autoWatchInterval: 0.8,
+  hudSettingsDirty: false,
+  translatorSettingsDirty: false,
   liveFrozen: false,
   isHoveringReader: false,
   hoverReleaseTimer: null,
@@ -452,14 +454,16 @@ async function loadStatus() {
       `DPI: ${cap.dpi_mode || "auto"} · ` +
       monitors.map((m) => `#${m.index} (${m.width}x${m.height})`).join("  ");
 
-    if (status.hud) applyHudStatus(status.hud);
+    if (status.hud) applyHudStatus(status.hud, { forceFormSync: true });
   } catch (err) {
     showToast(`Status error: ${err.message}`);
   }
 }
 
-function applyHudStatus(hud) {
+function applyHudStatus(hud, opts = {}) {
   if (!hud) return;
+  const syncHudForm = Boolean(opts.forceFormSync) || !state.hudSettingsDirty;
+  const syncTrForm = Boolean(opts.forceFormSync) || !state.translatorSettingsDirty;
   if (hud.version) applyAppVersion(hud.version);
   if (typeof hud.can_restart === "boolean") state.canRestart = hud.can_restart;
   const ov = hud.overlay || {};
@@ -483,35 +487,43 @@ function applyHudStatus(hud) {
     state.autoWatch = hud.auto_watch_enabled;
     updateAutoWatchButton();
   }
-  if ($("hudSpeedSelect") && hud.auto_watch_interval) {
-    const match = Array.from($("hudSpeedSelect").options).find(
-      (o) => Number(o.value) === Number(hud.auto_watch_interval)
-    );
-    if (match) $("hudSpeedSelect").value = match.value;
-  }
+  if (syncHudForm) {
+    if (hud.auto_watch_interval) {
+      const iv = Number(hud.auto_watch_interval);
+      state.autoWatchInterval = iv;
+      if ($("hudSpeedSelect")) {
+        const match = Array.from($("hudSpeedSelect").options).find((o) => Number(o.value) === iv);
+        if (match) $("hudSpeedSelect").value = match.value;
+      }
+      if ($("autoWatchIntervalSelect")) {
+        const match2 = Array.from($("autoWatchIntervalSelect").options).find((o) => Number(o.value) === iv);
+        if (match2) $("autoWatchIntervalSelect").value = match2.value;
+      }
+    }
 
-  if ($("hudPresetSelect")) $("hudPresetSelect").value = hud.game_preset || "generic";
-  if ($("hudScanModeSelect")) $("hudScanModeSelect").value = hud.scan_mode || "dialogue";
-  if ($("hudStyleSelect")) $("hudStyleSelect").value = ov.style || "dark_box";
-  if ($("hudPlacementSelect")) $("hudPlacementSelect").value = ov.placement || "cover";
-  if ($("hudMonitorInput")) $("hudMonitorInput").value = ov.monitor_index || 1;
-  if ($("hudFontScaleRange")) {
-    const scale = Number(ov.font_scale || 1.0);
-    $("hudFontScaleRange").value = String(scale);
-    if ($("hudFontScaleVal")) $("hudFontScaleVal").textContent = `${Math.round(scale * 100)}%`;
-  }
-  if ($("hudOpacityRange")) {
-    const op = Number(ov.opacity != null ? ov.opacity : 0.9);
-    $("hudOpacityRange").value = String(op);
-    if ($("hudOpacityVal")) $("hudOpacityVal").textContent = `${Math.round(op * 100)}%`;
-  }
-  if ($("hudPlayerNameInput")) $("hudPlayerNameInput").value = hud.player_name || "";
-  if ($("hudShowSpeakerCheck")) $("hudShowSpeakerCheck").checked = ov.show_speaker !== false;
-  if ($("hudShowHudCoversCheck")) $("hudShowHudCoversCheck").checked = ov.show_hud_covers !== false;
-  if ($("hudDbOnlyCheck")) $("hudDbOnlyCheck").checked = hud.overlay_db_only !== false;
-  if ($("hudWaitDialogueCheck")) $("hudWaitDialogueCheck").checked = hud.wait_for_dialogue_settle !== false;
-  if ($("pauseOnUnfocusedCheck") && typeof hud.pause_on_unfocused === "boolean") {
-    $("pauseOnUnfocusedCheck").checked = hud.pause_on_unfocused;
+    if ($("hudPresetSelect")) $("hudPresetSelect").value = hud.game_preset || "generic";
+    if ($("hudScanModeSelect")) $("hudScanModeSelect").value = hud.scan_mode || "dialogue";
+    if ($("hudStyleSelect")) $("hudStyleSelect").value = ov.style || "dark_box";
+    if ($("hudPlacementSelect")) $("hudPlacementSelect").value = ov.placement || "cover";
+    if ($("hudMonitorInput")) $("hudMonitorInput").value = ov.monitor_index || 1;
+    if ($("hudFontScaleRange")) {
+      const scale = Number(ov.font_scale || 1.0);
+      $("hudFontScaleRange").value = String(scale);
+      if ($("hudFontScaleVal")) $("hudFontScaleVal").textContent = `${Math.round(scale * 100)}%`;
+    }
+    if ($("hudOpacityRange")) {
+      const op = Number(ov.opacity != null ? ov.opacity : 0.9);
+      $("hudOpacityRange").value = String(op);
+      if ($("hudOpacityVal")) $("hudOpacityVal").textContent = `${Math.round(op * 100)}%`;
+    }
+    if ($("hudPlayerNameInput")) $("hudPlayerNameInput").value = hud.player_name || "";
+    if ($("hudShowSpeakerCheck")) $("hudShowSpeakerCheck").checked = ov.show_speaker !== false;
+    if ($("hudShowHudCoversCheck")) $("hudShowHudCoversCheck").checked = ov.show_hud_covers !== false;
+    if ($("hudDbOnlyCheck")) $("hudDbOnlyCheck").checked = hud.overlay_db_only !== false;
+    if ($("hudWaitDialogueCheck")) $("hudWaitDialogueCheck").checked = hud.wait_for_dialogue_settle !== false;
+    if ($("pauseOnUnfocusedCheck") && typeof hud.pause_on_unfocused === "boolean") {
+      $("pauseOnUnfocusedCheck").checked = hud.pause_on_unfocused;
+    }
   }
 
   if (hud.window_target) updateLiveSessionStatusPill(hud.window_target);
@@ -527,9 +539,10 @@ function applyHudStatus(hud) {
     const ocrFixes = Number(db.learned_ocr_count || 0);
     const overrides = Number(db.user_override_count || 0);
     const menus = Number(hud.menu_recall_count || 0);
+    const anchors = Number((hud.scene_layout && hud.scene_layout.anchor_count) || 0);
     const known = Number(learning.known_count || state.knownWords.size || 0);
     $("feedLearningStats").textContent =
-      `Learned: ${ocrFixes} OCR fixes · ${overrides} overrides · ${menus} menus · ${known} known`;
+      `Learned: ${ocrFixes} OCR fixes · ${overrides} overrides · ${menus} menus · ${anchors} anchors · ${known} known`;
   }
 
   const freezeActive = state.feedFrozen || state.feedHoverFrozen || Boolean(state.editingOverrideKey);
@@ -554,12 +567,14 @@ function applyHudStatus(hud) {
   }
 
   const tr = db.translator || {};
-  if ($("trProviderSelect")) $("trProviderSelect").value = tr.provider || "none";
-  if ($("trModelInput")) $("trModelInput").value = tr.model || "gemma3:4b";
-  if ($("trBaseUrlInput")) $("trBaseUrlInput").value = tr.base_url || "http://127.0.0.1:11434/v1";
-  if ($("trApiKeyInput")) {
-    $("trApiKeyInput").value = "";
-    $("trApiKeyInput").placeholder = tr.has_api_key ? "Saved (leave blank to keep)" : "Optional API key";
+  if (syncTrForm) {
+    if ($("trProviderSelect")) $("trProviderSelect").value = tr.provider || "none";
+    if ($("trModelInput")) $("trModelInput").value = tr.model || "gemma3:4b";
+    if ($("trBaseUrlInput")) $("trBaseUrlInput").value = tr.base_url || "http://127.0.0.1:11434/v1";
+    if ($("trApiKeyInput")) {
+      $("trApiKeyInput").value = "";
+      $("trApiKeyInput").placeholder = tr.has_api_key ? "Saved (leave blank to keep)" : "Optional API key";
+    }
   }
   if ($("trStatusText")) {
     $("trStatusText").textContent = tr.provider && tr.provider !== "none"
@@ -1195,25 +1210,33 @@ function bindEvents() {
     }
   });
 
-  $("handsFreeToggle").addEventListener("change", (e) => {
-    state.handsFreeAutoReveal = e.target.checked;
-    if (state.handsFreeAutoReveal) {
-      state.screenBlocks.forEach((b) => {
-        b.sentence_masked = false;
-        (b.tokens || []).forEach((t) => (t.masked = false));
-      });
-      if (state.screenBlocks.length) renderScreenMap();
-      if (state.currentAnalysis) {
-        state.currentAnalysis.sentence_masked = false;
-        (state.currentAnalysis.tokens || []).forEach((t) => (t.masked = false));
-        renderAnalysis(state.currentAnalysis);
+  if ($("handsFreeToggle")) {
+    $("handsFreeToggle").checked = Boolean(state.handsFreeAutoReveal);
+    $("handsFreeToggle").addEventListener("change", (e) => {
+      state.handsFreeAutoReveal = e.target.checked;
+      localStorage.setItem("lexilens_hands_free", state.handsFreeAutoReveal ? "1" : "0");
+      if (state.handsFreeAutoReveal) {
+        state.screenBlocks.forEach((b) => {
+          b.sentence_masked = false;
+          (b.tokens || []).forEach((t) => (t.masked = false));
+        });
+        if (state.screenBlocks.length) renderScreenMap();
+        if (state.currentAnalysis) {
+          state.currentAnalysis.sentence_masked = false;
+          (state.currentAnalysis.tokens || []).forEach((t) => (t.masked = false));
+          renderAnalysis(state.currentAnalysis);
+        }
       }
-    }
-  });
+    });
+  }
 
-  $("autoTtsToggle").addEventListener("change", (e) => {
-    state.autoTts = e.target.checked;
-  });
+  if ($("autoTtsToggle")) {
+    $("autoTtsToggle").checked = Boolean(state.autoTts);
+    $("autoTtsToggle").addEventListener("change", (e) => {
+      state.autoTts = e.target.checked;
+      localStorage.setItem("lexilens_auto_tts", state.autoTts ? "1" : "0");
+    });
+  }
 
   $("sentenceTranslationBox").addEventListener("click", () => {
     if (!state.currentAnalysis) return;
@@ -1351,7 +1374,13 @@ function bindEvents() {
   });
 
   $("autoWatchIntervalSelect").addEventListener("change", async (e) => {
-    state.autoWatchInterval = Number(e.target.value || 3.5);
+    state.autoWatchInterval = Number(e.target.value || 0.8);
+    if ($("hudSpeedSelect")) {
+      const match = Array.from($("hudSpeedSelect").options).find(
+        (o) => Number(o.value) === state.autoWatchInterval
+      );
+      if (match) $("hudSpeedSelect").value = match.value;
+    }
     if (state.autoWatch) {
       try {
         const res = await apiJson("/api/capture/autowatch", {
@@ -1368,6 +1397,12 @@ function bindEvents() {
         showToast(err.message);
       }
     } else {
+      try {
+        await apiJson("/api/hud/overlay", {
+          method: "POST",
+          body: JSON.stringify({ auto_watch_interval: state.autoWatchInterval }),
+        });
+      } catch (_) {}
       showToast(`Auto-Watch speed set to ${state.autoWatchInterval}s`);
     }
   });
@@ -2302,9 +2337,47 @@ function bindEvents() {
     });
   }
 
+  function setHudSettingsDirty(dirty) {
+    state.hudSettingsDirty = Boolean(dirty);
+    if ($("saveHudSettingsBtn")) {
+      $("saveHudSettingsBtn").textContent = state.hudSettingsDirty
+        ? "Save Settings *"
+        : "Save Settings";
+    }
+  }
+
+  [
+    "hudPresetSelect",
+    "hudScanModeSelect",
+    "hudStyleSelect",
+    "hudPlacementSelect",
+    "hudSpeedSelect",
+    "hudFontScaleRange",
+    "hudOpacityRange",
+    "hudPlayerNameInput",
+    "hudMonitorInput",
+    "hudShowSpeakerCheck",
+    "hudShowHudCoversCheck",
+    "hudDbOnlyCheck",
+    "hudWaitDialogueCheck",
+  ].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("input", () => setHudSettingsDirty(true));
+    el.addEventListener("change", () => setHudSettingsDirty(true));
+  });
+
+  ["trProviderSelect", "trModelInput", "trBaseUrlInput", "trApiKeyInput"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("input", () => { state.translatorSettingsDirty = true; });
+    el.addEventListener("change", () => { state.translatorSettingsDirty = true; });
+  });
+
   if ($("saveHudSettingsBtn")) {
     $("saveHudSettingsBtn").addEventListener("click", async () => {
       try {
+        const speedVal = Number(($("hudSpeedSelect") && $("hudSpeedSelect").value) || 0.8);
         const res = await apiJson("/api/hud/overlay", {
           method: "POST",
           body: JSON.stringify({
@@ -2315,6 +2388,7 @@ function bindEvents() {
             opacity: $("hudOpacityRange") ? Number($("hudOpacityRange").value || 0.9) : 0.9,
             monitor_index: Number($("hudMonitorInput").value || 1),
             font_scale: Number($("hudFontScaleRange").value || 1.0),
+            auto_watch_interval: speedVal,
             player_name: $("hudPlayerNameInput").value.trim(),
             show_speaker: $("hudShowSpeakerCheck").checked,
             show_hud_covers: $("hudShowHudCoversCheck").checked,
@@ -2322,7 +2396,8 @@ function bindEvents() {
             wait_for_dialogue_settle: $("hudWaitDialogueCheck") ? $("hudWaitDialogueCheck").checked : true,
           }),
         });
-        applyHudStatus(res);
+        setHudSettingsDirty(false);
+        applyHudStatus(res, { forceFormSync: true });
         showToast("Overlay & layout settings saved");
       } catch (err) {
         showToast(`Save failed: ${err.message}`);
@@ -2415,7 +2490,8 @@ function bindEvents() {
           method: "POST",
           body: JSON.stringify(payload),
         });
-        if (res.hud) applyHudStatus(res.hud);
+        state.translatorSettingsDirty = false;
+        if (res.hud) applyHudStatus(res.hud, { forceFormSync: true });
         showToast("Live translator settings saved");
       } catch (err) {
         showToast(`Translator save failed: ${err.message}`);

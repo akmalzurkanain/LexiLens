@@ -210,6 +210,7 @@ def filter_and_group_regions(
     preset_id: str = "generic",
     scan_mode: str = "all",
     capture_norm_offset: Optional[Dict[str, float]] = None,
+    learned_dialogue_band: Optional[Dict[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     """Filter HUD clutter, optionally restrict to the dialogue band, and merge dialogue
     rows + speaker name lines into clean structured regions.
@@ -219,7 +220,7 @@ def filter_and_group_regions(
 
     preset = get_preset(preset_id)
     preset_regions = preset.get("regions") or {}
-    dialogue_band = preset_regions.get("dialogue_band")
+    dialogue_band = preset_regions.get("dialogue_band") or learned_dialogue_band
 
     def _to_screen_norm(nb: Optional[Dict[str, float]]) -> Optional[Dict[str, float]]:
         if not nb:
@@ -254,15 +255,30 @@ def filter_and_group_regions(
         return []
 
     # In generic mode with scan_mode != "dialogue", keep regions flat with clean kind/align tags
+    # (auto-promoting lines inside an auto-learned dialogue band when available).
     if preset_id != "azur-promilia":
         out: List[Dict[str, Any]] = []
         for idx, (reg, snb) in enumerate(kept):
             cx = (snb["x"] + snb["w"] / 2.0) if snb else 0.1
             cy = (snb["y"] + snb["h"] / 2.0) if snb else 0.1
+            txt = str(reg.get("text") or "").strip()
+            has_punct = any(p in txt for p in ("。", "！", "？", "…", "!", "?", "・・"))
             item = dict(reg)
             item["id"] = idx
-            item.setdefault("kind", "hud")
-            item.setdefault("align", _guess_alignment(cx, preset_id, cy))
+            if (
+                learned_dialogue_band
+                and snb
+                and not _is_ui_action_word(txt)
+                and _in_rect(cx, cy, learned_dialogue_band, pad=0.02)
+                and 0.20 <= cx <= 0.80
+                and (len(txt) >= 12 or has_punct)
+            ):
+                item.setdefault("kind", "dialogue")
+                item.setdefault("align", "center")
+                item.setdefault("zone", "Dialogue")
+            else:
+                item.setdefault("kind", "hud")
+                item.setdefault("align", _guess_alignment(cx, preset_id, cy))
             out.append(item)
         return out
 
