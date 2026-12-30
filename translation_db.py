@@ -273,9 +273,15 @@ def templatize(text: str, player_name: Optional[str] = None) -> Templated:
     clean_player = (player_name or "").strip()
     if clean_player:
         norm_player = normalize_key(clean_player)
-        if norm_player and norm_player in key:
-            key = key.replace(norm_player, "{player}")
-            matched_player = clean_player
+        if norm_player:
+            if norm_player in key:
+                key = key.replace(norm_player, "{player}")
+                matched_player = clean_player
+            elif re.search(r"[A-Za-z]", norm_player):
+                replaced, count = re.subn(re.escape(norm_player), "{player}", key, flags=re.I)
+                if count:
+                    key = replaced
+                    matched_player = clean_player
 
     # Collapse thousands separators like 1,000 -> 1000 so it becomes a single {n}
     key = _THOUSANDS_RE.sub("", key)

@@ -91,9 +91,79 @@ def _percentile(sorted_vals: List[float], pct: float) -> float:
     return sorted_vals[idx]
 
 
+_UID_SCRUB_RE = re.compile(r"(?:UID|Uの|UUID)\s*[:：=]?\s*[0-9A-Za-z\-]{6,}", re.I)
+_LONG_UID_DIGITS_RE = re.compile(r"(?<!\d)\d{9,14}(?!\d)")
+
+
+def redact_sensitive_text(
+    text: str,
+    player_name: str = "",
+    redact_uid: bool = True,
+    redact_player: bool = True,
+) -> str:
+    """Scrub in-game UID/UUID numbers and player name from exported text/logs."""
+    out = str(text or "")
+    if not out:
+        return out
+    clean_player = (player_name or "").strip()
+    if redact_player and len(clean_player) >= 2:
+        out = re.sub(re.escape(clean_player), "[PLAYER]", out, flags=re.I)
+    if redact_uid:
+        out = _UID_SCRUB_RE.sub("UID:[REDACTED]", out)
+        out = _LONG_UID_DIGITS_RE.sub("[UID]", out)
+    return out
+
+
+def _redact_obj(
+    obj: Any,
+    player_name: str = "",
+    redact_uid: bool = True,
+    redact_player: bool = True,
+) -> Any:
+    if isinstance(obj, str):
+        return redact_sensitive_text(obj, player_name=player_name, redact_uid=redact_uid, redact_player=redact_player)
+    if isinstance(obj, list):
+        return [_redact_obj(v, player_name=player_name, redact_uid=redact_uid, redact_player=redact_player) for v in obj]
+    if isinstance(obj, dict):
+        return {
+            k: _redact_obj(v, player_name=player_name, redact_uid=redact_uid, redact_player=redact_player)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def _fill_rect_rgb(
+    buf: bytearray,
+    width: int,
+    height: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    color: Tuple[int, int, int] = (8, 10, 14),
+) -> None:
+    if width <= 0 or height <= 0 or w <= 0 or h <= 0:
+        return
+    x1 = max(0, min(width, int(x)))
+    y1 = max(0, min(height, int(y)))
+    x2 = max(x1, min(width, int(x + w)))
+    y2 = max(y1, min(height, int(y + h)))
+    span = x2 - x1
+    if span <= 0 or y2 <= y1:
+        return
+    row_bytes = width * 3
+    fill_row = bytes(color) * span
+    for py in range(y1, y2):
+        start = py * row_bytes + x1 * 3
+        buf[start : start + span * 3] = fill_row
+
+
 def build_diagnostics_summary(
     status_snapshot: Optional[Dict[str, Any]] = None,
     tail_lines: int = 40,
+    redact_uid: bool = True,
+    redact_player: bool = True,
+    player_name: str = "",
 ) -> str:
     """Build a compact copy-pasteable Markdown diagnostics report from local logs and app state."""
     ensure_logging_configured()
@@ -195,13 +265,22 @@ def build_diagnostics_summary(
     lines_out.append("```text")
     lines_out.append(_tail_file(RUNTIME_LOG_PATH, tail_lines=tail_lines))
     lines_out.append("```")
-    return "\n".join(lines_out)
+    report = "\n".join(lines_out)
+    return redact_sensitive_text(
+        report,
+        player_name=player_name,
+        redact_uid=redact_uid,
+        redact_player=redact_player,
+    )
 
 
 def build_diagnostics_zip(
     status_snapshot: Optional[Dict[str, Any]] = None,
+    redact_uid: bool = True,
+    redact_player: bool = True,
+    player_name: str = "",
 ) -> Tuple[bytes, str]:
-    """Bundle summary.txt + install.log + runtime.log (+ .1) into a compact ZIP."""
+    """Bundle summary.txt + install.log + runtime.log (+ .1) into a compact redacted ZIP."""
     ensure_logging_configured()
     status = status_snapshot or {}
     hud = status.get("hud") or {}
@@ -213,12 +292,25 @@ def build_diagnostics_zip(
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(
             "summary.txt",
-            build_diagnostics_summary(status_snapshot=status_snapshot, tail_lines=100).encode("utf-8"),
+            build_diagnostics_summary(
+                status_snapshot=status_snapshot,
+                tail_lines=100,
+                redact_uid=redact_uid,
+                redact_player=redact_player,
+                player_name=player_name,
+            ).encode("utf-8"),
         )
         for name in ("install.log", "runtime.log", "runtime.log.1"):
             lp = LOGS_DIR / name
             if lp.exists():
-                zf.write(lp, arcname=name)
+                raw = lp.read_text(encoding="utf-8", errors="replace")
+                scrubbed = redact_sensitive_text(
+                    raw,
+                    player_name=player_name,
+                    redact_uid=redact_uid,
+                    redact_player=redact_player,
+                )
+                zf.writestr(name, scrubbed.encode("utf-8"))
     return buf.getvalue(), filename
 
 
@@ -303,8 +395,11 @@ def draw_debug_boxes_png(
     overlay_covers: Optional[List[Dict[str, Any]]] = None,
     overlay_rect: Optional[Dict[str, Any]] = None,
     max_size: Tuple[int, int] = (1280, 720),
+    redact_uid: bool = True,
+    redact_player: bool = True,
+    player_name: str = "",
 ) -> bytes:
-    """Draw OCR (green), dialogue cover (cyan), and HUD cover (amber) boxes on a frame as PNG."""
+    """Draw OCR (green), dialogue cover (cyan), HUD cover (amber) boxes and mask UID/player zones."""
     from ocr_engine import SimpleRGBImage
 
     if image is None:
@@ -355,6 +450,38 @@ def draw_debug_boxes_png(
         color = (56, 189, 248) if str(cov.get("kind") or "") == "dialogue" else (250, 204, 21)
         _draw_rect_border_rgb(buf, w, h, rect[0], rect[1], rect[2], rect[3], color, thickness=2)
 
+    # Privacy auto-redaction: blackout bottom-corner UID watermarks & matching OCR boxes
+    clean_player = (player_name or "").strip().lower()
+    if redact_uid:
+        corner_y = int(h * 0.945)
+        corner_h = max(1, h - corner_y)
+        corner_w = max(1, int(w * 0.24))
+        _fill_rect_rgb(buf, w, h, 0, corner_y, corner_w, corner_h)
+        _fill_rect_rgb(buf, w, h, w - corner_w, corner_y, corner_w, corner_h)
+
+    if redact_uid or (redact_player and len(clean_player) >= 2):
+        for reg in raw_regions or []:
+            r_txt = str(reg.get("text") or "")
+            should_mask = (
+                (redact_uid and bool(_UID_SCRUB_RE.search(r_txt) or _LONG_UID_DIGITS_RE.search(r_txt)))
+                or (redact_player and len(clean_player) >= 2 and clean_player in r_txt.lower())
+            )
+            if not should_mask:
+                continue
+            rect = _extract_rect_xywh(reg, w, h)
+            if rect is None:
+                continue
+            if isinstance(reg.get("norm_box"), dict):
+                rx, ry, rw, rh = rect
+            else:
+                rx, ry, rw, rh = (
+                    int(round(rect[0] * sx)),
+                    int(round(rect[1] * sy)),
+                    int(round(rect[2] * sx)),
+                    int(round(rect[3] * sy)),
+                )
+            _fill_rect_rgb(buf, w, h, rx - 2, ry - 2, rw + 4, rh + 4)
+
     annotated = SimpleRGBImage((w, h), bytes(buf))
     return annotated.to_png_bytes()
 
@@ -382,8 +509,11 @@ def _trim_blocks_for_snapshot(blocks: Optional[List[Dict[str, Any]]]) -> List[Di
 def build_debug_snapshot_zip(
     status_snapshot: Optional[Dict[str, Any]] = None,
     debug_frame: Optional[Dict[str, Any]] = None,
+    redact_uid: bool = True,
+    redact_player: bool = True,
+    player_name: str = "",
 ) -> Tuple[bytes, str]:
-    """Bundle annotated frame PNG, frame_debug.json, summary.txt, and recent logs into a ZIP."""
+    """Bundle annotated frame PNG, redacted frame_debug.json, summary.txt, and logs into a ZIP."""
     import json
 
     ensure_logging_configured()
@@ -398,6 +528,10 @@ def build_debug_snapshot_zip(
     frame_debug = {
         "captured_at": frame.get("timestamp"),
         "version": ver,
+        "privacy": {
+            "uid_redacted": bool(redact_uid),
+            "player_redacted": bool(redact_player),
+        },
         "legend": {
             "green": "raw_regions (WinRT OCR)",
             "cyan": "dialogue overlay_covers",
@@ -417,12 +551,21 @@ def build_debug_snapshot_zip(
         "blocks": _trim_blocks_for_snapshot(frame.get("blocks")),
         "overlay_covers": frame.get("overlay_covers") or [],
     }
+    frame_debug = _redact_obj(
+        frame_debug,
+        player_name=player_name,
+        redact_uid=redact_uid,
+        redact_player=redact_player,
+    )
 
     png_bytes = draw_debug_boxes_png(
         image=frame.get("image"),
         raw_regions=frame.get("raw_regions"),
         overlay_covers=frame.get("overlay_covers"),
         overlay_rect=frame.get("overlay_rect"),
+        redact_uid=redact_uid,
+        redact_player=redact_player,
+        player_name=player_name,
     )
 
     buf = io.BytesIO()
@@ -432,13 +575,47 @@ def build_debug_snapshot_zip(
         zf.writestr("frame_debug.json", json.dumps(frame_debug, ensure_ascii=False, indent=2).encode("utf-8"))
         zf.writestr(
             "summary.txt",
-            build_diagnostics_summary(status_snapshot=status_snapshot, tail_lines=100).encode("utf-8"),
+            build_diagnostics_summary(
+                status_snapshot=status_snapshot,
+                tail_lines=100,
+                redact_uid=redact_uid,
+                redact_player=redact_player,
+                player_name=player_name,
+            ).encode("utf-8"),
         )
         for name in ("install.log", "runtime.log"):
             lp = LOGS_DIR / name
             if lp.exists():
-                zf.write(lp, arcname=name)
+                raw = lp.read_text(encoding="utf-8", errors="replace")
+                scrubbed = redact_sensitive_text(
+                    raw,
+                    player_name=player_name,
+                    redact_uid=redact_uid,
+                    redact_player=redact_player,
+                )
+                zf.writestr(name, scrubbed.encode("utf-8"))
     return buf.getvalue(), filename
+
+
+def save_debug_snapshot_to_logs(
+    status_snapshot: Optional[Dict[str, Any]] = None,
+    debug_frame: Optional[Dict[str, Any]] = None,
+    redact_uid: bool = True,
+    redact_player: bool = True,
+    player_name: str = "",
+) -> Tuple[Path, str]:
+    """Build and write a redacted Bug Snapshot ZIP directly into LOGS_DIR."""
+    zip_bytes, filename = build_debug_snapshot_zip(
+        status_snapshot=status_snapshot,
+        debug_frame=debug_frame,
+        redact_uid=redact_uid,
+        redact_player=redact_player,
+        player_name=player_name,
+    )
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = LOGS_DIR / filename
+    out_path.write_bytes(zip_bytes)
+    return out_path, filename
 
 
 def open_logs_folder() -> Tuple[bool, str]:

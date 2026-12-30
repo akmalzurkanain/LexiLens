@@ -3415,3 +3415,201 @@ def test_v138_sticky_tracker_preserves_shop_bottom_cards_and_buttons_beside_desc
     assert "Old Noise" not in texts
 
 
+def test_v140_nlp_sentence_cache_hits_and_invalidates_on_glossary_change(tmp_path: Path) -> None:
+    from glossary_manager import GlossaryManager
+    from nlp_analyzer import JapaneseNLPAnalyzer
+
+    gm = GlossaryManager(tmp_path / "glossaries")
+    analyzer = JapaneseNLPAnalyzer(glossary_manager=gm, use_fugashi=False)
+
+    r1 = analyzer.analyze_sentence("星臨者の冒険が始まる", profile_name="general", reveal_all=True)
+    # Cache hit returns deep copy (mutating r1 must not pollute cached copy)
+    r1["tokens"].clear()
+    r2 = analyzer.analyze_sentence("星臨者の冒険が始まる", profile_name="general", reveal_all=True)
+    assert len(r2["tokens"]) > 0
+    assert len(analyzer._sentence_cache) == 1
+
+    # Adding a glossary term bumps GlossaryManager.version -> invalidates cache entry cleanly
+    old_ver = gm.version
+    gm.add_term("general", "星臨者", "せいりんしゃ", "Starborn", romaji="seirinsha")
+    assert gm.version > old_ver
+    r3 = analyzer.analyze_sentence("星臨者の冒険が始まる", profile_name="general", reveal_all=True)
+    assert any(t.get("surface") == "星臨者" and t.get("meaning") == "Starborn" for t in r3["tokens"])
+
+
+def test_v140_telemetry_and_uid_noise_dropped_and_cover_diff_gate_skips_redundant_repaint() -> None:
+    from game_profiles import is_hud_noise
+    from overlay_hud import OverlayCover, OverlayHUDManager
+
+    assert is_hud_noise("20。ん一54,C220MHz0.9号5y..62", {"x": 0.25, "y": 0.01, "w": 0.4, "h": 0.02}, "azur-promilia") is True
+    assert is_hud_noise("GPU 33% 57°C 2595 MHz", {"x": 0.30, "y": 0.01, "w": 0.3, "h": 0.02}, "generic") is True
+    assert is_hud_noise("UID: 100482913", {"x": 0.01, "y": 0.96, "w": 0.15, "h": 0.03}, "generic") is True
+    assert is_hud_noise("・・、16ⅲsUの:349185383540", {"x": 0.01, "y": 0.96, "w": 0.20, "h": 0.03}, "azur-promilia") is True
+    assert is_hud_noise("本日の購入上限: 35", {"x": 0.20, "y": 0.78, "w": 0.15, "h": 0.03}, "azur-promilia") is False
+
+    mgr = OverlayHUDManager()
+    cov = OverlayCover(
+        x=480, y=900, w=960, h=64,
+        text="Hello world", source_jp="こんにちは",
+        kind="dialogue", align="center",
+        norm_x=0.25, norm_y=0.8333, norm_w=0.5, norm_h=0.0593,
+    )
+    assert mgr.update_covers([cov]) is True
+    assert mgr.update_covers([cov]) is False
+    # Reconfiguring resets diff gate so next update always repaints
+    mgr.configure(opacity=0.8)
+    assert mgr.update_covers([cov]) is True
+
+
+def test_v140_bug_snapshot_redacts_uid_watermarks_and_player_name_and_48char_uuid_match(
+    hud_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import json
+    import zipfile
+    from logger_utils import redact_sensitive_text
+    from ocr_engine import SimpleRGBImage
+    from translation_db import templatize
+
+    # 1. 48-char UUID player name matches case-insensitively inside templatize()
+    uid_name = "550e8400-e29b-41d4-a716-446655440000"
+    res = hud_client.post(
+        "/api/hud/overlay",
+        json={
+            "player_name": uid_name,
+            "redact_uid_in_snapshots": True,
+            "redact_player_in_snapshots": True,
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["player_name"] == uid_name
+    tmpl = templatize(f"ようこそ {uid_name.upper()} さん", player_name=uid_name)
+    assert "{player}" in tmpl.key
+
+    # 2. Text redaction scrubs UID/UUID & player name
+    scrubbed = redact_sensitive_text(
+        f"UID: 100482913 | raw 349185383540 | user={uid_name.upper()}",
+        player_name=uid_name,
+        redact_uid=True,
+        redact_player=True,
+    )
+    assert "100482913" not in scrubbed
+    assert "349185383540" not in scrubbed
+    assert uid_name.lower() not in scrubbed.lower()
+    assert "[REDACTED]" in scrubbed and "[UID]" in scrubbed and "[PLAYER]" in scrubbed
+
+    # 3. Annotated PNG & frame_debug.json mask bottom corners and scrub player name/UID
+    img = SimpleRGBImage((200, 100), bytes([180, 180, 180] * (200 * 100)))
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {
+            "language": "ja",
+            "text": f"こんにちは {uid_name}",
+            "regions": [
+                {
+                    "id": 0,
+                    "text": f"こんにちは {uid_name}",
+                    "box": [20, 40, 140, 20],
+                    "norm_box": {"x": 0.1, "y": 0.4, "w": 0.7, "h": 0.2},
+                }
+            ],
+            "region_count": 1,
+            "engine": "mock",
+            "processing_ms": 1.0,
+            "warning": None,
+        },
+    )
+    main.runtime.process_image_pipeline(image=img, source="manual")
+
+    snap = hud_client.get("/api/logs/snapshot")
+    assert snap.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(snap.content), "r") as zf:
+        dbg_text = zf.read("frame_debug.json").decode("utf-8")
+        dbg = json.loads(dbg_text)
+        assert dbg["privacy"]["uid_redacted"] is True
+        assert dbg["privacy"]["player_redacted"] is True
+        assert uid_name not in dbg_text
+        decoded_png = SimpleRGBImage.from_bytes(zf.read("snapshot_annotated.png"))
+        w, h = decoded_png.size
+        # Bottom-left corner pixel must be masked dark (8, 10, 14)
+        off = ((h - 2) * w + 4) * 3
+        assert tuple(decoded_png.rgb_bytes[off : off + 3]) == (8, 10, 14)
+
+
+def test_v140_alt_b_snapshot_hotkey_saves_redacted_zip_and_zero_region_backoff(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logger_utils
+    from ocr_engine import SimpleRGBImage
+
+    monkeypatch.setattr(logger_utils, "LOGS_DIR", tmp_path / "logs")
+    star_client = TestClient(main._create_starlette_app())
+
+    # Status advertises Alt + B hotkey
+    assert main.runtime.capture_manager.get_status()["hotkey_snapshot"] == "Alt + B"
+
+    # Zero-region streak tracks consecutive 0-region OCR frames and resets on non-zero
+    cap = main.runtime.capture_manager
+    cap.reset_change_state()
+    for _ in range(4):
+        cap.report_ocr_region_count(0)
+    assert cap._consecutive_zero_regions == 4
+    cap.report_ocr_region_count(2)
+    assert cap._consecutive_zero_regions == 0
+
+    # Prepare frame and test POST /api/logs/snapshot/save on both FastAPI and Starlette
+    img = SimpleRGBImage((128, 72), bytes([60, 60, 60] * (128 * 72)))
+    monkeypatch.setattr(
+        main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img: {
+            "language": "ja",
+            "text": "こんにちは",
+            "regions": [{"id": 0, "text": "こんにちは", "box": [20, 40, 60, 20], "norm_box": {"x": 0.15, "y": 0.55, "w": 0.45, "h": 0.25}}],
+            "region_count": 1,
+            "engine": "mock",
+            "processing_ms": 1.0,
+            "warning": None,
+        },
+    )
+    main.runtime.process_image_pipeline(image=img, source="manual")
+
+    for client in (hud_client, star_client):
+        resp = client.post("/api/logs/snapshot/save")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["saved"] is True
+        assert Path(body["path"]).exists()
+        assert body["filename"].endswith(".zip")
+
+
+def test_v140_m3_studio_ui_assets_theme_privacy_controls_and_legacy_ids_preserved(
+    hud_client: TestClient,
+) -> None:
+    home = hud_client.get("/").text
+    assert 'data-theme="dark"' in home
+    assert "v1.4.0" in home
+    for elem_id in (
+        'id="themeToggleBtn"',
+        'id="quickSnapshotBtn"',
+        'id="autoSavedPill"',
+        'id="hudRedactUidCheck"',
+        'id="hudRedactPlayerCheck"',
+        'id="privacyRedactionPreview"',
+        'id="tab-settings"',
+        'id="hudPlayerNameInput"',
+        'maxlength="48"',
+    ):
+        assert elem_id in home
+    css = hud_client.get("/static/styles.css").text
+    assert ':root[data-theme="light"]' in css
+    assert ".m3-rail" in css
+    assert ".ocr-box-marker" in css
+    js = hud_client.get("/static/app.js").text
+    assert "updatePrivacyRedactionPreview" in js
+    assert "scheduleHudAutoSave" in js
+    assert "snapshot_saved" in js

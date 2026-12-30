@@ -74,6 +74,7 @@ from logger_utils import (
     get_logger,
     open_logs_folder,
     read_logs,
+    save_debug_snapshot_to_logs,
 )
 from nlp_analyzer import (
     DEFAULT_LANGUAGE,
@@ -245,6 +246,10 @@ class CompanionRuntime:
         self.pause_on_unfocused: bool = True
         self.overlay_db_only: bool = True
         self.wait_for_dialogue_settle: bool = True
+        self.redact_uid_in_snapshots: bool = True
+        self.redact_player_in_snapshots: bool = True
+        self._last_zero_region_warned: bool = False
+        self._last_broadcast_sig: str = ""
         self.sticky_tracker = StickyCoverTracker()
         self.menu_recall = MenuRecallCache(
             max_entries=64,
@@ -282,6 +287,7 @@ class CompanionRuntime:
         self.capture_manager.set_capture_callback(self._on_desktop_capture)
         self.capture_manager.set_capture_region_provider(self._resolve_auto_watch_region)
         self.capture_manager.set_overlay_toggle_callback(self._toggle_overlay_from_hotkey)
+        self.capture_manager.set_snapshot_callback(self._trigger_bug_snapshot_hotkey)
 
     def _active_scene_game_key(self) -> str:
         if self.hud_game_preset and self.hud_game_preset != "generic":
@@ -299,7 +305,7 @@ class CompanionRuntime:
             self.hud_game_preset = str(data.get("game_preset") or "generic")
             self._preset_explicit = bool(data.get("preset_explicit", False))
             self.hud_scan_mode = "dialogue" if data.get("scan_mode") == "dialogue" else "all"
-            self.player_name = str(data.get("player_name") or "")
+            self.player_name = str(data.get("player_name") or "")[:48]
             wmode = str(data.get("window_mode") or "auto").lower()
             self.window_mode = wmode if wmode in ("auto", "manual", "monitor") else "auto"
             self.selected_window_title = str(data.get("selected_window_title") or "")
@@ -307,6 +313,8 @@ class CompanionRuntime:
             self.pause_on_unfocused = bool(data.get("pause_on_unfocused", True))
             self.overlay_db_only = bool(data.get("overlay_db_only", True))
             self.wait_for_dialogue_settle = bool(data.get("wait_for_dialogue_settle", True))
+            self.redact_uid_in_snapshots = bool(data.get("redact_uid_in_snapshots", True))
+            self.redact_player_in_snapshots = bool(data.get("redact_player_in_snapshots", True))
             if data.get("auto_watch_interval") is not None:
                 self.capture_manager.set_auto_watch_interval(float(data["auto_watch_interval"]))
             self.overlay_hud.configure(
@@ -336,6 +344,8 @@ class CompanionRuntime:
                 "pause_on_unfocused": self.pause_on_unfocused,
                 "overlay_db_only": self.overlay_db_only,
                 "wait_for_dialogue_settle": self.wait_for_dialogue_settle,
+                "redact_uid_in_snapshots": self.redact_uid_in_snapshots,
+                "redact_player_in_snapshots": self.redact_player_in_snapshots,
                 "auto_watch_interval": round(float(self.capture_manager._auto_watch_interval), 2),
                 "overlay_style": ov["style"],
                 "placement": ov["placement"],
@@ -706,6 +716,15 @@ class CompanionRuntime:
                 with self._lock:
                     self.latest_capture = payload
                     self._last_capture_region = capture_region
+                    self._last_debug_frame = {
+                        "timestamp": ts,
+                        "image": image,
+                        "raw_regions": [],
+                        "regions": [],
+                        "blocks": recalled["blocks"],
+                        "overlay_covers": rec_dicts,
+                        "overlay_rect": dict(overlay_rect),
+                    }
                 self.schedule_broadcast({"type": "capture_update", "payload": payload})
                 return payload
 
@@ -720,9 +739,22 @@ class CompanionRuntime:
             capture_norm_offset=norm_offset,
             learned_dialogue_band=self.scene_learner.get_dialogue_band(game_key),
         )
+        if source == "auto_watch":
+            self.capture_manager.report_ocr_region_count(len(regions))
         if ocr_result.get("warning"):
-            _LOG.warning("OCR (%s) warning: %s", source, ocr_result["warning"])
+            should_warn = True
+            if source == "auto_watch":
+                with self._lock:
+                    if self._last_zero_region_warned:
+                        should_warn = False
+                    else:
+                        self._last_zero_region_warned = True
+            if should_warn:
+                _LOG.warning("OCR (%s) warning: %s", source, ocr_result["warning"])
         else:
+            if regions:
+                with self._lock:
+                    self._last_zero_region_warned = False
             preview_txt = " | ".join(str(r.get("text") or "") for r in regions[:5])[:140]
             _LOG.info(
                 "Processed %s via %s -> %d region(s) (raw=%d, preset=%s, mode=%s) in %sms [%s].",
@@ -974,7 +1006,7 @@ class CompanionRuntime:
             preserved = 0
 
         cover_dicts = [c.to_dict() for c in covers]
-        self.overlay_hud.update_covers(covers)
+        covers_changed = self.overlay_hud.update_covers(covers)
 
         dlg_cov = next((c for c in covers if c.kind == "dialogue"), None)
         with self._lock:
@@ -992,7 +1024,7 @@ class CompanionRuntime:
         if source == "auto_watch" and covers and not dialogue_settling:
             self.menu_recall.remember(image, covers, blocks, primary_idx, primary_analysis)
 
-        if covers:
+        if covers and covers_changed:
             cov_preview = " | ".join(
                 f"({c.x},{c.y},{c.w}x{c.h}):{c.text[:18]}" for c in covers[:3]
             )
@@ -1029,7 +1061,18 @@ class CompanionRuntime:
             "overlay_covers": cover_dicts,
             "current_screen_lines": current_lines,
         }
+        bcast_sig = f"{sig}|{len(covers)}|{primary_analysis.get('display_translation', '')}"
+        skip_broadcast = False
         with self._lock:
+            if (
+                source == "auto_watch"
+                and not covers_changed
+                and bcast_sig == self._last_broadcast_sig
+                and self.latest_capture is not None
+            ):
+                skip_broadcast = True
+            else:
+                self._last_broadcast_sig = bcast_sig
             self.latest_capture = payload
             self._last_capture_region = capture_region
             self._last_debug_frame = {
@@ -1044,7 +1087,8 @@ class CompanionRuntime:
             if sig and not dialogue_settling:
                 self._last_autowatch_signature = sig
                 self._last_autowatch_sentences = sentence_set
-        self.schedule_broadcast({"type": "capture_update", "payload": payload})
+        if not skip_broadcast:
+            self.schedule_broadcast({"type": "capture_update", "payload": payload})
         return payload
 
     def get_last_debug_frame(self) -> Optional[Dict[str, Any]]:
@@ -1053,6 +1097,36 @@ class CompanionRuntime:
             if not self._last_debug_frame:
                 return None
             return dict(self._last_debug_frame)
+
+    def handle_save_bug_snapshot(self) -> Dict[str, Any]:
+        """Save a privacy-redacted Bug Snapshot ZIP directly into logs/."""
+        frame = self.get_last_debug_frame()
+        if frame is None:
+            raise ApiError(404, "No captured frame yet. Run a capture or enable Auto-Watch first.")
+        out_path, filename = save_debug_snapshot_to_logs(
+            self.handle_status(),
+            frame,
+            redact_uid=self.redact_uid_in_snapshots,
+            redact_player=self.redact_player_in_snapshots,
+            player_name=self.player_name,
+        )
+        _LOG.info("Saved Bug Snapshot to %s", out_path)
+        return {
+            "saved": True,
+            "filename": filename,
+            "path": str(out_path),
+            "uid_redacted": self.redact_uid_in_snapshots,
+            "player_redacted": self.redact_player_in_snapshots,
+        }
+
+    def _trigger_bug_snapshot_hotkey(self) -> None:
+        try:
+            info = self.handle_save_bug_snapshot()
+            self.schedule_broadcast({"type": "snapshot_saved", "payload": info})
+        except ApiError as exc:
+            _LOG.warning("Bug Snapshot hotkey skipped: %s", exc.detail)
+        except Exception as exc:
+            _LOG.exception("Bug Snapshot hotkey failed: %s", exc)
 
     _DLG_DONE_PUNCT = ("。", "！", "？", "!", "?", "…", "‥", "」", "』", ")", "）", "~", "～", ".")
     _DLG_TAIL_NOISE_RE = re.compile(r"[・,、\-_=+ー`'\"》〉>\]）】\d]+$")
@@ -1197,6 +1271,8 @@ class CompanionRuntime:
             "pause_on_unfocused": self.pause_on_unfocused,
             "overlay_db_only": self.overlay_db_only,
             "wait_for_dialogue_settle": self.wait_for_dialogue_settle,
+            "redact_uid_in_snapshots": self.redact_uid_in_snapshots,
+            "redact_player_in_snapshots": self.redact_player_in_snapshots,
             "sticky_cover_count": self.sticky_tracker.count(),
             "menu_recall_count": self.menu_recall.count(),
             "recall_hits": recall_hits,
@@ -1345,8 +1421,12 @@ class CompanionRuntime:
         if "wait_for_dialogue_settle" in data and data["wait_for_dialogue_settle"] is not None:
             self.wait_for_dialogue_settle = bool(data["wait_for_dialogue_settle"])
             invalidate = True
+        if "redact_uid_in_snapshots" in data and data["redact_uid_in_snapshots"] is not None:
+            self.redact_uid_in_snapshots = bool(data["redact_uid_in_snapshots"])
+        if "redact_player_in_snapshots" in data and data["redact_player_in_snapshots"] is not None:
+            self.redact_player_in_snapshots = bool(data["redact_player_in_snapshots"])
         if "player_name" in data and data["player_name"] is not None:
-            self.player_name = str(data["player_name"]).strip()[:32]
+            self.player_name = str(data["player_name"]).strip()[:48]
         if any(k in data for k in ("style", "placement", "font_scale", "show_speaker", "show_hud_covers")):
             invalidate = True
 
@@ -2221,14 +2301,24 @@ def _create_starlette_app() -> Starlette:
     async def logs_summary(_req: Request) -> JSONResponse:
         return JSONResponse(
             {
-                "summary": build_diagnostics_summary(runtime.handle_status()),
+                "summary": build_diagnostics_summary(
+                    runtime.handle_status(),
+                    redact_uid=runtime.redact_uid_in_snapshots,
+                    redact_player=runtime.redact_player_in_snapshots,
+                    player_name=runtime.player_name,
+                ),
                 "logs_dir": str(LOGS_DIR),
             },
             headers=_NO_CACHE_HEADERS,
         )
 
     async def logs_bundle(_req: Request) -> Response:
-        zip_bytes, filename = build_diagnostics_zip(runtime.handle_status())
+        zip_bytes, filename = build_diagnostics_zip(
+            runtime.handle_status(),
+            redact_uid=runtime.redact_uid_in_snapshots,
+            redact_player=runtime.redact_player_in_snapshots,
+            player_name=runtime.player_name,
+        )
         return Response(
             content=zip_bytes,
             media_type="application/zip",
@@ -2246,7 +2336,13 @@ def _create_starlette_app() -> Starlette:
                 status_code=404,
                 headers=_NO_CACHE_HEADERS,
             )
-        zip_bytes, filename = build_debug_snapshot_zip(runtime.handle_status(), frame)
+        zip_bytes, filename = build_debug_snapshot_zip(
+            runtime.handle_status(),
+            frame,
+            redact_uid=runtime.redact_uid_in_snapshots,
+            redact_player=runtime.redact_player_in_snapshots,
+            player_name=runtime.player_name,
+        )
         return Response(
             content=zip_bytes,
             media_type="application/zip",
@@ -2255,6 +2351,12 @@ def _create_starlette_app() -> Starlette:
                 **_NO_CACHE_HEADERS,
             },
         )
+
+    async def logs_snapshot_save(_req: Request) -> JSONResponse:
+        try:
+            return JSONResponse(runtime.handle_save_bug_snapshot(), headers=_NO_CACHE_HEADERS)
+        except ApiError as exc:
+            return _err(exc)
 
     async def logs_open_folder(_req: Request) -> JSONResponse:
         opened, message = open_logs_folder()
@@ -2305,6 +2407,7 @@ def _create_starlette_app() -> Starlette:
         Route("/api/logs/summary", logs_summary, methods=["GET"]),
         Route("/api/logs/bundle", logs_bundle, methods=["GET"]),
         Route("/api/logs/snapshot", logs_snapshot, methods=["GET"]),
+        Route("/api/logs/snapshot/save", logs_snapshot_save, methods=["POST"]),
         Route("/api/logs/open-folder", logs_open_folder, methods=["POST"]),
     ]
     if UI_DIR.exists():
@@ -2386,6 +2489,8 @@ if HAS_FASTAPI:
         show_hud_covers: Optional[bool] = None
         overlay_db_only: Optional[bool] = None
         wait_for_dialogue_settle: Optional[bool] = None
+        redact_uid_in_snapshots: Optional[bool] = None
+        redact_player_in_snapshots: Optional[bool] = None
         auto_watch_interval: Optional[float] = Field(default=None, ge=0.5, le=10.0)
         game_preset: Optional[str] = None
         scan_mode: Optional[str] = None
@@ -2641,7 +2746,12 @@ def _create_fastapi_app() -> Any:
     def get_logs_summary() -> Response:
         return JSONResponse(
             {
-                "summary": build_diagnostics_summary(runtime.handle_status()),
+                "summary": build_diagnostics_summary(
+                    runtime.handle_status(),
+                    redact_uid=runtime.redact_uid_in_snapshots,
+                    redact_player=runtime.redact_player_in_snapshots,
+                    player_name=runtime.player_name,
+                ),
                 "logs_dir": str(LOGS_DIR),
             },
             headers=_NO_CACHE_HEADERS,
@@ -2649,7 +2759,12 @@ def _create_fastapi_app() -> Any:
 
     @fast.get("/api/logs/bundle")
     def get_logs_bundle() -> Response:
-        zip_bytes, filename = build_diagnostics_zip(runtime.handle_status())
+        zip_bytes, filename = build_diagnostics_zip(
+            runtime.handle_status(),
+            redact_uid=runtime.redact_uid_in_snapshots,
+            redact_player=runtime.redact_player_in_snapshots,
+            player_name=runtime.player_name,
+        )
         return Response(
             content=zip_bytes,
             media_type="application/zip",
@@ -2668,7 +2783,13 @@ def _create_fastapi_app() -> Any:
                 status_code=404,
                 headers=_NO_CACHE_HEADERS,
             )
-        zip_bytes, filename = build_debug_snapshot_zip(runtime.handle_status(), frame)
+        zip_bytes, filename = build_debug_snapshot_zip(
+            runtime.handle_status(),
+            frame,
+            redact_uid=runtime.redact_uid_in_snapshots,
+            redact_player=runtime.redact_player_in_snapshots,
+            player_name=runtime.player_name,
+        )
         return Response(
             content=zip_bytes,
             media_type="application/zip",
@@ -2677,6 +2798,13 @@ def _create_fastapi_app() -> Any:
                 **_NO_CACHE_HEADERS,
             },
         )
+
+    @fast.post("/api/logs/snapshot/save")
+    def post_logs_snapshot_save() -> Response:
+        try:
+            return JSONResponse(runtime.handle_save_bug_snapshot(), headers=_NO_CACHE_HEADERS)
+        except ApiError as exc:
+            _raise_http(exc)
 
     @fast.post("/api/logs/open-folder")
     def post_open_logs_folder() -> Dict[str, Any]:

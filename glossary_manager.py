@@ -55,8 +55,14 @@ class GlossaryManager:
         self.glossaries_dir = Path(glossaries_dir)
         self.default_language = default_language
         self._lock = threading.RLock()
+        self._version: int = 0
         self.glossaries_dir.mkdir(parents=True, exist_ok=True)
         self._ensure_general_profile()
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
 
     def _ensure_general_profile(self) -> None:
         general_path = self.glossaries_dir / "general.json"
@@ -161,6 +167,7 @@ class GlossaryManager:
                 "terms": {},
             }
             self._write_json(path, payload)
+            self._version += 1
             return payload
 
     def get_merged_terms(self, profile_name: str = "general") -> Dict[str, GlossaryEntry]:
@@ -225,6 +232,7 @@ class GlossaryManager:
                 "notes": notes.strip(),
             }
             self._write_json(path, data)
+            self._version += 1
             return GlossaryEntry(
                 surface=surface_clean,
                 reading=terms[surface_clean]["reading"],
@@ -249,6 +257,7 @@ class GlossaryManager:
             del terms[surface]
             data["terms"] = terms
             self._write_json(path, data)
+            self._version += 1
             return True
 
     def pre_tokenize(self, text: str, profile_name: str = "general") -> List[PreTokenSegment]:

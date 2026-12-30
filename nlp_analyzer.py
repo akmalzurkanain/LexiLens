@@ -7,6 +7,7 @@ without modifying the FastAPI routes, glossary engine, or UI.
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import json
 import lzma
@@ -15,8 +16,10 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import threading
 import urllib.request
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -664,6 +667,9 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
                 key=lambda s: (-len(s), s),
             )
         )
+        self._sentence_cache: "OrderedDict[Tuple[str, str, int, bool], Dict[str, Any]]" = OrderedDict()
+        self._sentence_cache_max: int = 512
+        self._sentence_cache_lock = threading.RLock()
 
     @staticmethod
     def _classify_fallback_pos(term: str) -> str:
@@ -1126,6 +1132,14 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
                 "token_count": 0,
             }
 
+        g_ver = int(getattr(self.glossary_manager, "version", 0))
+        cache_key = (cleaned, profile_name, g_ver, bool(reveal_all))
+        with self._sentence_cache_lock:
+            cached = self._sentence_cache.get(cache_key)
+            if cached is not None:
+                self._sentence_cache.move_to_end(cache_key)
+                return copy.deepcopy(cached)
+
         segments = self.glossary_manager.pre_tokenize(cleaned, profile_name=profile_name)
         tokens: List[Dict[str, Any]] = []
         sentence_hira_parts: List[str] = []
@@ -1265,7 +1279,7 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
 
         sentence_translation = self._build_sentence_translation(tokens)
 
-        return {
+        result = {
             "language": DEFAULT_LANGUAGE,
             "profile": profile_name,
             "sentence": cleaned,
@@ -1276,6 +1290,12 @@ class JapaneseNLPAnalyzer(BaseLanguageAnalyzer):
             "tokens": tokens,
             "token_count": sum(1 for t in tokens if t["pos"] != "punctuation"),
         }
+        with self._sentence_cache_lock:
+            self._sentence_cache[cache_key] = copy.deepcopy(result)
+            self._sentence_cache.move_to_end(cache_key)
+            while len(self._sentence_cache) > self._sentence_cache_max:
+                self._sentence_cache.popitem(last=False)
+        return result
 
     @staticmethod
     def _select_primary_block(analyzed_blocks: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], int]:

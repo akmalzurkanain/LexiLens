@@ -140,6 +140,9 @@ def _in_rect(cx: float, cy: float, rect: Dict[str, float], pad: float = 0.0) -> 
     return x <= cx <= x + w and y <= cy <= y + h
 
 
+_TELEMETRY_NOISE_RE = re.compile(r"(?:MHz|GHz|FPS|GPU|CPU|RPM|LAT|°C|UID[:\s]*\d{5,}|\d{9,})", re.I)
+
+
 def is_hud_noise(
     text: str,
     norm_box: Optional[Dict[str, float]],
@@ -152,6 +155,16 @@ def is_hud_noise(
     for pat in _NOISE_PATTERNS:
         if pat.fullmatch(clean):
             return True
+    if _TELEMETRY_NOISE_RE.search(clean):
+        return True
+
+    if norm_box:
+        ny = float(norm_box.get("y", 1.0))
+        if ny < 0.042:
+            alnum_cnt = len(re.findall(r"[0-9A-Za-z]", clean))
+            jp_cnt = len(re.findall(r"[\u3040-\u30ff\u4e00-\u9fff]", clean))
+            if alnum_cnt >= 4 and jp_cnt <= 4:
+                return True
 
     preset = get_preset(preset_id)
     if norm_box and preset.get("ignore_zones"):

@@ -467,6 +467,7 @@ class OverlayHUDManager:
         self.temporarily_hidden: bool = False
         self.last_error: Optional[str] = None
         self._covers: List[OverlayCover] = []
+        self._last_covers_sig: Optional[Tuple[Any, ...]] = None
         self._monitor: Dict[str, Any] = {"left": 0, "top": 0, "width": 1920, "height": 1080, "index": 1}
 
         # Win32 runtime handles (created lazily on Windows when enabled)
@@ -511,6 +512,7 @@ class OverlayHUDManager:
                 self.enabled = bool(enabled)
                 if not self.enabled:
                     self.temporarily_hidden = False
+            self._last_covers_sig = None
             should_show = self.enabled and not self.temporarily_hidden
 
         if self.supported:
@@ -540,15 +542,24 @@ class OverlayHUDManager:
             except Exception as exc:
                 self.last_error = str(exc)
 
-    def update_covers(self, covers: List[OverlayCover]) -> None:
+    def update_covers(self, covers: List[OverlayCover]) -> bool:
+        """Update active overlay covers; returns False and skips repaint if unchanged."""
+        sig = tuple(
+            (c.x, c.y, c.w, c.h, c.text, c.speaker, c.kind, c.align)
+            for c in covers
+        )
         with self._lock:
+            if sig == self._last_covers_sig:
+                return False
             self._covers = list(covers)
+            self._last_covers_sig = sig
             visible = self.enabled and not self.temporarily_hidden
         if self.supported and self._hwnd and visible:
             try:
                 self._user32.PostMessageW(self._hwnd, WM_LEXI_REFRESH, 0, 0)
             except Exception as exc:
                 self.last_error = str(exc)
+        return True
 
     def get_covers(self) -> List[Dict[str, Any]]:
         with self._lock:

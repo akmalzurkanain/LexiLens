@@ -86,6 +86,48 @@ function vocabKey(surface, profile) {
 // Initialization & Live Monitor 1 -> Monitor 2 WebSocket
 // ---------------------------------------------------------------------------
 
+const TAB_TITLES = {
+  overlay: "Live Overlay",
+  capture: "Companion Learn",
+  vocab: "Saved Words",
+  quiz: "Quiz",
+  settings: "Settings & Privacy",
+};
+
+function applyTheme(theme) {
+  const mode = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", mode);
+  try {
+    localStorage.setItem("lexilens_theme", mode);
+  } catch (_) {}
+  const sun = $("themeIconSun");
+  const moon = $("themeIconMoon");
+  if (sun) sun.classList.toggle("hidden", mode === "light");
+  if (moon) moon.classList.toggle("hidden", mode === "dark");
+}
+
+function updatePrivacyRedactionPreview() {
+  const name = ($("hudPlayerNameInput") && $("hudPlayerNameInput").value.trim()) || "Player";
+  const redactUid = !$("hudRedactUidCheck") || $("hudRedactUidCheck").checked;
+  const redactPlayer = !$("hudRedactPlayerCheck") || $("hudRedactPlayerCheck").checked;
+  const pEl = $("prevPlayerText");
+  const uEl = $("prevUidText");
+  const tag = $("privacyStatusTag");
+  if (pEl) {
+    pEl.innerHTML = redactPlayer
+      ? `<span class="m3-redact-chip">[PLAYER]</span>`
+      : escapeHtml(name);
+  }
+  if (uEl) {
+    uEl.innerHTML = redactUid
+      ? `<span class="m3-redact-chip">UID:[REDACTED]</span>`
+      : "UID: 100482913";
+  }
+  if (tag) {
+    tag.textContent = (redactUid && redactPlayer) ? "Protected" : "Partial";
+  }
+}
+
 function switchTab(tabName) {
   document.querySelectorAll(".nav-tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tabName);
@@ -93,12 +135,20 @@ function switchTab(tabName) {
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
   });
+  if ($("pageTitle") && TAB_TITLES[tabName]) {
+    $("pageTitle").textContent = TAB_TITLES[tabName];
+  }
   if (tabName === "vocab") refreshVocab();
   if (tabName === "quiz") loadQuizDeck();
   if (tabName === "overlay") refreshWindows();
 }
 
 async function initApp() {
+  let savedTheme = "dark";
+  try {
+    savedTheme = localStorage.getItem("lexilens_theme") || "dark";
+  } catch (_) {}
+  applyTheme(savedTheme);
   bindEvents();
   await loadStatus();
   await refreshWindows();
@@ -127,7 +177,6 @@ async function checkUpdateQuietly() {
     const btn = $("checkUpdateBtn");
     if (btn && info && info.update_available && info.latest_version) {
       btn.classList.add("btn-update-available");
-      btn.textContent = `🔄 Update (v${info.latest_version})`;
       btn.title = `New release v${info.latest_version} available — click to update in place`;
     }
   } catch (_) {}
@@ -521,8 +570,13 @@ function applyHudStatus(hud, opts = {}) {
     if ($("hudShowHudCoversCheck")) $("hudShowHudCoversCheck").checked = ov.show_hud_covers !== false;
     if ($("hudDbOnlyCheck")) $("hudDbOnlyCheck").checked = hud.overlay_db_only !== false;
     if ($("hudWaitDialogueCheck")) $("hudWaitDialogueCheck").checked = hud.wait_for_dialogue_settle !== false;
+    if ($("hudRedactUidCheck")) $("hudRedactUidCheck").checked = hud.redact_uid_in_snapshots !== false;
+    if ($("hudRedactPlayerCheck")) $("hudRedactPlayerCheck").checked = hud.redact_player_in_snapshots !== false;
     if ($("pauseOnUnfocusedCheck") && typeof hud.pause_on_unfocused === "boolean") {
       $("pauseOnUnfocusedCheck").checked = hud.pause_on_unfocused;
+    }
+    if (typeof updatePrivacyRedactionPreview === "function") {
+      updatePrivacyRedactionPreview();
     }
   }
 
@@ -634,6 +688,9 @@ function connectWebSocket() {
         }).catch(() => {});
       } else if (msg.type === "hud_status" && msg.payload) {
         applyHudStatus(msg.payload);
+      } else if (msg.type === "snapshot_saved" && msg.payload) {
+        const fname = msg.payload.filename || "lexilens-snapshot.zip";
+        showToast(`Saved redacted Bug Snapshot to logs/${fname}`, 4000);
       }
     } catch (_) {}
   };
@@ -2370,6 +2427,18 @@ function bindEvents() {
     });
   }
 
+  let hudAutoSaveTimer = null;
+  let autoSavedPillTimer = null;
+
+  function flashAutoSavedPill(label = "Saved") {
+    const pill = $("autoSavedPill");
+    if (!pill) return;
+    pill.textContent = label;
+    pill.classList.remove("hidden");
+    clearTimeout(autoSavedPillTimer);
+    autoSavedPillTimer = setTimeout(() => pill.classList.add("hidden"), 1800);
+  }
+
   function setHudSettingsDirty(dirty) {
     state.hudSettingsDirty = Boolean(dirty);
     if ($("saveHudSettingsBtn")) {
@@ -2377,6 +2446,63 @@ function bindEvents() {
         ? "Save Settings *"
         : "Save Settings";
     }
+  }
+
+  async function saveHudSettings(showFeedbackToast = false) {
+    try {
+      const speedVal = Number(($("hudSpeedSelect") && $("hudSpeedSelect").value) || 0.8);
+      const res = await apiJson("/api/hud/overlay", {
+        method: "POST",
+        body: JSON.stringify({
+          game_preset: $("hudPresetSelect") ? $("hudPresetSelect").value : "generic",
+          scan_mode: $("hudScanModeSelect") ? $("hudScanModeSelect").value : "all",
+          style: $("hudStyleSelect") ? $("hudStyleSelect").value : "dark_box",
+          placement: $("hudPlacementSelect") ? $("hudPlacementSelect").value : "cover",
+          opacity: $("hudOpacityRange") ? Number($("hudOpacityRange").value || 0.9) : 0.9,
+          monitor_index: $("hudMonitorInput") ? Number($("hudMonitorInput").value || 1) : 1,
+          font_scale: $("hudFontScaleRange") ? Number($("hudFontScaleRange").value || 1.0) : 1.0,
+          auto_watch_interval: speedVal,
+          player_name: $("hudPlayerNameInput") ? $("hudPlayerNameInput").value.trim() : "",
+          show_speaker: $("hudShowSpeakerCheck") ? $("hudShowSpeakerCheck").checked : true,
+          show_hud_covers: $("hudShowHudCoversCheck") ? $("hudShowHudCoversCheck").checked : true,
+          overlay_db_only: $("hudDbOnlyCheck") ? $("hudDbOnlyCheck").checked : true,
+          wait_for_dialogue_settle: $("hudWaitDialogueCheck") ? $("hudWaitDialogueCheck").checked : true,
+          redact_uid_in_snapshots: $("hudRedactUidCheck") ? $("hudRedactUidCheck").checked : true,
+          redact_player_in_snapshots: $("hudRedactPlayerCheck") ? $("hudRedactPlayerCheck").checked : true,
+        }),
+      });
+      setHudSettingsDirty(false);
+      applyHudStatus(res, { forceFormSync: false });
+      flashAutoSavedPill("Saved");
+      if (showFeedbackToast) showToast("Overlay & privacy settings saved");
+    } catch (err) {
+      showToast(`Save failed: ${err.message}`);
+    }
+  }
+
+  function scheduleHudAutoSave() {
+    setHudSettingsDirty(true);
+    clearTimeout(hudAutoSaveTimer);
+    hudAutoSaveTimer = setTimeout(() => {
+      saveHudSettings(false);
+    }, 280);
+  }
+
+  if ($("themeToggleBtn")) {
+    $("themeToggleBtn").addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme") || "dark";
+      const next = cur === "dark" ? "light" : "dark";
+      applyTheme(next);
+      showToast(`Switched to ${next === "light" ? "Light" : "Dark"} theme`);
+    });
+  }
+
+  if ($("quickSnapshotBtn")) {
+    $("quickSnapshotBtn").addEventListener("click", () => {
+      if ($("downloadBugSnapshotBtn")) {
+        $("downloadBugSnapshotBtn").click();
+      }
+    });
   }
 
   [
@@ -2393,11 +2519,23 @@ function bindEvents() {
     "hudShowHudCoversCheck",
     "hudDbOnlyCheck",
     "hudWaitDialogueCheck",
+    "hudRedactUidCheck",
+    "hudRedactPlayerCheck",
   ].forEach((id) => {
     const el = $(id);
     if (!el) return;
-    el.addEventListener("input", () => setHudSettingsDirty(true));
-    el.addEventListener("change", () => setHudSettingsDirty(true));
+    el.addEventListener("input", () => {
+      if (id === "hudPlayerNameInput" || id === "hudRedactUidCheck" || id === "hudRedactPlayerCheck") {
+        updatePrivacyRedactionPreview();
+      }
+      scheduleHudAutoSave();
+    });
+    el.addEventListener("change", () => {
+      if (id === "hudPlayerNameInput" || id === "hudRedactUidCheck" || id === "hudRedactPlayerCheck") {
+        updatePrivacyRedactionPreview();
+      }
+      scheduleHudAutoSave();
+    });
   });
 
   ["trProviderSelect", "trModelInput", "trBaseUrlInput", "trApiKeyInput"].forEach((id) => {
@@ -2408,33 +2546,9 @@ function bindEvents() {
   });
 
   if ($("saveHudSettingsBtn")) {
-    $("saveHudSettingsBtn").addEventListener("click", async () => {
-      try {
-        const speedVal = Number(($("hudSpeedSelect") && $("hudSpeedSelect").value) || 0.8);
-        const res = await apiJson("/api/hud/overlay", {
-          method: "POST",
-          body: JSON.stringify({
-            game_preset: $("hudPresetSelect").value,
-            scan_mode: $("hudScanModeSelect").value,
-            style: $("hudStyleSelect").value,
-            placement: $("hudPlacementSelect") ? $("hudPlacementSelect").value : "cover",
-            opacity: $("hudOpacityRange") ? Number($("hudOpacityRange").value || 0.9) : 0.9,
-            monitor_index: Number($("hudMonitorInput").value || 1),
-            font_scale: Number($("hudFontScaleRange").value || 1.0),
-            auto_watch_interval: speedVal,
-            player_name: $("hudPlayerNameInput").value.trim(),
-            show_speaker: $("hudShowSpeakerCheck").checked,
-            show_hud_covers: $("hudShowHudCoversCheck").checked,
-            overlay_db_only: $("hudDbOnlyCheck") ? $("hudDbOnlyCheck").checked : true,
-            wait_for_dialogue_settle: $("hudWaitDialogueCheck") ? $("hudWaitDialogueCheck").checked : true,
-          }),
-        });
-        setHudSettingsDirty(false);
-        applyHudStatus(res, { forceFormSync: true });
-        showToast("Overlay & layout settings saved");
-      } catch (err) {
-        showToast(`Save failed: ${err.message}`);
-      }
+    $("saveHudSettingsBtn").addEventListener("click", () => {
+      clearTimeout(hudAutoSaveTimer);
+      saveHudSettings(true);
     });
   }
 
