@@ -1109,7 +1109,7 @@ class SessionRecorder:
         self,
         *,
         logs_dir: Path = LOGS_DIR,
-        version: str = "1.4.2",
+        version: str = "1.4.3",
         status_snapshot: Optional[Dict[str, Any]] = None,
         player_name: str = "",
         redact_uid: bool = True,
@@ -1125,7 +1125,7 @@ class SessionRecorder:
             self._events.clear()
             self._keyframes.clear()
 
-        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.2"))
+        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.3"))
         ts_str = datetime.now().strftime("%Y%m%d-%H%M%S")
         filename = f"lexilens-session-v{ver}-{ts_str}.zip"
 

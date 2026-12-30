@@ -1,28 +1,30 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
+set "APP_DIR=%~dp0"
+if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
 
 set "CONSOLE_MODE=0"
 if /i "%~1"=="--console" set "CONSOLE_MODE=1"
 
-set "TOOLS_DIR=%~dp0.tools"
+set "TOOLS_DIR=%APP_DIR%\.tools"
 set "PY_DIR=%TOOLS_DIR%\psf-python"
 set "PY_EXE=%PY_DIR%\python.exe"
 set "PYW_EXE=%PY_DIR%\pythonw.exe"
 set "DEPS_STAMP=%TOOLS_DIR%\.deps_ready_v1"
-set "LOGS_DIR=%~dp0logs"
+set "LOGS_DIR=%APP_DIR%\logs"
 set "INSTALL_LOG=%LOGS_DIR%\install.log"
 set "WRAPT_DISABLE_EXTENSIONS=1"
 
 :: Fast daily path: launch windowless pythonw.exe immediately (zero console, skips PowerShell unblock)
 if "%CONSOLE_MODE%"=="0" if exist "%PYW_EXE%" if exist "%DEPS_STAMP%" (
-    start "" /D "%~dp0" "%PYW_EXE%" desktop_app.py
+    start "" /D "%APP_DIR%" "%PYW_EXE%" desktop_app.py
     exit /b 0
 )
 
 :: First-time run or missing deps (non-console): launch Microsoft-signed WPF visual setup card
-if "%CONSOLE_MODE%"=="0" if exist "%~dp0ui\launcher_ui.ps1" (
-    start "" powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0ui\launcher_ui.ps1" -AppRoot "%~dp0"
+if "%CONSOLE_MODE%"=="0" if exist "%APP_DIR%\ui\launcher_ui.ps1" (
+    start "" powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%APP_DIR%\ui\launcher_ui.ps1" -AppRoot "%APP_DIR%"
     exit /b 0
 )
 
@@ -117,7 +119,7 @@ if exist "%PY_DIR%\Lib\site-packages" (
 )
 
 :stamp_and_launch
-echo v1.4.2 > "%DEPS_STAMP%"
+echo v1.4.3 > "%DEPS_STAMP%"
 echo [%DATE% %TIME%] Installation check complete.>> "%INSTALL_LOG%"
 
 echo.

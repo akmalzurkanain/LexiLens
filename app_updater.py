@@ -20,7 +20,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.3"
 GITHUB_REPO = "akmalzurkanain/LexiLens"
 USER_AGENT = f"LexiLens/{APP_VERSION}"
 MAX_UPDATE_ZIP_BYTES = 25 * 1024 * 1024  # 25 MB safety cap
@@ -276,7 +276,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
 
     if args.apply:
         try:
-            res = download_and_apply_update(Path(args.root))
+            root_clean = str(args.root or "").strip().strip('"').strip("'")
+            res = download_and_apply_update(Path(root_clean) if root_clean else Path(__file__).resolve().parent)
             print(
                 f"Updated LexiLens from v{res['previous_version']} to v{res['latest_version']} "
                 f"({res['updated_count']} files updated)."

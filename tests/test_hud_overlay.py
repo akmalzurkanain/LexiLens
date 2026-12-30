@@ -3592,7 +3592,7 @@ def test_v140_m3_studio_ui_assets_theme_privacy_controls_and_legacy_ids_preserve
 ) -> None:
     home = hud_client.get("/").text
     assert 'data-theme="dark"' in home
-    assert "v1.4.2" in home
+    assert "v1.4.3" in home
     for elem_id in (
         'id="themeToggleBtn"',
         'id="quickSnapshotBtn"',
@@ -3808,7 +3808,7 @@ def test_v141_menu_recall_no_unboundlocal_and_topdown_bmp_and_flight_recorder(
     )
     saved = sr.stop_and_save(
         logs_dir=tmp_path,
-        version="1.4.2",
+        version="1.4.3",
         player_name="TestPlayer",
         redact_uid=True,
         redact_player=True,
@@ -3866,7 +3866,7 @@ def test_v142_api_status_cors_and_no_cache_headers(hud_client: TestClient) -> No
         assert resp.status_code == 200
         assert resp.headers.get("access-control-allow-origin") == "*"
         assert "no-store" in (resp.headers.get("cache-control") or "").lower()
-        assert resp.json().get("version") == "1.4.2"
+        assert resp.json().get("version") == "1.4.3"
 
 
 def test_v142_win32_pid_stats_never_raises_on_ctypes_failure(
@@ -3894,15 +3894,50 @@ def test_v142_launcher_bat_parenthesized_crlf_and_splash_fallback() -> None:
     assert b"\r\n" in bat_bytes
     assert b"\n" not in bat_bytes.replace(b"\r\n", b"")
     bat_text = bat_bytes.decode("utf-8")
-    assert "v1.4.2" in bat_text
+    assert "v1.4.3" in bat_text
     assert "LEXILENS_SUPERVISED" not in bat_text
     assert ":launch_loop" not in bat_text
     assert "(\r\n    \"%PY_EXE%\" desktop_app.py --console" in bat_text
     assert "exit /b\r\n)" in bat_text
 
     splash_text = (root / "ui" / "splash.html").read_text(encoding="utf-8")
-    assert '"1.4.2"' in splash_text
+    assert '"1.4.3"' in splash_text
     assert 'mode: "no-cors"' in splash_text
     assert "redirectToApp" in splash_text
 
 
+
+
+def test_v143_no_trailing_backslash_quote_in_bat_and_updater_sanitizes_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app_updater
+
+    root = Path(__file__).resolve().parent.parent
+    for name in ("Update-LexiLens.bat", "Start-LexiLens.bat"):
+        raw = (root / name).read_bytes()
+        assert b"\r\n" in raw
+        assert b"\n" not in raw.replace(b"\r\n", b""), f"LF found in {name}"
+        txt = raw.decode("utf-8")
+        assert "--root \"%~dp0\"" not in txt
+        assert "-AppRoot \"%~dp0\"" not in txt
+        assert "/D \"%~dp0\"" not in txt
+        assert "set \"APP_DIR=%~dp0\"" in txt
+        assert "if \"%APP_DIR:~-1%\"==\"\\\" set \"APP_DIR=%APP_DIR:~0,-1%\"" in txt
+
+    captured = {}
+
+    def _fake_apply(app_root: Path):
+        captured["root"] = app_root
+        return {
+            "previous_version": "1.4.1",
+            "latest_version": "1.4.3",
+            "updated_count": 3,
+            "preserved": ["data/"],
+        }
+
+    monkeypatch.setattr(app_updater, "download_and_apply_update", _fake_apply)
+    rc = app_updater._main(["--apply", "--root", str(tmp_path) + "\""])
+    assert rc == 0
+    assert captured["root"] == tmp_path
