@@ -169,23 +169,21 @@ class SimpleRGBImage:
         img_size = stride * h
         file_size = 54 + img_size
         header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54)
-        dib = struct.pack("<IIIHHIIIIII", 40, w, h, 1, 24, 0, img_size, 2835, 2835, 0, 0)
-        pad = b"\x00" * pad_len
+        # Negative height = top-down BMP so we avoid a 1080-row Python flip loop per OCR frame
+        dib = struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 24, 0, img_size, 2835, 2835, 0, 0)
         out = bytearray(file_size)
         out[0:14] = header
         out[14:54] = dib
-        dst = 54
         if pad_len:
-            for y in range(h - 1, -1, -1):
+            pad = b"\x00" * pad_len
+            dst = 54
+            for y in range(h):
                 src = y * row_bytes
                 out[dst : dst + row_bytes] = bgr[src : src + row_bytes]
                 out[dst + row_bytes : dst + stride] = pad
                 dst += stride
         else:
-            for y in range(h - 1, -1, -1):
-                src = y * row_bytes
-                out[dst : dst + row_bytes] = bgr[src : src + row_bytes]
-                dst += row_bytes
+            out[54:] = bgr
         return bytes(out)
 
     def save(self, fp: Any, format: str = "PNG", **_kwargs: Any) -> None:
@@ -883,6 +881,11 @@ try {
         $imgPath = $imgPath.Trim()
         if ($imgPath -eq '' ) { continue }
         if ($imgPath -eq '__QUIT__') { break }
+        $fastMode = $false
+        if ($imgPath.StartsWith('FAST|')) {
+            $fastMode = $true
+            $imgPath = $imgPath.Substring(5)
+        }
         $tmpRetry = $null
         $srcStream = $null
         $srcBmp = $null
@@ -901,60 +904,77 @@ try {
                     $srcStream = New-Object System.IO.MemoryStream(,$rawBytes)
                     $srcBmp = New-Object System.Drawing.Bitmap($srcStream)
 
-                    # Pass 2: 1.5x upscaled bottom/center band (y: 62%..98%, x: 6%..94%) with contrast boost for white-on-light tutorials
-                    $cropX = [int][Math]::Floor($w * 0.06)
-                    $cropY = [int][Math]::Floor($h * 0.62)
-                    $cropW = [int][Math]::Max(1, [Math]::Floor($w * 0.88))
-                    $cropH = [int][Math]::Max(1, [Math]::Floor($h * 0.36))
-                    if (($cropX + $cropW) -gt $w) { $cropW = $w - $cropX }
-                    if (($cropY + $cropH) -gt $h) { $cropH = $h - $cropY }
-                    $bandScale = 1.5
-                    Save-UpscaledBmp $srcBmp $cropX $cropY $cropW $cropH $bandScale $tmpRetry $true
-                    $rec2 = Invoke-WinRtRecognize $tmpRetry
-                    if ($rec2.lines.Count -eq 0 -and $outLines.Count -eq 0) {
-                        Save-UpscaledBmp $srcBmp $cropX $cropY $cropW $cropH $bandScale $tmpRetry $false
-                        $rec2 = Invoke-WinRtRecognize $tmpRetry
-                    }
-                    if ($rec2.lines.Count -gt 0) {
-                        $mapped = @()
-                        $charTotal2 = 0
-                        foreach ($rl in $rec2.lines) {
-                            $charTotal2 += ([string]$rl.text).Trim().Length
-                            $mapped += @{
-                                text = $rl.text
-                                x = [int]($cropX + [Math]::Round($rl.x / $bandScale))
-                                y = [int]($cropY + [Math]::Round($rl.y / $bandScale))
-                                w = [int][Math]::Max(1, [Math]::Round($rl.w / $bandScale))
-                                h = [int][Math]::Max(1, [Math]::Round($rl.h / $bandScale))
+                    $doBandRetry = $true
+                    if ($fastMode) {
+                        # Quick 8-sample luma check in bottom/center band to skip upscaled retry on blank/dark frames
+                        $minL = 255; $maxL = 0
+                        foreach ($fx in @(0.22, 0.40, 0.60, 0.78)) {
+                            foreach ($fy in @(0.72, 0.86)) {
+                                $px = $srcBmp.GetPixel([int]($w * $fx), [int]($h * $fy))
+                                $lv = [int](($px.R * 77 + $px.G * 150 + $px.B * 29) / 256)
+                                if ($lv -lt $minL) { $minL = $lv }
+                                if ($lv -gt $maxL) { $maxL = $lv }
                             }
                         }
-                        if ($outLines.Count -eq 0 -or $charTotal2 -gt $charTotal) {
-                            $merged = @($mapped)
-                            foreach ($ol in $outLines) {
-                                if ([int]$ol.y -lt $cropY) {
-                                    $merged += $ol
+                        if ($maxL -lt 90 -or ($maxL - $minL) -lt 45) { $doBandRetry = $false }
+                    }
+
+                    if ($doBandRetry) {
+                        # Pass 2: 1.5x upscaled bottom/center band (y: 62%..98%, x: 6%..94%) with contrast boost for white-on-light tutorials
+                        $cropX = [int][Math]::Floor($w * 0.06)
+                        $cropY = [int][Math]::Floor($h * 0.62)
+                        $cropW = [int][Math]::Max(1, [Math]::Floor($w * 0.88))
+                        $cropH = [int][Math]::Max(1, [Math]::Floor($h * 0.36))
+                        if (($cropX + $cropW) -gt $w) { $cropW = $w - $cropX }
+                        if (($cropY + $cropH) -gt $h) { $cropH = $h - $cropY }
+                        $bandScale = 1.5
+                        Save-UpscaledBmp $srcBmp $cropX $cropY $cropW $cropH $bandScale $tmpRetry $true
+                        $rec2 = Invoke-WinRtRecognize $tmpRetry
+                        if (-not $fastMode -and $rec2.lines.Count -eq 0 -and $outLines.Count -eq 0) {
+                            Save-UpscaledBmp $srcBmp $cropX $cropY $cropW $cropH $bandScale $tmpRetry $false
+                            $rec2 = Invoke-WinRtRecognize $tmpRetry
+                        }
+                        if ($rec2.lines.Count -gt 0) {
+                            $mapped = @()
+                            $charTotal2 = 0
+                            foreach ($rl in $rec2.lines) {
+                                $charTotal2 += ([string]$rl.text).Trim().Length
+                                $mapped += @{
+                                    text = $rl.text
+                                    x = [int]($cropX + [Math]::Round($rl.x / $bandScale))
+                                    y = [int]($cropY + [Math]::Round($rl.y / $bandScale))
+                                    w = [int][Math]::Max(1, [Math]::Round($rl.w / $bandScale))
+                                    h = [int][Math]::Max(1, [Math]::Round($rl.h / $bandScale))
                                 }
                             }
-                            $outLines = @($merged)
-                        }
-                    } elseif ($outLines.Count -eq 0 -and $w -le 2560) {
-                        # Pass 3: 1.5x upscaled full frame (max width 2880px)
-                        $fullScale = [Math]::Min(1.5, 2880.0 / [double]$w)
-                        if ($fullScale -gt 1.05) {
-                            Save-UpscaledBmp $srcBmp 0 0 $w $h $fullScale $tmpRetry $false
-                            $rec3 = Invoke-WinRtRecognize $tmpRetry
-                            if ($rec3.lines.Count -gt 0) {
-                                $mapped3 = @()
-                                foreach ($rl in $rec3.lines) {
-                                    $mapped3 += @{
-                                        text = $rl.text
-                                        x = [int][Math]::Round($rl.x / $fullScale)
-                                        y = [int][Math]::Round($rl.y / $fullScale)
-                                        w = [int][Math]::Max(1, [Math]::Round($rl.w / $fullScale))
-                                        h = [int][Math]::Max(1, [Math]::Round($rl.h / $fullScale))
+                            if ($outLines.Count -eq 0 -or $charTotal2 -gt $charTotal) {
+                                $merged = @($mapped)
+                                foreach ($ol in $outLines) {
+                                    if ([int]$ol.y -lt $cropY) {
+                                        $merged += $ol
                                     }
                                 }
-                                $outLines = @($mapped3)
+                                $outLines = @($merged)
+                            }
+                        } elseif (-not $fastMode -and $outLines.Count -eq 0 -and $w -le 2560) {
+                            # Pass 3 (manual captures only): 1.5x upscaled full frame (max width 2880px)
+                            $fullScale = [Math]::Min(1.5, 2880.0 / [double]$w)
+                            if ($fullScale -gt 1.05) {
+                                Save-UpscaledBmp $srcBmp 0 0 $w $h $fullScale $tmpRetry $false
+                                $rec3 = Invoke-WinRtRecognize $tmpRetry
+                                if ($rec3.lines.Count -gt 0) {
+                                    $mapped3 = @()
+                                    foreach ($rl in $rec3.lines) {
+                                        $mapped3 += @{
+                                            text = $rl.text
+                                            x = [int][Math]::Round($rl.x / $fullScale)
+                                            y = [int][Math]::Round($rl.y / $fullScale)
+                                            w = [int][Math]::Max(1, [Math]::Round($rl.w / $fullScale))
+                                            h = [int][Math]::Max(1, [Math]::Round($rl.h / $fullScale))
+                                        }
+                                    }
+                                    $outLines = @($mapped3)
+                                }
                             }
                         }
                     }
@@ -1031,7 +1051,9 @@ class _WindowsWinRTWorker:
         self._close_locked()
         if sys.platform != "win32":
             return False, "not windows"
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | (
+            getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+        )
         try:
             proc = subprocess.Popen(
                 [
@@ -1116,11 +1138,18 @@ class _WindowsWinRTWorker:
             self._close_locked()
             self._sweep_stale_temps()
 
+    def get_worker_pid(self) -> Optional[int]:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return int(self._proc.pid)
+            return None
+
     def recognize(
         self,
         image_bytes: bytes,
         suffix: str = ".bmp",
         timeout: float = 15.0,
+        allow_deep_retry: bool = True,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         if sys.platform != "win32" or not image_bytes:
             return None, "unavailable"
@@ -1132,7 +1161,7 @@ class _WindowsWinRTWorker:
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
                 tf.write(image_bytes)
                 tmp_path = Path(tf.name)
-            path_str = str(tmp_path)
+            path_str = str(tmp_path) if allow_deep_retry else f"FAST|{tmp_path}"
 
             with self._lock:
                 last_err: Optional[str] = None
@@ -1168,6 +1197,11 @@ class _WindowsWinRTWorker:
 
 
 _WINRT_WORKER = _WindowsWinRTWorker()
+
+
+def get_winrt_worker_pid() -> Optional[int]:
+    """Return the PID of the persistent WinRT PowerShell OCR worker, if running."""
+    return _WINRT_WORKER.get_worker_pid()
 
 
 class JapaneseMangaOCREngine(BaseOCREngine):
@@ -1341,12 +1375,17 @@ class JapaneseMangaOCREngine(BaseOCREngine):
         image_bytes: bytes,
         include_ascii: bool = False,
         suffix: str = ".png",
+        allow_deep_retry: bool = True,
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """Run built-in Microsoft-signed Windows.Media.Ocr via persistent PowerShell worker (zero unsigned binaries)."""
         if sys.platform != "win32" or not image_bytes:
             return [], None
 
-        parsed, worker_err = _WINRT_WORKER.recognize(image_bytes, suffix=suffix)
+        parsed, worker_err = _WINRT_WORKER.recognize(
+            image_bytes,
+            suffix=suffix,
+            allow_deep_retry=allow_deep_retry,
+        )
 
         if parsed is None:
             _LOG.warning(
@@ -1514,6 +1553,7 @@ try {
         self,
         image: Any,
         include_ascii: bool = False,
+        allow_deep_retry: bool = True,
     ) -> Dict[str, Any]:
         """Detect all Japanese text boxes across a full screen or image."""
         start = time.perf_counter()
@@ -1642,6 +1682,7 @@ try {
                 img_bytes,
                 include_ascii=include_ascii,
                 suffix=img_suffix,
+                allow_deep_retry=allow_deep_retry,
             )
             engine_used = "windows-ocr"
 

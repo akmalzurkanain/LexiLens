@@ -823,10 +823,10 @@ def test_simple_rgb_image_bmp_bytes_valid_header() -> None:
     file_size, _r1, _r2, data_offset = struct.unpack("<IHHI", bmp[2:14])
     assert data_offset == 54
     assert file_size == len(bmp) == 54 + 16 * 3
-    dib_size, bw, bh, planes, bpp, compression = struct.unpack("<IIIHHI", bmp[14:34])
-    assert (dib_size, bw, bh, planes, bpp, compression) == (40, 5, 3, 1, 24, 0)
-    # Bottom-up BMP stores image bottom row (y=h-1=2, x=0) first: RGB (10, 110, 200) -> BGR (200, 110, 10)
-    assert bmp[54:57] == bytes([200, 110, 10])
+    dib_size, bw, bh, planes, bpp, compression = struct.unpack("<IiiHHI", bmp[14:34])
+    assert (dib_size, bw, bh, planes, bpp, compression) == (40, 5, -3, 1, 24, 0)
+    # Top-down BMP stores image top row (y=0, x=0) first: RGB (10, 50, 200) -> BGR (200, 50, 10)
+    assert bmp[54:57] == bytes([200, 50, 10])
     # Last byte of padded first row is 0x00
     assert bmp[54 + 15] == 0
 
@@ -2848,9 +2848,9 @@ def test_scene_layout_learner_learns_dialogue_band_and_snaps_hud_anchors(tmp_pat
     learner.save()
 
     jittered = OverlayCover(
-        x=118, y=214, w=120, h=28, text="Quest",
+        x=108, y=206, w=120, h=28, text="Quest",
         source_jp="クエスト", kind="hud", align="left",
-        norm_x=118 / 1920, norm_y=214 / 1080, norm_w=120 / 1920, norm_h=28 / 1080,
+        norm_x=108 / 1920, norm_y=206 / 1080, norm_w=120 / 1920, norm_h=28 / 1080,
     )
     reloaded = SceneLayoutLearner(storage_path=store)
     snapped = reloaded.stabilize_covers("mygame.exe", [jittered], 1920, 1080)[0]
@@ -3592,10 +3592,18 @@ def test_v140_m3_studio_ui_assets_theme_privacy_controls_and_legacy_ids_preserve
 ) -> None:
     home = hud_client.get("/").text
     assert 'data-theme="dark"' in home
-    assert "v1.4.0" in home
+    assert "v1.4.1" in home
     for elem_id in (
         'id="themeToggleBtn"',
         'id="quickSnapshotBtn"',
+        'id="recordSessionBtn"',
+        'id="resourceMeterPill"',
+        'id="quitAppBtn"',
+        'id="perfModeSelect"',
+        'id="autoQuitWindowCheck"',
+        'id="createShortcutBtn"',
+        'id="logTabLive"',
+        'id="liveConsoleOutput"',
         'id="autoSavedPill"',
         'id="hudRedactUidCheck"',
         'id="hudRedactPlayerCheck"',
@@ -3613,3 +3621,237 @@ def test_v140_m3_studio_ui_assets_theme_privacy_controls_and_legacy_ids_preserve
     assert "updatePrivacyRedactionPreview" in js
     assert "scheduleHudAutoSave" in js
     assert "snapshot_saved" in js
+    assert "logs:subscribe" in js
+
+
+def test_v141_icon_noise_quest_3line_merge_and_centered_narration_merge() -> None:
+    from game_profiles import filter_and_group_regions, is_hud_noise
+
+    # Bug #3: "第。" over bottom-right RB icon rejected; giant 2-char monster box rejected
+    assert is_hud_noise("第。", {"x": 0.91, "y": 0.82, "w": 0.05, "h": 0.034}, preset_id="azur-promilia") is True
+    assert is_hud_noise("彦不", {"x": 0.23, "y": 0.40, "w": 0.12, "h": 0.098}, preset_id="azur-promilia") is True
+
+    # Bug #4: 3-line left-column wrapped quest warning merges into one line
+    quest_regs = [
+        {"id": 0, "text": "・このキャラクタ-はメインスト-", "box": [81, 367, 307, 18], "norm_box": {"x": 0.042, "y": 0.340, "w": 0.160, "h": 0.017}},
+        {"id": 1, "text": "ーリのクエスト進行中です。クエ", "box": [90, 390, 298, 18], "norm_box": {"x": 0.047, "y": 0.361, "w": 0.155, "h": 0.017}},
+        {"id": 2, "text": "ストを完了してください。", "box": [99, 413, 220, 18], "norm_box": {"x": 0.052, "y": 0.382, "w": 0.115, "h": 0.017}},
+    ]
+    grouped_q = filter_and_group_regions(quest_regs, preset_id="azur-promilia", scan_mode="all")
+    assert len(grouped_q) == 1
+    assert "ストを完了してください" in grouped_q[0]["text"]
+
+    # Bug #5A: 2-line centered black-screen narration merges even when Line 1 ends with "。"
+    nar_regs = [
+        {"id": 0, "text": "シンフォーリアが獣人の狩人たちに見守られながら、弓を引き絞る。", "box": [614, 514, 681, 22], "norm_box": {"x": 0.320, "y": 0.476, "w": 0.355, "h": 0.020}},
+        {"id": 1, "text": "矢がヒュンと飛んで、的の中心に命中した。", "box": [736, 544, 435, 22], "norm_box": {"x": 0.383, "y": 0.504, "w": 0.227, "h": 0.020}},
+    ]
+    grouped_n = filter_and_group_regions(nar_regs, preset_id="azur-promilia", scan_mode="all")
+    assert len(grouped_n) == 1
+    assert grouped_n[0]["kind"] == "dialogue"
+    assert "矢がヒュンと飛んで" in grouped_n[0]["text"]
+
+
+def test_v141_right_icon_trim_and_quest_bullet_digit_guard(tmp_path: Path) -> None:
+    from overlay_hud import build_overlay_covers
+    from translation_db import TranslationDBManager
+
+    # Bug #6A: right-aligned edge prompt ending with trailing dot trims right edge to keep (A)/(X) clear
+    covers = build_overlay_covers(
+        blocks=[
+            {
+                "kind": "hud",
+                "align": "right",
+                "sentence": "高度アップ・",
+                "display_translation": "Ascend",
+                "box": [1743, 527, 124, 25],
+                "norm_box": {"x": 0.9078, "y": 0.488, "w": 0.0646, "h": 0.0231},
+            }
+        ],
+        capture_region={"left": 0, "top": 0, "width": 1920, "height": 1080},
+        monitor={"left": 0, "top": 0, "width": 1920, "height": 1080},
+    )
+    assert len(covers) == 1
+    assert covers[0].x + covers[0].w < 1850
+
+    # Bug #6B: "9.シャルル村へ移動" / "ー9シャルル村へ移動" prefers plain quest match over {n}s countdown
+    db_file = tmp_path / "quest_digit.sqlite"
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (
+                source TEXT PRIMARY KEY,
+                translation TEXT NOT NULL,
+                type TEXT,
+                notes TEXT
+            );
+            """
+        )
+        conn.execute("INSERT INTO meta VALUES ('game', 'azur-promilia')")
+        conn.executemany(
+            "INSERT INTO lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("シャルル村へ移動", "シャルル村へ移動", None, "hud", 0, "Head to Charlulu Village", "human", "batch"),
+                ("{n}シャルル村へ移動", "{n}シャルル村へ移動", None, "hud", 1, "Moving to Charlulu Village in {n}s", "human", "batch"),
+            ],
+        )
+        conn.commit()
+    mgr = TranslationDBManager(data_dir=tmp_path / "dbs", config_path=tmp_path / "cfg.json")
+    mgr.load_active_db(db_file)
+    for ocr_txt in ("9.シャルル村へ移動", "ー9シャルル村へ移動"):
+        hit = mgr.lookup(ocr_txt)
+        assert hit is not None
+        assert hit["translation"] == "Head to Charlulu Village"
+
+
+def test_v141_sticky_hud_ttl_column_dedupe_and_scene_learner_v3(tmp_path: Path) -> None:
+    import json as _json
+    from ocr_engine import SimpleRGBImage
+    from overlay_hud import OverlayCover
+    from overlay_stability import SceneLayoutLearner, StickyCoverTracker
+
+    img = SimpleRGBImage(size=(64, 36), rgb_bytes=b"\x30\x30\x30" * (64 * 36))
+    tracker = StickyCoverTracker(hud_max_age_sec=6.0, max_age_sec=15.0)
+    old_cov = OverlayCover(x=1662, y=436, w=155, h=23, text="Quick Wheel", kind="hud", align="right", source_jp="クイックホイール", norm_x=0.8656, norm_y=0.4037, norm_w=0.0807, norm_h=0.0213)
+    new_cov = OverlayCover(x=1677, y=575, w=155, h=23, text="Quick Wheel", kind="hud", align="right", source_jp="クイックホイール", norm_x=0.8734, norm_y=0.5324, norm_w=0.0807, norm_h=0.0213)
+    merged, _ = tracker.merge_with_new(img, [old_cov], ["db"], now=10.0)
+    assert len(merged) == 1
+    # Vertically shifted duplicate in the same column collapses to fresher slot
+    merged2, _ = tracker.merge_with_new(img, [new_cov], ["db"], now=11.0)
+    assert len(merged2) == 1
+    assert merged2[0].y == 575
+    # HUD cover expires after 6s
+    alive_after_7s = tracker.filter_alive(img, now=18.0)
+    assert len(alive_after_7s) == 0
+
+    # SceneLayoutLearner rejects v2 file and uses tight max_dist=0.012
+    sc_path = tmp_path / "scene.json"
+    sc_path.write_text(_json.dumps({"version": 2, "games": {"azur-promilia": {"hud_anchors": {"test@1:1": {"x": 0.1, "y": 0.1, "w": 0.1, "h": 0.02, "hits": 9}}}}}), encoding="utf-8")
+    learner = SceneLayoutLearner(storage_path=sc_path)
+    assert learner.get_summary("azur-promilia")["anchor_count"] == 0
+
+
+def test_v141_menu_recall_no_unboundlocal_and_topdown_bmp_and_flight_recorder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io as _io
+    import struct as _struct
+    import zipfile as _zipfile
+    import main as app_main
+    from ocr_engine import SimpleRGBImage
+    from overlay_hud import OverlayCover
+    from logger_utils import LiveLogBufferHandler, ProcessResourceMonitor, SessionRecorder
+    import logging as _logging
+
+    # Top-down BMP header check (negative biHeight)
+    rgb = SimpleRGBImage(size=(16, 10), rgb_bytes=b"\x10\x20\x30" * 160)
+    bmp = rgb.to_bmp_bytes()
+    assert bmp[:2] == b"BM"
+    bi_h = _struct.unpack_from("<i", bmp, 22)[0]
+    assert bi_h == -10
+
+    # Menu Recall fast path (Bug #1): must NOT raise UnboundLocalError and must populate overlay_rect
+    monkeypatch.setattr(
+        app_main.runtime.menu_recall,
+        "recall",
+        lambda _img: {
+            "covers": [OverlayCover(x=100, y=200, w=120, h=23, text="Quick Wheel", kind="hud", align="left", source_jp="クイックホイール", norm_x=0.05, norm_y=0.18, norm_w=0.06, norm_h=0.02)],
+            "blocks": [{"sentence": "クイックホイール", "display_translation": "Quick Wheel", "translation_source": "db"}],
+            "primary_block_index": 0,
+            "primary_analysis": {"sentence": "クイックホイール", "display_translation": "Quick Wheel"},
+            "diff_ratio": 0.0,
+        },
+    )
+    res = app_main.runtime.process_image_pipeline(image=rgb, source="auto_watch")
+    assert res["ocr"]["engine"] == "menu-recall"
+    dbg = app_main.runtime.get_last_debug_frame()
+    assert dbg is not None and isinstance(dbg.get("overlay_rect"), dict)
+
+    # LiveLogBufferHandler ring buffer
+    buf_h = LiveLogBufferHandler(maxlen=50)
+    rec = _logging.LogRecord("lexilens.test", _logging.WARNING, __file__, 1, "hello warn", (), None)
+    buf_h.emit(rec)
+    entries = buf_h.get_entries(10)
+    assert entries[-1]["level"] == "WARN"
+    assert entries[-1]["message"] == "hello warn"
+
+    # ProcessResourceMonitor sanity
+    rm = ProcessResourceMonitor(min_interval_sec=0.0)
+    sample = rm.sample(force=True)
+    assert sample["cpu_percent"] >= 0.0
+    assert sample["ram_mb"] >= 0.0
+
+    # SessionRecorder start -> record -> stop redacted zip
+    sr = SessionRecorder(max_keyframes=5, max_duration_sec=60.0, min_keyframe_interval_sec=0.0)
+    sr.start()
+    assert sr.is_recording() is True
+    sr.record_event(
+        image=rgb,
+        source="auto_watch",
+        raw_regions=[{"text": "Hello TestPlayer UID:1234567890", "box": [1, 1, 10, 5]}],
+        overlay_covers=[{"x": 1, "y": 1, "w": 10, "h": 5, "kind": "hud", "text": "TestPlayer"}],
+        overlay_rect={"left": 0, "top": 0, "width": 16, "height": 10},
+        ocr_ms=12.5,
+        resource_stats=sample,
+    )
+    saved = sr.stop_and_save(
+        logs_dir=tmp_path,
+        version="1.4.1",
+        player_name="TestPlayer",
+        redact_uid=True,
+        redact_player=True,
+    )
+    assert Path(saved["path"]).exists()
+    assert saved["keyframes"] == 1
+    assert saved["events"] == 1
+    with _zipfile.ZipFile(_io.BytesIO(Path(saved["path"]).read_bytes())) as zf:
+        names = set(zf.namelist())
+        assert "timeline.jsonl" in names
+        assert "frames/frame_001.png" in names
+        tl = zf.read("timeline.jsonl").decode("utf-8")
+        assert "TestPlayer" not in tl
+        assert "1234567890" not in tl
+        assert "[PLAYER]" in tl
+
+
+def test_v141_api_parity_and_option1_auto_quit_grace(
+    hud_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import main as app_main
+
+    star_client = TestClient(app_main._create_starlette_app())
+    for client in (hud_client, star_client):
+        assert client.get("/api/resources").status_code == 200
+        live = client.get("/api/logs/live?lines=20")
+        assert live.status_code == 200
+        assert isinstance(live.json()["entries"], list)
+        st = client.post("/api/recording/start")
+        assert st.status_code == 200 and st.json()["recording"] is True
+        sp = client.post("/api/recording/stop")
+        assert sp.status_code == 200 and sp.json()["saved"] is True
+        bad = client.get("/api/recording/download/../../secret.zip")
+        assert bad.status_code in (400, 404)
+
+    # Option 1 auto-quit grace check
+    monkeypatch.setattr(app_main.runtime, "auto_quit_on_window_close", True)
+    monkeypatch.setattr(app_main.runtime, "_restart_requested", False)
+    monkeypatch.setattr(app_main.runtime, "_ever_had_ui_client", True)
+    monkeypatch.setattr(app_main.runtime, "ws_clients", set())
+    monkeypatch.setattr(app_main.runtime, "_last_ui_disconnect_ts", app_main.time.monotonic() - 10.0)
+    assert app_main.runtime.has_active_ui_or_grace(grace_sec=3.5) is False
+    monkeypatch.setattr(app_main.runtime, "_restart_requested", True)
+    assert app_main.runtime.has_active_ui_or_grace(grace_sec=3.5) is True
+

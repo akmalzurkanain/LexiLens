@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LexiLens v1.4.0 — Game &amp; Media Companion</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.4.0" />
+  <title>LexiLens v1.4.1 — Game &amp; Media Companion</title>
+  <link rel="stylesheet" href="/static/styles.css?v=1.4.1" />
 </head>
 <body class="m3-body">
   <div class="m3-app-shell">
@@ -49,8 +49,8 @@
       </div>
 
       <div class="m3-rail-footer">
-        <button id="logsBtn" class="m3-icon-btn" type="button" title="View Installation & Live Monitoring Logs">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
+        <button id="logsBtn" class="m3-icon-btn" type="button" title="Live Console &amp; Diagnostic Logs (Ctrl+`)">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
         </button>
         <button id="checkUpdateBtn" class="m3-icon-btn" type="button" title="Check for LexiLens updates (keeps your DB, vocab, and learned data)">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
@@ -58,6 +58,9 @@
         <button id="themeToggleBtn" class="m3-icon-btn" type="button" title="Switch Dark / Light Theme">
           <svg id="themeIconSun" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
           <svg id="themeIconMoon" class="hidden" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <button id="quitAppBtn" class="m3-icon-btn m3-quit-btn" type="button" title="Quit LexiLens completely (stops overlay &amp; local server)">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
         </button>
       </div>
     </aside>
@@ -69,11 +72,12 @@
         <div class="topbar-left">
           <div class="brand">
             <span class="brand-title" id="pageTitle">Live Overlay</span>
-            <span id="appVersionBadge" class="version-badge" title="Installed LexiLens version">v1.4.0</span>
+            <span id="appVersionBadge" class="version-badge" title="Installed LexiLens version">v1.4.1</span>
             <span id="liveStatusPill" class="status-dot-pill" title="Monitor 1 → Monitor 2 Live Sync">
               <span class="dot"></span>
               <span id="liveStatusText">Live</span>
             </span>
+            <button id="resourceMeterPill" class="resource-meter-pill" type="button" title="LexiLens CPU &amp; RAM usage (Python + OCR worker) — click for Live Console">CPU 0.0% · 0 MB</button>
             <span id="autoSavedPill" class="m3-autosave-pill hidden" aria-live="polite">Saved</span>
           </div>
         </div>
@@ -88,6 +92,12 @@
           <button id="hudOverlayBtn" class="btn btn-toggle btn-sm" type="button" aria-pressed="false" title="Toggle Monitor 1 HUD Overlay (Alt + O)">
             <span class="watch-indicator"></span>
             <span>Overlay: <strong id="hudOverlayLabel">OFF</strong></span>
+          </button>
+
+          <button id="recordSessionBtn" class="btn btn-secondary btn-sm record-btn" type="button" aria-pressed="false" title="Record lightweight redacted debug session (.zip timeline + keyframes) — in-game hotkey Alt + Shift + B">
+            <span class="record-dot" aria-hidden="true"></span>
+            <span id="recordSessionLabel">Record</span>
+            <kbd>Alt+Shift+B</kbd>
           </button>
 
           <button id="quickSnapshotBtn" class="btn btn-secondary btn-sm" type="button" title="Download redacted Bug Snapshot (.zip) — in-game hotkey Alt + B">
@@ -547,6 +557,33 @@
               </div>
             </details>
           </div>
+
+          <!-- Performance & Smart Launcher -->
+          <div class="panel hud-section">
+            <div class="log-section-head">
+              <h4>Performance &amp; Launcher</h4>
+              <span id="settingsResourceBadge" class="muted-tag">CPU 0.0% · 0 MB</span>
+            </div>
+            <div class="hud-grid">
+              <label><span>Performance Mode</span>
+                <select id="perfModeSelect" class="select-input">
+                  <option value="eco">Eco (Lowest CPU · 1.2s poll)</option>
+                  <option value="balanced" selected>Balanced (Default · 0.8s poll)</option>
+                  <option value="fast">Fast (Story / VN · 0.55s poll)</option>
+                </select>
+              </label>
+            </div>
+            <div class="hud-checks" style="margin-top: 8px;">
+              <label class="switch-label" title="Stops the Monitor 1 overlay, hotkeys, and local server automatically ~3.5s after closing the app window (F5 reloads reconnect cleanly)">
+                <input type="checkbox" id="autoQuitWindowCheck" checked />
+                <span>Quit completely when app window closes</span>
+              </label>
+            </div>
+            <div class="hud-row-actions" style="margin-top: 8px;">
+              <button id="createShortcutBtn" type="button" class="btn btn-secondary btn-sm">Create Desktop Shortcut</button>
+              <span id="shortcutStatusText" class="muted">Windowless launch via PSF-signed <code>pythonw.exe</code></span>
+            </div>
+          </div>
         </section>
       </main>
     </div>
@@ -620,11 +657,14 @@
     </div>
   </div>
 
-  <!-- MODAL: Install & Runtime Logs -->
+  <!-- MODAL: Live Console & Diagnostic Logs -->
   <div id="logsModal" class="modal-backdrop hidden">
     <div class="modal-card modal-wide">
       <div class="modal-header">
-        <h3>Install &amp; Runtime Logs</h3>
+        <div class="brand" style="gap:8px;">
+          <h3>Console &amp; Logs</h3>
+          <span id="consoleResourceBadge" class="muted-tag">CPU 0.0% · 0 MB</span>
+        </div>
         <div class="topbar-right">
           <button id="copyQuickReportBtn" class="btn btn-primary btn-sm" type="button" title="Copy compact redacted Markdown report to paste into chat">Copy Quick Report</button>
           <button id="exportLogsZipBtn" class="btn btn-secondary btn-sm" type="button" title="Download compact redacted diagnostics .zip (summary + logs)">Export .zip</button>
@@ -635,14 +675,39 @@
           <button class="icon-close" type="button" data-close="logsModal">×</button>
         </div>
       </div>
-      <div class="log-section">
+
+      <div class="console-tabs" role="tablist">
+        <button id="logTabLive" class="console-tab-btn active" type="button" data-log-panel="live">Live Console</button>
+        <button id="logTabRuntime" class="console-tab-btn" type="button" data-log-panel="runtime">Runtime Log</button>
+        <button id="logTabInstall" class="console-tab-btn" type="button" data-log-panel="install">Install Log</button>
+      </div>
+
+      <div id="logPanelLive">
+        <div class="console-toolbar">
+          <div class="console-filter-chips">
+            <button type="button" class="lvl-chip active" data-log-lvl="ALL">ALL</button>
+            <button type="button" class="lvl-chip" data-log-lvl="INFO">INFO</button>
+            <button type="button" class="lvl-chip" data-log-lvl="WARN">WARN</button>
+            <button type="button" class="lvl-chip" data-log-lvl="ERROR">ERROR</button>
+          </div>
+          <div class="topbar-right" style="gap:6px;">
+            <input id="liveConsoleSearch" type="search" class="text-input" placeholder="Filter logs…" style="width:180px;padding:4px 8px;font-size:12px;" />
+            <button id="liveConsolePauseBtn" class="btn btn-ghost btn-sm" type="button">Pause</button>
+            <button id="liveConsoleClearBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+          </div>
+        </div>
+        <div id="liveConsoleOutput" class="live-console-box"></div>
+        <div class="muted" style="font-size:11.5px;margin-top:6px;">Zero gameplay overhead: real-time log streaming runs only while this window is open (<kbd>Ctrl+`</kbd>).</div>
+      </div>
+
+      <div id="logPanelRuntime" class="log-section hidden">
         <div class="log-section-head">
           <strong>Runtime / Live Monitoring Log</strong>
           <span id="runtimeLogPath" class="log-path"></span>
         </div>
         <pre id="runtimeLogContent" class="log-box"></pre>
       </div>
-      <div class="log-section">
+      <div id="logPanelInstall" class="log-section hidden">
         <div class="log-section-head">
           <strong>Installer / Pip Log</strong>
           <span id="installLogPath" class="log-path"></span>
@@ -661,6 +726,6 @@
 
   <div id="toastContainer" class="toast-container"></div>
   <audio id="ttsAudioPlayer" hidden></audio>
-  <script src="/static/app.js?v=1.4.0"></script>
+  <script src="/static/app.js?v=1.4.1"></script>
 </body>
 </html>

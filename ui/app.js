@@ -572,12 +572,20 @@ function applyHudStatus(hud, opts = {}) {
     if ($("hudWaitDialogueCheck")) $("hudWaitDialogueCheck").checked = hud.wait_for_dialogue_settle !== false;
     if ($("hudRedactUidCheck")) $("hudRedactUidCheck").checked = hud.redact_uid_in_snapshots !== false;
     if ($("hudRedactPlayerCheck")) $("hudRedactPlayerCheck").checked = hud.redact_player_in_snapshots !== false;
+    if ($("perfModeSelect")) $("perfModeSelect").value = hud.performance_mode || "balanced";
+    if ($("autoQuitWindowCheck")) $("autoQuitWindowCheck").checked = hud.auto_quit_on_window_close !== false;
     if ($("pauseOnUnfocusedCheck") && typeof hud.pause_on_unfocused === "boolean") {
       $("pauseOnUnfocusedCheck").checked = hud.pause_on_unfocused;
     }
     if (typeof updatePrivacyRedactionPreview === "function") {
       updatePrivacyRedactionPreview();
     }
+  }
+  if (hud.resources && typeof updateResourceBadges === "function") {
+    updateResourceBadges(hud.resources);
+  }
+  if (hud.recording && typeof applyRecordingStatus === "function") {
+    applyRecordingStatus(hud.recording);
   }
 
   if (hud.window_target) updateLiveSessionStatusPill(hud.window_target);
@@ -669,6 +677,10 @@ function connectWebSocket() {
 
   ws.onopen = () => {
     $("liveStatusText").textContent = "Live";
+    const lm = $("logsModal");
+    if (lm && !lm.classList.contains("hidden")) {
+      try { ws.send("logs:subscribe"); } catch (_) {}
+    }
   };
   ws.onmessage = (event) => {
     try {
@@ -691,6 +703,16 @@ function connectWebSocket() {
       } else if (msg.type === "snapshot_saved" && msg.payload) {
         const fname = msg.payload.filename || "lexilens-snapshot.zip";
         showToast(`Saved redacted Bug Snapshot to logs/${fname}`, 4000);
+      } else if (msg.type === "log_entry" && msg.payload) {
+        if (typeof appendLiveLogEntry === "function") appendLiveLogEntry(msg.payload);
+      } else if (msg.type === "recording_status" && msg.payload) {
+        if (typeof applyRecordingStatus === "function") applyRecordingStatus(msg.payload);
+      } else if (msg.type === "recording_saved" && msg.payload) {
+        if (typeof applyRecordingStatus === "function") {
+          applyRecordingStatus(msg.payload.status || { recording: false });
+        }
+        const rf = msg.payload.filename || "lexilens-session.zip";
+        showToast(`Saved Flight Recorder session logs/${rf} (${msg.payload.keyframes || 0}f)`, 5000);
       }
     } catch (_) {}
   };
@@ -1574,7 +1596,13 @@ function bindEvents() {
 
   // Modals
   document.querySelectorAll("[data-close]").forEach((btn) => {
-    btn.addEventListener("click", () => $(btn.dataset.close).classList.add("hidden"));
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.close;
+      $(targetId).classList.add("hidden");
+      if (targetId === "logsModal" && typeof setLogsSubscription === "function") {
+        setLogsSubscription(false);
+      }
+    });
   });
 
   $("newProfileBtn").addEventListener("click", () => {
@@ -1683,24 +1711,179 @@ function bindEvents() {
     if (btn) submitQuizRating(Number(btn.dataset.quality));
   });
 
-  // Logs modal
+  // Logs & Live Console modal
+  const liveConsoleState = {
+    entries: [],
+    filter: "ALL",
+    search: "",
+    paused: false,
+    activePanel: "live",
+  };
+
+  function setLogsSubscription(subscribed) {
+    try {
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(subscribed ? "logs:subscribe" : "logs:unsubscribe");
+      }
+    } catch (_) {}
+  }
+
+  function renderLiveConsole() {
+    const box = $("liveConsoleOutput");
+    if (!box) return;
+    const q = liveConsoleState.search.trim().toLowerCase();
+    const filtered = liveConsoleState.entries.filter((e) => {
+      if (liveConsoleState.filter !== "ALL" && e.level !== liveConsoleState.filter) return false;
+      if (q && !`${e.ts} ${e.level} ${e.logger} ${e.message}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    box.innerHTML = "";
+    if (!filtered.length) {
+      const empty = document.createElement("div");
+      empty.className = "log-row";
+      empty.style.color = "#8b95a6";
+      empty.textContent = "No log entries match the current filter.";
+      box.appendChild(empty);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    filtered.forEach((e) => {
+      const row = document.createElement("div");
+      row.className = `log-row lvl-${e.level || "INFO"}`;
+      const tsSpan = document.createElement("span");
+      tsSpan.className = "log-ts";
+      tsSpan.textContent = e.ts || "";
+      const lvlSpan = document.createElement("span");
+      lvlSpan.className = "log-lvl";
+      lvlSpan.textContent = `[${e.level || "INFO"}]`;
+      const srcSpan = document.createElement("span");
+      srcSpan.className = "log-src";
+      srcSpan.textContent = `${e.logger || "lexilens"}:`;
+      const msgSpan = document.createElement("span");
+      msgSpan.textContent = e.message || "";
+      row.append(tsSpan, lvlSpan, srcSpan, msgSpan);
+      frag.appendChild(row);
+    });
+    box.appendChild(frag);
+    if (!liveConsoleState.paused) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  window.appendLiveLogEntry = function (entry) {
+    if (!entry) return;
+    liveConsoleState.entries.push(entry);
+    if (liveConsoleState.entries.length > 400) {
+      liveConsoleState.entries = liveConsoleState.entries.slice(-400);
+    }
+    const lm = $("logsModal");
+    if (lm && !lm.classList.contains("hidden") && liveConsoleState.activePanel === "live" && !liveConsoleState.paused) {
+      renderLiveConsole();
+    }
+  };
+  const appendLiveLogEntry = window.appendLiveLogEntry;
+
+  function switchLogPanel(panel) {
+    liveConsoleState.activePanel = panel;
+    document.querySelectorAll("[data-log-panel]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.logPanel === panel);
+    });
+    if ($("logPanelLive")) $("logPanelLive").classList.toggle("hidden", panel !== "live");
+    if ($("logPanelRuntime")) $("logPanelRuntime").classList.toggle("hidden", panel !== "runtime");
+    if ($("logPanelInstall")) $("logPanelInstall").classList.toggle("hidden", panel !== "install");
+    if (panel === "live") renderLiveConsole();
+  }
+
   async function loadLogsModal() {
     try {
-      const data = await apiJson("/api/logs?lines=200");
-      $("runtimeLogPath").textContent = data.runtime_log_path || "logs/runtime.log";
-      $("installLogPath").textContent = data.install_log_path || "logs/install.log";
-      $("runtimeLogContent").textContent = data.runtime_log || "(empty)";
-      $("installLogContent").textContent = data.install_log || "(empty)";
+      const [fileData, liveData] = await Promise.all([
+        apiJson("/api/logs?lines=200"),
+        apiJson("/api/logs/live?lines=250").catch(() => ({ entries: [] })),
+      ]);
+      $("runtimeLogPath").textContent = fileData.runtime_log_path || "logs/runtime.log";
+      $("installLogPath").textContent = fileData.install_log_path || "logs/install.log";
+      $("runtimeLogContent").textContent = fileData.runtime_log || "(empty)";
+      $("installLogContent").textContent = fileData.install_log || "(empty)";
       $("runtimeLogContent").scrollTop = $("runtimeLogContent").scrollHeight;
       $("installLogContent").scrollTop = $("installLogContent").scrollHeight;
+      if (liveData && Array.isArray(liveData.entries)) {
+        liveConsoleState.entries = liveData.entries;
+        renderLiveConsole();
+      }
+      if (liveData && liveData.resources && typeof updateResourceBadges === "function") {
+        updateResourceBadges(liveData.resources);
+      }
     } catch (err) {
       showToast(`Failed to read logs: ${err.message}`);
     }
   }
 
-  $("logsBtn").addEventListener("click", async () => {
+  async function openLogsModal(panel = "live") {
     $("logsModal").classList.remove("hidden");
+    switchLogPanel(panel);
+    setLogsSubscription(true);
     await loadLogsModal();
+  }
+
+  $("logsBtn").addEventListener("click", () => openLogsModal("live"));
+  if ($("resourceMeterPill")) {
+    $("resourceMeterPill").addEventListener("click", () => openLogsModal("live"));
+  }
+
+  document.querySelectorAll("[data-log-panel]").forEach((btn) => {
+    btn.addEventListener("click", () => switchLogPanel(btn.dataset.logPanel));
+  });
+
+  document.querySelectorAll("[data-log-lvl]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      liveConsoleState.filter = btn.dataset.logLvl || "ALL";
+      document.querySelectorAll("[data-log-lvl]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      renderLiveConsole();
+    });
+  });
+
+  if ($("liveConsoleSearch")) {
+    $("liveConsoleSearch").addEventListener("input", (e) => {
+      liveConsoleState.search = e.target.value || "";
+      renderLiveConsole();
+    });
+  }
+
+  if ($("liveConsolePauseBtn")) {
+    $("liveConsolePauseBtn").addEventListener("click", () => {
+      liveConsoleState.paused = !liveConsoleState.paused;
+      $("liveConsolePauseBtn").textContent = liveConsoleState.paused ? "Resume" : "Pause";
+      if (!liveConsoleState.paused) renderLiveConsole();
+    });
+  }
+
+  if ($("liveConsoleClearBtn")) {
+    $("liveConsoleClearBtn").addEventListener("click", async () => {
+      liveConsoleState.entries = [];
+      renderLiveConsole();
+      await apiJson("/api/logs/live/clear", { method: "POST" }).catch(() => {});
+    });
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.key === "`") {
+      e.preventDefault();
+      const lm = $("logsModal");
+      if (lm.classList.contains("hidden")) {
+        openLogsModal("live");
+      } else {
+        lm.classList.add("hidden");
+        setLogsSubscription(false);
+      }
+    } else if (e.key === "Escape") {
+      const lm = $("logsModal");
+      if (lm && !lm.classList.contains("hidden")) {
+        lm.classList.add("hidden");
+        setLogsSubscription(false);
+      }
+    }
   });
 
   $("refreshLogsBtn").addEventListener("click", loadLogsModal);
@@ -2469,6 +2652,8 @@ function bindEvents() {
           wait_for_dialogue_settle: $("hudWaitDialogueCheck") ? $("hudWaitDialogueCheck").checked : true,
           redact_uid_in_snapshots: $("hudRedactUidCheck") ? $("hudRedactUidCheck").checked : true,
           redact_player_in_snapshots: $("hudRedactPlayerCheck") ? $("hudRedactPlayerCheck").checked : true,
+          performance_mode: $("perfModeSelect") ? $("perfModeSelect").value : "balanced",
+          auto_quit_on_window_close: $("autoQuitWindowCheck") ? $("autoQuitWindowCheck").checked : true,
         }),
       });
       setHudSettingsDirty(false);
@@ -2505,6 +2690,143 @@ function bindEvents() {
     });
   }
 
+  // ----- v1.4.1: Resource Pill, Flight Recorder, Quit & Desktop Shortcut -----
+  let recTimerHandle = null;
+  let recStartedClientMs = 0;
+  let recKeyframes = 0;
+  let recActive = false;
+
+  function formatRecTime(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const mm = String(Math.floor(s / 60)).padStart(2, "0");
+    const ss = String(s % 60).padStart(2, "0");
+    return `${mm}:${ss}`;
+  }
+
+  function updateRecButtonText() {
+    const btn = $("recordSessionBtn");
+    const lbl = $("recordSessionLabel");
+    if (!btn || !lbl) return;
+    btn.classList.toggle("recording", recActive);
+    btn.setAttribute("aria-pressed", String(recActive));
+    if (recActive) {
+      const elapsed = (Date.now() - recStartedClientMs) / 1000;
+      lbl.textContent = `REC ${formatRecTime(elapsed)} · ${recKeyframes}f`;
+    } else {
+      lbl.textContent = "Record";
+    }
+  }
+
+  window.updateResourceBadges = function (res) {
+    if (!res) return;
+    const cpu = Number(res.cpu_percent || 0).toFixed(1);
+    const ram = Math.round(Number(res.ram_mb || 0));
+    const label = `CPU ${cpu}% · ${ram} MB`;
+    if ($("resourceMeterPill")) $("resourceMeterPill").textContent = label;
+    if ($("consoleResourceBadge")) $("consoleResourceBadge").textContent = label;
+    if ($("settingsResourceBadge")) $("settingsResourceBadge").textContent = label;
+  };
+
+  window.applyRecordingStatus = function (rec) {
+    if (!rec) return;
+    const wasActive = recActive;
+    recActive = Boolean(rec.recording);
+    recKeyframes = Number(rec.keyframes_count || 0);
+    if (recActive) {
+      const elapsedSec = Number(rec.elapsed_sec || 0);
+      if (!wasActive) {
+        recStartedClientMs = Date.now() - elapsedSec * 1000;
+      }
+      if (!recTimerHandle) {
+        recTimerHandle = setInterval(updateRecButtonText, 1000);
+      }
+    } else if (recTimerHandle) {
+      clearInterval(recTimerHandle);
+      recTimerHandle = null;
+    }
+    updateRecButtonText();
+  };
+
+  if ($("recordSessionBtn")) {
+    $("recordSessionBtn").addEventListener("click", async () => {
+      const btn = $("recordSessionBtn");
+      btn.disabled = true;
+      try {
+        if (!recActive) {
+          const st = await apiJson("/api/recording/start", { method: "POST" });
+          window.applyRecordingStatus(st);
+          showToast("Recording started — play normally, then click Stop (or Alt+Shift+B)", 3800);
+        } else {
+          const res = await apiJson("/api/recording/stop", { method: "POST" });
+          window.applyRecordingStatus(res.status || { recording: false });
+          if (res.saved && res.download_url) {
+            const link = document.createElement("a");
+            link.href = res.download_url;
+            link.download = res.filename || "lexilens-session.zip";
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            showToast(`Saved & downloading ${res.filename} (${res.keyframes || 0} keyframes, ${res.events || 0} events)`, 5000);
+          } else {
+            showToast(res.detail || "Recording stopped");
+          }
+        }
+      } catch (err) {
+        showToast(`Recording error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if ($("quitAppBtn")) {
+    $("quitAppBtn").addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/app/restart", {
+          method: "POST",
+          body: JSON.stringify({ mode: "close" }),
+        });
+        if (res && res.ok) {
+          showToast("Shutting down LexiLens cleanly…", 2500);
+          setTimeout(() => { try { window.close(); } catch (_) {} }, 350);
+        } else {
+          showToast((res && res.detail) || "Close the LexiLens console window to stop.");
+        }
+      } catch (err) {
+        showToast(`Quit failed: ${err.message}`);
+      }
+    });
+  }
+
+  if ($("createShortcutBtn")) {
+    $("createShortcutBtn").addEventListener("click", async () => {
+      const btn = $("createShortcutBtn");
+      btn.disabled = true;
+      try {
+        const res = await apiJson("/api/app/create-shortcut", {
+          method: "POST",
+          body: JSON.stringify({ location: "desktop" }),
+        });
+        if ($("shortcutStatusText")) {
+          $("shortcutStatusText").textContent = res.message || (res.ok ? "Shortcut created!" : "Unavailable");
+        }
+        showToast(res.message || (res.ok ? "Desktop shortcut created" : "Could not create shortcut"));
+      } catch (err) {
+        showToast(`Shortcut error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // Lightweight CPU/RAM meter poll (paused while tab is hidden)
+  setInterval(() => {
+    if (document.hidden) return;
+    apiJson("/api/resources").then((r) => {
+      if (r && window.updateResourceBadges) window.updateResourceBadges(r);
+    }).catch(() => {});
+  }, 2500);
+
   [
     "hudPresetSelect",
     "hudScanModeSelect",
@@ -2521,6 +2843,8 @@ function bindEvents() {
     "hudWaitDialogueCheck",
     "hudRedactUidCheck",
     "hudRedactPlayerCheck",
+    "perfModeSelect",
+    "autoQuitWindowCheck",
   ].forEach((id) => {
     const el = $(id);
     if (!el) return;

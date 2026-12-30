@@ -335,10 +335,20 @@ def build_overlay_covers(
                 raw_x = max(0, int(round(abs_x - mon_left)))
                 raw_w = max(28, int(round(abs_w + pad_x)))
             elif align == "right":
+                # Trim trailing icon-glyph dot/circle artifacts on edge-right prompts so (A)/(X) icons stay clear
+                src_jp = str(blk.get("sentence") or "").strip()
+                eff_w = abs_w
+                if (
+                    src_jp
+                    and src_jp.endswith(("・", "。", "0", "O", "◎", "○", "●", "."))
+                    and (abs_x - mon_left + abs_w) >= mon_w * 0.952
+                ):
+                    icon_trim = min(int(round(abs_w * 0.25)), max(22, int(round(mon_w * 0.016))))
+                    eff_w = max(24.0, abs_w - icon_trim)
                 # Expand strictly leftward so leading JP glyph is covered while [RB]+[Y] stays clear
                 left_pad = max(14, int(round(abs_h * 0.7)))
                 raw_x = max(0, int(round(abs_x - mon_left - left_pad)))
-                raw_w = max(28, int(round(abs_w + left_pad + pad_x)))
+                raw_w = max(28, int(round(eff_w + left_pad + pad_x)))
             else:
                 raw_x = max(0, int(round(abs_x - mon_left - pad_x)))
                 raw_w = max(28, int(round(abs_w + pad_x * 2)))

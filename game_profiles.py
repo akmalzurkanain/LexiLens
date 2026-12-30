@@ -167,12 +167,20 @@ def is_hud_noise(
                 return True
 
     preset = get_preset(preset_id)
-    if norm_box and preset.get("ignore_zones"):
+    if norm_box:
         cx = float(norm_box.get("x", 0.0)) + float(norm_box.get("w", 0.0)) / 2.0
         cy = float(norm_box.get("y", 0.0)) + float(norm_box.get("h", 0.0)) / 2.0
-        for zone in preset["ignore_zones"]:
-            if _in_rect(cx, cy, zone):
-                return True
+        ny = float(norm_box.get("y", 1.0))
+        nh = float(norm_box.get("h", 0.0))
+        jp_chars = re.findall(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]", clean)
+        if len(jp_chars) == 1 and (len(clean) > 1 or (cx >= 0.72 and cy >= 0.72)):
+            return True
+        if nh > 0.065 and len(jp_chars) <= 3 and ny < 0.70:
+            return True
+        if preset.get("ignore_zones"):
+            for zone in preset["ignore_zones"]:
+                if _in_rect(cx, cy, zone):
+                    return True
     return False
 
 
@@ -655,7 +663,7 @@ def _merge_wrapped_quest_lines(
             len(bare_c) <= 4 or ("\u3040" <= bare_c[0] <= "\u30ff")
         )
 
-        can_merge = (
+        can_merge_short = (
             bool(bare_c)
             and 1 <= len(bare_c) <= 6
             and looks_like_continuation
@@ -666,6 +674,26 @@ def _merge_wrapped_quest_lines(
             and 0.0 <= row_gap <= 0.016
             and x_delta <= 0.045
         )
+        is_quest_warning_cont = (
+            bool(bare_c)
+            and 1 <= len(bare_c) <= 22
+            and not c_txt.startswith(("◆", "◇", "●", "★", "本"))
+            and not re.match(r"^(?:・|[0-9０-９]+[.\s・])", c_txt)
+            and len(p_txt) >= 8
+            and 0.0 <= row_gap <= 0.016
+            and x_delta <= 0.04
+            and (
+                not p_txt.endswith(("。", "！", "？"))
+                or (
+                    any(kw in p_txt for kw in ("メインスト", "クエスト", "進行中"))
+                    and (
+                        c_txt.startswith(("ー", "リ", "スト", "クエ", "、"))
+                        or ("\u3040" <= bare_c[0] <= "\u30ff")
+                    )
+                )
+            )
+        )
+        can_merge = can_merge_short or is_quest_warning_cont
         if can_merge:
             union_box, union_norm = _union_boxes([prev_item, cur_item])
             new_item = dict(prev_item)
@@ -751,7 +779,20 @@ def _merge_wrapped_hud_paragraphs(
         max_h = max(last_line_h, c_h)
         similar_height = min_h > 0.0 and (max_h / min_h) <= 1.55
 
-        can_merge = (
+        is_centered_narration = (
+            0.32 <= p_cx <= 0.68
+            and abs(c_cx - p_cx) <= 0.05
+            and 0.25 <= float(p_nb["y"]) <= 0.72
+            and len(p_txt) >= 8
+            and len(c_txt) >= 8
+            and not _is_ui_action_word(p_txt)
+            and not _is_ui_action_word(c_txt)
+            and not c_txt.startswith(_PARAGRAPH_STOP_PREFIXES)
+            and 0.0 <= row_gap <= 0.024
+            and similar_height
+        )
+
+        can_merge = is_centered_narration or (
             len(p_txt) >= min_p_len
             and not p_txt.endswith(("。", "！", "？", "!", "?"))
             and len(c_txt) >= min_c_len

@@ -86,6 +86,7 @@ class ScreenCaptureManager:
         recapture_hotkey: str = "<alt>+r",
         overlay_hotkey: str = "<alt>+o",
         snapshot_hotkey: str = "<alt>+b",
+        record_hotkey: str = "<alt>+<shift>+b",
     ) -> None:
         self.dpi_mode = enable_windows_dpi_awareness()
         self.region_file = Path(region_file)
@@ -94,17 +95,21 @@ class ScreenCaptureManager:
         self.recapture_hotkey = recapture_hotkey
         self.overlay_hotkey = overlay_hotkey
         self.snapshot_hotkey = snapshot_hotkey
+        self.record_hotkey = record_hotkey
         self._lock = threading.RLock()
 
         self._on_capture_callback: Optional[Callable[[Any, CaptureRegion, str], None]] = None
         self._on_toggle_overlay_callback: Optional[Callable[[], None]] = None
         self._on_snapshot_callback: Optional[Callable[[], None]] = None
+        self._on_record_callback: Optional[Callable[[], None]] = None
         self._capture_region_provider: Optional[Callable[[], Optional[CaptureRegion]]] = None
         self._hotkey_listener: Any = None
         self._hotkey_error: Optional[str] = None
 
         self._auto_watch_enabled = False
         self._auto_watch_interval = 0.8
+        self._performance_mode = "balanced"
+        self._force_recheck_at: float = 0.0
         self._last_change_ratio: float = 1.0
         self._consecutive_zero_regions: int = 0
         self._auto_watch_thread: Optional[threading.Thread] = None
@@ -324,6 +329,30 @@ class ScreenCaptureManager:
     def set_snapshot_callback(self, callback: Optional[Callable[[], None]]) -> None:
         self._on_snapshot_callback = callback
 
+    def set_record_callback(self, callback: Optional[Callable[[], None]]) -> None:
+        self._on_record_callback = callback
+
+    def set_performance_mode(self, mode: str) -> str:
+        norm = str(mode or "balanced").strip().lower()
+        if norm not in ("eco", "balanced", "fast"):
+            norm = "balanced"
+        with self._lock:
+            self._performance_mode = norm
+            if norm == "eco":
+                self._auto_watch_interval = 1.2
+            elif norm == "fast":
+                self._auto_watch_interval = 0.55
+            else:
+                self._auto_watch_interval = 0.8
+        return norm
+
+    def request_settle_recheck(self, delay_sec: float = 1.15) -> None:
+        """Schedule a one-shot Auto-Watch re-OCR even if screen pixels remain static (fixes dialogue settle hang)."""
+        target = time.monotonic() + max(0.25, min(3.0, float(delay_sec)))
+        with self._lock:
+            if self._force_recheck_at <= 0.0 or target < self._force_recheck_at:
+                self._force_recheck_at = target
+
     def report_ocr_region_count(self, count: int) -> None:
         with self._lock:
             if int(count) <= 0:
@@ -338,6 +367,7 @@ class ScreenCaptureManager:
             self._last_luma_grid = None
             self._last_change_ratio = 1.0
             self._consecutive_zero_regions = 0
+            self._force_recheck_at = 0.0
 
     def get_last_change_ratio(self) -> float:
         """Return the luminance-grid change ratio for the most recent Auto-Watch frame."""
@@ -345,7 +375,7 @@ class ScreenCaptureManager:
             return float(self._last_change_ratio)
 
     def start_hotkeys(self) -> bool:
-        """Register global Alt+Q / Alt+R / Alt+O / Alt+B hotkeys if a desktop display session is active."""
+        """Register global Alt+Q / Alt+R / Alt+O / Alt+B / Alt+Shift+B hotkeys if a desktop display session is active."""
         if not self.has_display():
             self._hotkey_error = "Headless environment (no DISPLAY); hotkeys inactive."
             return False
@@ -372,12 +402,17 @@ class ScreenCaptureManager:
                 if self._on_snapshot_callback is not None:
                     threading.Thread(target=self._on_snapshot_callback, daemon=True).start()
 
+            def _trigger_record() -> None:
+                if self._on_record_callback is not None:
+                    threading.Thread(target=self._on_record_callback, daemon=True).start()
+
             listener = keyboard.GlobalHotKeys(
                 {
                     self.snip_hotkey: _trigger_snip,
                     self.recapture_hotkey: _trigger_recapture,
                     self.overlay_hotkey: _trigger_overlay,
                     self.snapshot_hotkey: _trigger_snapshot,
+                    self.record_hotkey: _trigger_record,
                 }
             )
             listener.start()
@@ -433,7 +468,7 @@ class ScreenCaptureManager:
             return self._auto_watch_interval
 
     def _auto_watch_loop(self) -> None:
-        _LOG.info("Auto-Watch started (interval=%.2fs).", self._auto_watch_interval)
+        _LOG.info("Auto-Watch started (interval=%.2fs, mode=%s).", self._auto_watch_interval, self._performance_mode)
         while not self._auto_watch_stop.is_set() and self._auto_watch_enabled:
             iter_start = time.monotonic()
             try:
@@ -450,32 +485,31 @@ class ScreenCaptureManager:
                     _LOG.info("Auto-Watch capturing full Monitor 1 screen (no saved region).")
                     img, region = self.capture_full_monitor(monitor_index=1, source="auto_watch")
                     with self._lock:
-                        self._last_dhash = compute_dhash(img)
                         self._last_luma_grid = compute_luma_grid(img)
                         self._last_change_ratio = 1.0
                         self._last_error = None
                 else:
                     img = self.capture_region(region)
-                    current_hash = compute_dhash(img)
                     current_grid = compute_luma_grid(img)
+                    now_mono = time.monotonic()
                     with self._lock:
                         prev_grid = self._last_luma_grid
-                        prev_hash = self._last_dhash
+                        force_due = self._force_recheck_at > 0.0 and now_mono >= self._force_recheck_at
+                        if force_due:
+                            self._force_recheck_at = 0.0
                     change_ratio = compute_grid_change_ratio(prev_grid, current_grid)
-                    diff = 999 if prev_hash is None else hamming_distance(prev_hash, current_hash)
                     ratio_threshold = 0.008 if region.mode == "fullscreen" else 0.005
-                    if prev_grid is None or change_ratio >= ratio_threshold:
+                    if prev_grid is None or change_ratio >= ratio_threshold or force_due:
                         _LOG.info(
-                            "Auto-Watch detected screen change (grid=%.2f%%, thr=%.2f%%, hamming=%d, mode=%s, %dx%d).",
+                            "Auto-Watch detected %s (grid=%.2f%%, thr=%.2f%%, mode=%s, %dx%d).",
+                            "settle re-check" if (force_due and change_ratio < ratio_threshold) else "screen change",
                             change_ratio * 100.0,
                             ratio_threshold * 100.0,
-                            diff,
                             region.mode,
                             region.width,
                             region.height,
                         )
                         with self._lock:
-                            self._last_dhash = current_hash
                             self._last_luma_grid = current_grid
                             self._last_change_ratio = float(change_ratio)
                             self._last_error = None
@@ -487,11 +521,17 @@ class ScreenCaptureManager:
             elapsed = time.monotonic() - iter_start
             with self._lock:
                 base_interval = self._auto_watch_interval
+                perf_mode = self._performance_mode
+                backoff_cap = 2.0 if perf_mode == "eco" else (1.0 if perf_mode == "fast" else 1.5)
                 if self._consecutive_zero_regions >= 3 and self._last_change_ratio < 0.25:
-                    effective_interval = min(1.8, base_interval * 1.5)
+                    effective_interval = min(backoff_cap, max(base_interval, base_interval * 1.45))
                 else:
                     effective_interval = base_interval
+                recheck_at = self._force_recheck_at
             wait_sec = max(0.12, effective_interval - elapsed)
+            if recheck_at > 0.0:
+                until_recheck = max(0.12, recheck_at - time.monotonic())
+                wait_sec = min(wait_sec, until_recheck)
             self._auto_watch_stop.wait(wait_sec)
         _LOG.info("Auto-Watch stopped.")
 
@@ -505,9 +545,11 @@ class ScreenCaptureManager:
             "hotkey_recapture": "Alt + R",
             "hotkey_overlay": "Alt + O",
             "hotkey_snapshot": "Alt + B",
+            "hotkey_record": "Alt + Shift + B",
             "hotkey_error": self._hotkey_error,
             "auto_watch_enabled": self._auto_watch_enabled,
             "auto_watch_interval": self._auto_watch_interval,
+            "performance_mode": self._performance_mode,
             "last_error": self._last_error,
             "last_region": region.to_dict() if region else None,
             "monitors": self.get_monitors(),

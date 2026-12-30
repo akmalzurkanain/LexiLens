@@ -82,15 +82,116 @@ def _find_chromium_app_binary() -> Optional[str]:
     return None
 
 
+def _show_native_error(title: str, message: str) -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(0, str(message), str(title), 0x10)
+            return
+        except Exception:
+            pass
+    try:
+        print(f"[ERROR] {title}: {message}")
+    except Exception:
+        pass
+
+
+def _is_lexilens_running(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{port}/api/status", timeout=0.6) as resp:
+            if resp.status == 200:
+                import json
+
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                return isinstance(data, dict) and data.get("app") == "LexiLens"
+    except Exception:
+        return False
+    return False
+
+
+def _launch_chromium_window(
+    browser_bin: str,
+    target_url: str,
+    profile_dir: Path,
+) -> None:
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(
+        [
+            browser_bin,
+            f"--app={target_url}",
+            "--window-size=1140,820",
+            f"--user-data-dir={profile_dir}",
+        ]
+    )
+
+
+def _spawn_detached_restart(port: int) -> None:
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--no-browser", "--port", str(port)]
+    kwargs: Dict[str, Any] = {}
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        if flags:
+            kwargs["creationflags"] = flags
+    subprocess.Popen(cmd, **kwargs)
+
+
+def _set_below_normal_priority() -> None:
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00004000)
+        except Exception:
+            pass
+
+
 def main() -> None:
+    # Ensure windowless pythonw.exe never crashes when stdout/stderr are None
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+    is_headless = (
+        Path(sys.executable).name.lower() == "pythonw.exe"
+        or not getattr(sys.stdout, "isatty", lambda: False)()
+    )
+
     parser = argparse.ArgumentParser(description="LexiLens standalone desktop launcher")
     parser.add_argument("--no-browser", action="store_true", help="Do not open a new browser window (used for in-place restart)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Preferred local server port")
+    parser.add_argument("--console", action="store_true", help="Keep console output enabled")
+    parser.add_argument("--no-auto-quit", action="store_true", help="Do not auto-quit when app window closes")
     args = parser.parse_args()
+
+    if args.console:
+        is_headless = False
+
+    _set_below_normal_priority()
 
     base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     if str(base_dir) not in sys.path:
         sys.path.insert(0, str(base_dir))
+
+    app_root = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
+    profile_dir = app_root / "data" / "app_window_profile"
+
+    try:
+        from app_updater import APP_VERSION
+    except Exception:
+        APP_VERSION = "1.4.1"
+
+    # Single-instance check: if LexiLens is already serving on args.port, just open/focus the UI window
+    if not args.no_browser and _is_lexilens_running(args.port):
+        existing_url = f"http://{HOST}:{args.port}/?v={APP_VERSION}"
+        browser_bin = _find_chromium_app_binary()
+        if browser_bin:
+            _launch_chromium_window(browser_bin, existing_url, profile_dir)
+        else:
+            webbrowser.open(existing_url)
+        sys.exit(0)
 
     try:
         from screen_capture import enable_windows_dpi_awareness
@@ -99,17 +200,37 @@ def main() -> None:
     except Exception:
         pass
 
-    import main as lexilens_server
-
     port = _find_available_port(args.port, wait_preferred_sec=3.0 if args.no_browser else 0.0)
     app_url = f"http://{HOST}:{port}"
+    launch_url = f"{app_url}/?v={APP_VERSION}"
 
-    config = uvicorn.Config(
-        lexilens_server.app,
-        host=HOST,
-        port=port,
-        log_level="warning",
-    )
+    # Open instant local splash screen (~0.3s) BEFORE heavy imports / DB load
+    splash_launched = False
+    browser_bin = _find_chromium_app_binary() if not args.no_browser else None
+    splash_file = app_root / "ui" / "splash.html"
+    if not args.no_browser and browser_bin and splash_file.exists():
+        try:
+            splash_url = f"{splash_file.resolve().as_uri()}?port={port}&v={APP_VERSION}"
+            _launch_chromium_window(browser_bin, splash_url, profile_dir)
+            splash_launched = True
+        except Exception:
+            splash_launched = False
+
+    try:
+        import main as lexilens_server
+    except Exception as exc:
+        detail = f"Failed to import LexiLens server:\n{exc}\n\nCheck logs\\runtime.log for details."
+        _show_native_error("LexiLens Startup Error", detail)
+        sys.exit(1)
+
+    config_kwargs: Dict[str, Any] = {
+        "host": HOST,
+        "port": port,
+        "log_level": "warning",
+    }
+    if is_headless:
+        config_kwargs["log_config"] = None
+    config = uvicorn.Config(lexilens_server.app, **config_kwargs)
     server = uvicorn.Server(config)
 
     lifecycle_action: Dict[str, Optional[str]] = {"mode": None}
@@ -148,17 +269,13 @@ def main() -> None:
     server_thread.start()
 
     if not _wait_for_server(app_url, server_thread):
-        print(f"[ERROR] LexiLens server did not start cleanly on {app_url}.")
+        _show_native_error(
+            "LexiLens Startup Error",
+            f"LexiLens server did not start cleanly on {app_url}.\nCheck logs\\runtime.log for details.",
+        )
         sys.exit(1)
 
-    try:
-        from app_updater import APP_VERSION
-    except Exception:
-        APP_VERSION = "1.4.0"
-
-    launch_url = f"{app_url}/?v={APP_VERSION}"
-
-    if not args.no_browser:
+    if not args.no_browser and not splash_launched:
         # 1. Native WebView2 window if pywebview is safely available
         try:
             import webview  # type: ignore
@@ -178,45 +295,29 @@ def main() -> None:
             if lifecycle_action["mode"] == "restart":
                 if os.environ.get("LEXILENS_SUPERVISED") == "1":
                     sys.exit(RESTART_EXIT_CODE)
-                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--no-browser", "--port", str(port)])
+                _spawn_detached_restart(port)
             sys.exit(0)
         except Exception:
             pywebview_win["ref"] = None
 
         # 2. Signed Microsoft Edge / Chrome chromeless --app window (Smart App Control safe)
-        # Note: On Windows 11, msedge.exe delegates to the existing browser broker and exits
-        # immediately, so we MUST keep the server alive in the main loop after launching!
-        browser_bin = _find_chromium_app_binary()
         if browser_bin:
-            profile_dir = (
-                Path(
-                    Path(sys.executable).resolve().parent
-                    if getattr(sys, "frozen", False)
-                    else Path(__file__).resolve().parent
-                )
-                / "data"
-                / "app_window_profile"
-            )
-            profile_dir.mkdir(parents=True, exist_ok=True)
-            subprocess.Popen(
-                [
-                    browser_bin,
-                    f"--app={launch_url}",
-                    "--window-size=1140,820",
-                    f"--user-data-dir={profile_dir}",
-                ]
-            )
+            _launch_chromium_window(browser_bin, launch_url, profile_dir)
         else:
             webbrowser.open(launch_url)
 
-    print("========================================================")
-    print(f"  [READY] LexiLens v{APP_VERSION} Server is running at {app_url}")
-    print("  Keep this console window open (you can minimize it)")
-    print("  while using LexiLens. Press Ctrl+C or close when done.")
-    print("========================================================")
+    if not is_headless:
+        print("========================================================")
+        print(f"  [READY] LexiLens v{APP_VERSION} Server is running at {app_url}")
+        print("  Closing the LexiLens app window stops the server cleanly.")
+        print("  Press Ctrl+C to stop manually.")
+        print("========================================================")
 
     try:
         while server_thread.is_alive():
+            if not args.no_auto_quit and not lexilens_server.runtime.has_active_ui_or_grace(grace_sec=3.5):
+                _on_lifecycle("close")
+                break
             time.sleep(0.5)
     except KeyboardInterrupt:
         server.should_exit = True
@@ -226,7 +327,7 @@ def main() -> None:
     if lifecycle_action["mode"] == "restart":
         if os.environ.get("LEXILENS_SUPERVISED") == "1":
             sys.exit(RESTART_EXIT_CODE)
-        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--no-browser", "--port", str(port)])
+        _spawn_detached_restart(port)
         sys.exit(0)
     if lifecycle_action["mode"] == "close":
         sys.exit(0)

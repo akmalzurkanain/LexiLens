@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Starting LexiLens…</title>
+  <style>
+    :root[data-theme="dark"] {
+      --bg: #111318;
+      --surface: #1b1f28;
+      --border: #2c313f;
+      --fg: #e8ecf4;
+      --muted: #9aa3b2;
+      --primary: #60a5fa;
+      --primary-bg: rgba(96, 165, 250, 0.14);
+      --ok: #4ade80;
+      --err: #f87171;
+    }
+    :root[data-theme="light"] {
+      --bg: #f4f6fb;
+      --surface: #ffffff;
+      --border: #d7deeb;
+      --fg: #18202c;
+      --muted: #5a6678;
+      --primary: #2563eb;
+      --primary-bg: rgba(37, 99, 235, 0.10);
+      --ok: #16a34a;
+      --err: #dc2626;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 32px 28px;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+    }
+    .logo {
+      width: 56px;
+      height: 56px;
+      margin: 0 auto 18px;
+      border-radius: 16px;
+      background: var(--primary-bg);
+      border: 1px solid rgba(96, 165, 250, 0.35);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--primary);
+    }
+    h1 {
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      margin-bottom: 6px;
+    }
+    .subtitle {
+      font-size: 13px;
+      color: var(--muted);
+      min-height: 20px;
+      margin-bottom: 20px;
+    }
+    .track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+      margin-bottom: 16px;
+    }
+    .bar {
+      height: 100%;
+      width: 18%;
+      border-radius: 999px;
+      background: var(--primary);
+      transition: width 260ms ease;
+    }
+    .steps {
+      display: flex;
+      justify-content: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .steps .active { color: var(--primary); font-weight: 600; }
+    .steps .done { color: var(--ok); font-weight: 600; }
+    .err-box {
+      display: none;
+      margin-top: 18px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      background: rgba(248, 113, 113, 0.10);
+      font-size: 12.5px;
+      color: var(--err);
+    }
+    .retry-btn {
+      margin-top: 10px;
+      padding: 7px 18px;
+      border-radius: 999px;
+      border: none;
+      background: var(--primary);
+      color: #fff;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5 8l6 6M4 14l6-6 2-3M2 5h12M7 2h1" />
+        <path d="M22 22l-5-10-5 10M14 18h6" />
+      </svg>
+    </div>
+    <h1>Starting LexiLens…</h1>
+    <div id="statusMsg" class="subtitle">Opening companion window…</div>
+    <div class="track"><div id="bar" class="bar"></div></div>
+    <div class="steps">
+      <span id="s1" class="active">Window</span>
+      <span>→</span>
+      <span id="s2">Dictionary &amp; DB</span>
+      <span>→</span>
+      <span id="s3">Live Overlay</span>
+    </div>
+    <div id="errBox" class="err-box">
+      <div id="errMsg">Server is taking longer than expected. Check <code>logs\runtime.log</code>.</div>
+      <button id="retryBtn" class="retry-btn" type="button">Retry</button>
+    </div>
+  </div>
+  <script>
+    try {
+      const savedTheme = localStorage.getItem("lexilens_theme");
+      if (savedTheme === "light" || savedTheme === "dark") {
+        document.documentElement.setAttribute("data-theme", savedTheme);
+      }
+    } catch (_) {}
+
+    const params = new URLSearchParams(window.location.search);
+    const port = params.get("port") || "8000";
+    const ver = params.get("v") || "1.4.1";
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const bar = document.getElementById("bar");
+    const statusMsg = document.getElementById("statusMsg");
+    const s2 = document.getElementById("s2");
+    const s3 = document.getElementById("s3");
+    const errBox = document.getElementById("errBox");
+
+    let startedAt = Date.now();
+    let timer = null;
+
+    function tick() {
+      const elapsed = (Date.now() - startedAt) / 1000;
+      if (elapsed > 1.0) {
+        statusMsg.textContent = "Loading dictionary & translation DB…";
+        bar.style.width = "64%";
+        s2.className = "active";
+      }
+      if (elapsed > 4.0) {
+        statusMsg.textContent = "Almost ready — finalizing local server…";
+        bar.style.width = "84%";
+      }
+      if (elapsed > 25.0) {
+        clearInterval(timer);
+        errBox.style.display = "block";
+        bar.style.background = "var(--err)";
+        statusMsg.textContent = "Startup timed out";
+        return;
+      }
+      fetch(`${baseUrl}/api/status?t=${Date.now()}`, { cache: "no-store" })
+        .then((res) => {
+          if (!res.ok) throw new Error("not ready");
+          clearInterval(timer);
+          bar.style.width = "100%";
+          bar.style.background = "var(--ok)";
+          s2.className = "done";
+          s3.className = "done";
+          statusMsg.textContent = "Ready!";
+          window.location.replace(`${baseUrl}/?v=${encodeURIComponent(ver)}`);
+        })
+        .catch(() => {});
+    }
+
+    function startPolling() {
+      startedAt = Date.now();
+      errBox.style.display = "none";
+      bar.style.background = "var(--primary)";
+      bar.style.width = "22%";
+      statusMsg.textContent = "Opening companion window…";
+      if (timer) clearInterval(timer);
+      tick();
+      timer = setInterval(tick, 180);
+    }
+
+    document.getElementById("retryBtn").addEventListener("click", startPolling);
+    startPolling();
+  </script>
+</body>
+</html>

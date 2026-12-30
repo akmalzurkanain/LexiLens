@@ -68,12 +68,17 @@ from game_profiles import (
 from glossary_manager import GlossaryManager
 from logger_utils import (
     LOGS_DIR,
+    ProcessResourceMonitor,
+    SessionRecorder,
     build_debug_snapshot_zip,
     build_diagnostics_summary,
     build_diagnostics_zip,
+    clear_live_log_entries,
+    get_live_log_entries,
     get_logger,
     open_logs_folder,
     read_logs,
+    register_live_log_listener,
     save_debug_snapshot_to_logs,
 )
 from nlp_analyzer import (
@@ -87,6 +92,7 @@ from ocr_engine import (
     encode_image_data_url,
     generate_sample_dialogue_image,
     generate_sample_fullscreen_hud_image,
+    get_winrt_worker_pid,
     open_image_bytes,
 )
 from overlay_hud import OverlayHUDManager, build_overlay_covers, resolve_cover_overlaps
@@ -248,6 +254,17 @@ class CompanionRuntime:
         self.wait_for_dialogue_settle: bool = True
         self.redact_uid_in_snapshots: bool = True
         self.redact_player_in_snapshots: bool = True
+        self.auto_quit_on_window_close: bool = True
+        self.performance_mode: str = "balanced"
+        self.resource_monitor = ProcessResourceMonitor(min_interval_sec=1.5)
+        self.session_recorder = SessionRecorder(
+            max_keyframes=30,
+            max_duration_sec=300.0,
+            min_keyframe_interval_sec=2.0,
+        )
+        self._ever_had_ui_client: bool = False
+        self._last_ui_disconnect_ts: float = 0.0
+        self._restart_requested: bool = False
         self._last_zero_region_warned: bool = False
         self._last_broadcast_sig: str = ""
         self.sticky_tracker = StickyCoverTracker()
@@ -281,6 +298,7 @@ class CompanionRuntime:
         self._last_autowatch_signature: str = ""
         self._last_autowatch_sentences: Set[str] = set()
         self.ws_clients: Set[WebSocket] = set()
+        self.log_ws_clients: Set[WebSocket] = set()
         self.event_loop: Optional[asyncio.AbstractEventLoop] = None
         self._lifecycle_callback: Optional[Callable[[str], None]] = None
 
@@ -288,6 +306,8 @@ class CompanionRuntime:
         self.capture_manager.set_capture_region_provider(self._resolve_auto_watch_region)
         self.capture_manager.set_overlay_toggle_callback(self._toggle_overlay_from_hotkey)
         self.capture_manager.set_snapshot_callback(self._trigger_bug_snapshot_hotkey)
+        self.capture_manager.set_record_callback(self._trigger_record_toggle_hotkey)
+        register_live_log_listener(self._on_live_log_entry)
 
     def _active_scene_game_key(self) -> str:
         if self.hud_game_preset and self.hud_game_preset != "generic":
@@ -315,6 +335,10 @@ class CompanionRuntime:
             self.wait_for_dialogue_settle = bool(data.get("wait_for_dialogue_settle", True))
             self.redact_uid_in_snapshots = bool(data.get("redact_uid_in_snapshots", True))
             self.redact_player_in_snapshots = bool(data.get("redact_player_in_snapshots", True))
+            self.auto_quit_on_window_close = bool(data.get("auto_quit_on_window_close", True))
+            pmode = str(data.get("performance_mode") or "balanced").strip().lower()
+            self.performance_mode = pmode if pmode in ("eco", "balanced", "fast") else "balanced"
+            self.capture_manager.set_performance_mode(self.performance_mode)
             if data.get("auto_watch_interval") is not None:
                 self.capture_manager.set_auto_watch_interval(float(data["auto_watch_interval"]))
             self.overlay_hud.configure(
@@ -346,6 +370,8 @@ class CompanionRuntime:
                 "wait_for_dialogue_settle": self.wait_for_dialogue_settle,
                 "redact_uid_in_snapshots": self.redact_uid_in_snapshots,
                 "redact_player_in_snapshots": self.redact_player_in_snapshots,
+                "auto_quit_on_window_close": self.auto_quit_on_window_close,
+                "performance_mode": self.performance_mode,
                 "auto_watch_interval": round(float(self.capture_manager._auto_watch_interval), 2),
                 "overlay_style": ov["style"],
                 "placement": ov["placement"],
@@ -677,6 +703,10 @@ class CompanionRuntime:
                     hit_num = self._recall_hits
                 rec_covers = recalled["covers"]
                 rec_dicts = [c.to_dict() for c in rec_covers]
+                if capture_region is not None and capture_region.mode in ("window", "dialogue_band"):
+                    recall_rect = self.overlay_hud.get_monitor()
+                else:
+                    recall_rect = mon
                 self.overlay_hud.update_covers(rec_covers)
                 _LOG.info(
                     "Menu Recall hit #%d (diff=%.2f%%, %d cover(s)) — skipped OCR.",
@@ -723,13 +753,35 @@ class CompanionRuntime:
                         "regions": [],
                         "blocks": recalled["blocks"],
                         "overlay_covers": rec_dicts,
-                        "overlay_rect": dict(overlay_rect),
+                        "overlay_rect": dict(recall_rect),
                     }
+                if self.session_recorder.is_recording():
+                    auto_stop = self.session_recorder.record_event(
+                        image=image,
+                        source=source,
+                        raw_regions=[],
+                        regions=[],
+                        overlay_covers=rec_dicts,
+                        overlay_rect=recall_rect,
+                        ocr_ms=1.0,
+                        sticky_kept=0,
+                        menu_recall_hit=True,
+                        dialogue_settling=False,
+                        resource_stats=self.get_resource_stats(),
+                    )
+                    if auto_stop:
+                        threading.Thread(target=self._auto_stop_recording, daemon=True).start()
                 self.schedule_broadcast({"type": "capture_update", "payload": payload})
                 return payload
 
         game_key = self._active_scene_game_key()
-        ocr_result = self.ocr_engine.extract_regions(image)
+        try:
+            ocr_result = self.ocr_engine.extract_regions(
+                image,
+                allow_deep_retry=(source != "auto_watch"),
+            )
+        except TypeError:
+            ocr_result = self.ocr_engine.extract_regions(image)
         raw_regions = ocr_result.get("regions") or []
         norm_offset = self._compute_capture_norm_offset(capture_region, mon)
         regions = filter_and_group_regions(
@@ -844,21 +896,95 @@ class CompanionRuntime:
                     )
                     return self.latest_capture
 
-        blocks_result = self.nlp_analyzer.analyze_blocks(
-            regions=regions,
-            profile_name=active_profile,
-            reveal_all=reveal_flag,
+        # CPU optimization: on auto_watch with db_only=True & DB loaded, skip Jamdict/PyKakasi NLP
+        # for non-dialogue HUD scraps that miss the fast in-memory DB lookup.
+        db_loaded_fast = bool(self.translation_db.get_status().get("loaded"))
+        skip_nlp_hud = (
+            source == "auto_watch"
+            and self.overlay_db_only
+            and db_loaded_fast
+            and not self.translation_db.is_live_enabled()
         )
-
-        blocks = blocks_result["blocks"]
-        # Attach game-layout metadata (kind/align/speaker) from grouped regions onto blocks
-        for idx, blk in enumerate(blocks):
-            if idx < len(regions):
-                reg = regions[idx]
-                blk["kind"] = reg.get("kind", "hud")
-                blk["align"] = reg.get("align", "left")
-                if reg.get("speaker"):
-                    blk["speaker"] = reg["speaker"]
+        if skip_nlp_hud and regions:
+            kept_regions: List[Dict[str, Any]] = []
+            stub_blocks: Dict[int, Dict[str, Any]] = {}
+            pre_db_hits: Dict[str, Dict[str, Any]] = {}
+            for r in regions:
+                r_txt = str(r.get("text") or "")
+                r_kind = r.get("kind", "hud")
+                if r_kind == "dialogue":
+                    kept_regions.append(r)
+                    continue
+                if not is_valid_hud_db_query(r_txt):
+                    stub_blocks[len(stub_blocks)] = {
+                        "id": r.get("id", 0),
+                        "sentence": r_txt,
+                        "sentence_hiragana": "",
+                        "sentence_romaji": "",
+                        "sentence_translation": "",
+                        "display_translation": "",
+                        "gloss_translation": "",
+                        "translation_source": "noise",
+                        "tokens": [],
+                        "zone": r.get("zone", "HUD"),
+                        "box": r.get("box"),
+                        "norm_box": r.get("norm_box"),
+                        "kind": r_kind,
+                        "align": r.get("align", "left"),
+                        "speaker": r.get("speaker", ""),
+                    }
+                    continue
+                hit = self.translation_db.lookup(r_txt, player_name=self.player_name)
+                if hit:
+                    pre_db_hits[r_txt] = hit
+                    kept_regions.append(r)
+                else:
+                    stub_blocks[len(stub_blocks)] = {
+                        "id": r.get("id", 0),
+                        "sentence": r_txt,
+                        "sentence_hiragana": "",
+                        "sentence_romaji": "",
+                        "sentence_translation": r_txt,
+                        "display_translation": r_txt,
+                        "gloss_translation": r_txt,
+                        "translation_source": "gloss",
+                        "tokens": [],
+                        "zone": r.get("zone", "HUD"),
+                        "box": r.get("box"),
+                        "norm_box": r.get("norm_box"),
+                        "kind": r_kind,
+                        "align": r.get("align", "left"),
+                        "speaker": r.get("speaker", ""),
+                    }
+            blocks_result = self.nlp_analyzer.analyze_blocks(
+                regions=kept_regions,
+                profile_name=active_profile,
+                reveal_all=reveal_flag,
+            )
+            blocks = list(blocks_result["blocks"])
+            for idx, blk in enumerate(blocks):
+                if idx < len(kept_regions):
+                    reg = kept_regions[idx]
+                    blk["kind"] = reg.get("kind", "hud")
+                    blk["align"] = reg.get("align", "left")
+                    if reg.get("speaker"):
+                        blk["speaker"] = reg["speaker"]
+            blocks.extend(stub_blocks.values())
+        else:
+            blocks_result = self.nlp_analyzer.analyze_blocks(
+                regions=regions,
+                profile_name=active_profile,
+                reveal_all=reveal_flag,
+            )
+            blocks = blocks_result["blocks"]
+            # Attach game-layout metadata (kind/align/speaker) from grouped regions onto blocks
+            for idx, blk in enumerate(blocks):
+                if idx < len(regions):
+                    reg = regions[idx]
+                    blk["kind"] = reg.get("kind", "hud")
+                    blk["align"] = reg.get("align", "left")
+                    if reg.get("speaker"):
+                        blk["speaker"] = reg["speaker"]
 
         sig, sentence_set = self._compute_blocks_signature(blocks)
 
@@ -949,6 +1075,8 @@ class CompanionRuntime:
         dialogue_settling = False
         if source == "auto_watch" and self.wait_for_dialogue_settle:
             cover_blocks, dialogue_settling = self._apply_dialogue_settle(cover_blocks, time.monotonic())
+            if dialogue_settling:
+                self.capture_manager.request_settle_recheck(delay_sec=1.15)
         elif source != "auto_watch":
             with self._lock:
                 self._pending_dialogue_text = ""
@@ -973,26 +1101,27 @@ class CompanionRuntime:
             int(overlay_rect.get("width", 1920)),
             int(overlay_rect.get("height", 1080)),
         )
-        raw_covers = resolve_cover_overlaps(
-            [_copy.copy(c) for c in pre_nudge_covers],
-            mon_size[0],
-            mon_size[1],
-        )
-        raw_covers = self.scene_learner.stabilize_covers(game_key, raw_covers, mon_size[0], mon_size[1])
-        cover_sources: List[str] = []
         src_by_jp = {
             str(b.get("sentence") or ""): str(b.get("translation_source") or "gloss").lower()
             for b in cover_blocks
         }
-        for cov in raw_covers:
-            cover_sources.append(src_by_jp.get(cov.source_jp, "gloss"))
+        stabilized_pre = self.scene_learner.stabilize_covers(
+            game_key,
+            [_copy.copy(c) for c in pre_nudge_covers],
+            mon_size[0],
+            mon_size[1],
+        )
+        cover_sources: List[str] = [
+            src_by_jp.get(cov.source_jp, "gloss") for cov in stabilized_pre
+        ]
 
         if source == "auto_watch":
             if frame_change >= 0.45:
                 self.sticky_tracker.clear()
+            # Pass un-nudged covers so overlap resolution runs ONCE inside merge_with_new
             covers, preserved = self.sticky_tracker.merge_with_new(
                 image=image,
-                new_covers=raw_covers,
+                new_covers=stabilized_pre,
                 new_sources=cover_sources,
                 monitor_size=mon_size,
                 frame_change=frame_change,
@@ -1002,7 +1131,7 @@ class CompanionRuntime:
                     self._sticky_preserved += preserved
         else:
             self.sticky_tracker.clear()
-            covers = raw_covers
+            covers = resolve_cover_overlaps(stabilized_pre, mon_size[0], mon_size[1])
             preserved = 0
 
         cover_dicts = [c.to_dict() for c in covers]
@@ -1023,6 +1152,23 @@ class CompanionRuntime:
 
         if source == "auto_watch" and covers and not dialogue_settling:
             self.menu_recall.remember(image, covers, blocks, primary_idx, primary_analysis)
+
+        if self.session_recorder.is_recording():
+            auto_stop = self.session_recorder.record_event(
+                image=image,
+                source=source,
+                raw_regions=raw_regions,
+                regions=regions,
+                overlay_covers=cover_dicts,
+                overlay_rect=overlay_rect,
+                ocr_ms=float(ocr_result.get("processing_ms") or 0.0),
+                sticky_kept=preserved,
+                menu_recall_hit=False,
+                dialogue_settling=dialogue_settling,
+                resource_stats=self.get_resource_stats(),
+            )
+            if auto_stop:
+                threading.Thread(target=self._auto_stop_recording, daemon=True).start()
 
         if covers and covers_changed:
             cov_preview = " | ".join(
@@ -1057,7 +1203,7 @@ class CompanionRuntime:
             "analysis": primary_analysis,
             "primary_block_index": primary_idx,
             "blocks": blocks,
-            "block_count": blocks_result["block_count"],
+            "block_count": len(blocks),
             "overlay_covers": cover_dicts,
             "current_screen_lines": current_lines,
         }
@@ -1127,6 +1273,133 @@ class CompanionRuntime:
             _LOG.warning("Bug Snapshot hotkey skipped: %s", exc.detail)
         except Exception as exc:
             _LOG.exception("Bug Snapshot hotkey failed: %s", exc)
+
+    def get_resource_stats(self, force: bool = False) -> Dict[str, Any]:
+        worker_pid = get_winrt_worker_pid()
+        extra = [worker_pid] if worker_pid else []
+        return self.resource_monitor.sample(extra_pids=extra, force=force)
+
+    def has_active_ui_or_grace(self, grace_sec: float = 3.5) -> bool:
+        """Option 1 Auto-Quit guard: stay alive while UI connected, restarting, or within F5 reload grace."""
+        with self._lock:
+            if not self.auto_quit_on_window_close or self._restart_requested:
+                return True
+            if not self._ever_had_ui_client:
+                return True
+            if self.ws_clients:
+                return True
+            return (time.monotonic() - self._last_ui_disconnect_ts) < max(0.5, float(grace_sec))
+
+    def _on_live_log_entry(self, entry: Dict[str, Any]) -> None:
+        """Forward log entries over WebSocket ONLY when at least one Live Console client subscribed."""
+        if self.event_loop is None or not self.log_ws_clients:
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._broadcast_log_entry({"type": "log_entry", "payload": entry}),
+                self.event_loop,
+            )
+        except RuntimeError:
+            pass
+
+    async def _broadcast_log_entry(self, message: Dict[str, Any]) -> None:
+        stale: List[WebSocket] = []
+        for ws in list(self.log_ws_clients):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.log_ws_clients.discard(ws)
+
+    def handle_start_recording(self) -> Dict[str, Any]:
+        status = self.session_recorder.start()
+        _LOG.info("Flight Recorder started (max %ds / %d keyframes).", status["max_duration_sec"], status["max_keyframes"])
+        self.schedule_broadcast({"type": "recording_status", "payload": status})
+        return status
+
+    def handle_stop_recording(self) -> Dict[str, Any]:
+        if not self.session_recorder.is_recording():
+            return {
+                "saved": False,
+                "status": self.session_recorder.get_status(),
+                "detail": "Not currently recording.",
+            }
+        info = self.session_recorder.stop_and_save(
+            logs_dir=LOGS_DIR,
+            version=APP_VERSION,
+            status_snapshot=self.handle_status(),
+            player_name=self.player_name,
+            redact_uid=self.redact_uid_in_snapshots,
+            redact_player=self.redact_player_in_snapshots,
+        )
+        info["saved"] = True
+        info["status"] = self.session_recorder.get_status()
+        _LOG.info(
+            "Flight Recorder saved %s (%d keyframes, %d events, %.1fs).",
+            info["filename"],
+            info["keyframes"],
+            info["events"],
+            info["duration_sec"],
+        )
+        self.schedule_broadcast({"type": "recording_saved", "payload": info})
+        return info
+
+    def _auto_stop_recording(self) -> None:
+        try:
+            if self.session_recorder.is_recording():
+                self.handle_stop_recording()
+        except Exception as exc:
+            _LOG.warning("Auto-stop recording failed: %s", exc)
+
+    def _trigger_record_toggle_hotkey(self) -> None:
+        try:
+            if self.session_recorder.is_recording():
+                self.handle_stop_recording()
+            else:
+                self.handle_start_recording()
+        except Exception as exc:
+            _LOG.exception("Record hotkey failed: %s", exc)
+
+    def handle_create_shortcut(self, location: str = "desktop") -> Dict[str, Any]:
+        """Create a LexiLens.lnk shortcut pointing directly to PSF-signed pythonw.exe (Windows only)."""
+        if sys.platform != "win32":
+            return {
+                "ok": False,
+                "message": "Shortcut creation is only available on Windows 11.",
+            }
+        try:
+            app_root = APP_DATA_ROOT.resolve()
+            pyw = app_root / ".tools" / "psf-python" / "pythonw.exe"
+            target_exe = str(pyw if pyw.exists() else Path(sys.executable))
+            script_path = str(app_root / "desktop_app.py")
+            if location == "folder":
+                lnk_path = app_root / "LexiLens.lnk"
+            else:
+                desktop = Path(os.environ.get("USERPROFILE") or Path.home()) / "Desktop"
+                lnk_path = desktop / "LexiLens.lnk"
+            ps_cmd = (
+                "$ws = New-Object -ComObject WScript.Shell; "
+                f"$sc = $ws.CreateShortcut('{str(lnk_path).replace(chr(39), chr(39)*2)}'); "
+                f"$sc.TargetPath = '{target_exe.replace(chr(39), chr(39)*2)}'; "
+                f"$sc.Arguments = '\"{script_path.replace(chr(39), chr(39)*2)}\"'; "
+                f"$sc.WorkingDirectory = '{str(app_root).replace(chr(39), chr(39)*2)}'; "
+                "$sc.Description = 'LexiLens — Windowless Game Companion'; "
+                "$sc.Save()"
+            )
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                check=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return {
+                "ok": True,
+                "path": str(lnk_path),
+                "message": f"Created shortcut: {lnk_path}",
+            }
+        except Exception as exc:
+            return {"ok": False, "message": f"Could not create shortcut: {exc}"}
 
     _DLG_DONE_PUNCT = ("。", "！", "？", "!", "?", "…", "‥", "」", "』", ")", "）", "~", "～", ".")
     _DLG_TAIL_NOISE_RE = re.compile(r"[・,、\-_=+ー`'\"》〉>\]）】\d]+$")
@@ -1246,6 +1519,8 @@ class CompanionRuntime:
             "ocr": self.ocr_engine.get_engine_status(),
             "profiles": self.glossary_manager.list_profiles(),
             "hud": self.handle_hud_status(),
+            "resources": self.get_resource_stats(),
+            "recording": self.session_recorder.get_status(),
             "simulator_presets": {
                 key: {"label": val["label"], "profile": val["profile"], "text": val["text"]}
                 for key, val in SIMULATOR_PRESETS.items()
@@ -1273,6 +1548,10 @@ class CompanionRuntime:
             "wait_for_dialogue_settle": self.wait_for_dialogue_settle,
             "redact_uid_in_snapshots": self.redact_uid_in_snapshots,
             "redact_player_in_snapshots": self.redact_player_in_snapshots,
+            "auto_quit_on_window_close": self.auto_quit_on_window_close,
+            "performance_mode": self.performance_mode,
+            "resources": self.get_resource_stats(),
+            "recording": self.session_recorder.get_status(),
             "sticky_cover_count": self.sticky_tracker.count(),
             "menu_recall_count": self.menu_recall.count(),
             "recall_hits": recall_hits,
@@ -1631,6 +1910,9 @@ class CompanionRuntime:
                 "mode": mode,
                 "detail": "Auto-restart/close is available when launched via Start-LexiLens.bat or desktop_app.py.",
             }
+        if mode == "restart":
+            with self._lock:
+                self._restart_requested = True
         timer = threading.Timer(0.25, cb, args=(mode,))
         timer.daemon = True
         timer.start()
@@ -1927,7 +2209,9 @@ async def lifespan(_app: Any):
 
 async def _ws_live_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
-    runtime.ws_clients.add(websocket)
+    with runtime._lock:
+        runtime.ws_clients.add(websocket)
+        runtime._ever_had_ui_client = True
     try:
         if runtime.latest_capture is not None:
             await websocket.send_json(
@@ -1937,10 +2221,20 @@ async def _ws_live_endpoint(websocket: WebSocket) -> None:
             msg = await websocket.receive_text()
             if msg == "ping":
                 await websocket.send_json({"type": "pong"})
+            elif msg == "logs:subscribe":
+                runtime.log_ws_clients.add(websocket)
+            elif msg == "logs:unsubscribe":
+                runtime.log_ws_clients.discard(websocket)
     except WebSocketDisconnect:
-        runtime.ws_clients.discard(websocket)
+        pass
     except Exception:
-        runtime.ws_clients.discard(websocket)
+        pass
+    finally:
+        runtime.log_ws_clients.discard(websocket)
+        with runtime._lock:
+            runtime.ws_clients.discard(websocket)
+            if not runtime.ws_clients:
+                runtime._last_ui_disconnect_ts = time.monotonic()
 
 
 def _create_starlette_app() -> Starlette:
@@ -2362,13 +2656,71 @@ def _create_starlette_app() -> Starlette:
         opened, message = open_logs_folder()
         return JSONResponse({"opened": opened, "path": str(LOGS_DIR), "message": message})
 
+    async def logs_live(req: Request) -> JSONResponse:
+        try:
+            lim = max(1, min(400, int(req.query_params.get("lines", "200"))))
+        except ValueError:
+            lim = 200
+        return JSONResponse(
+            {"entries": get_live_log_entries(limit=lim), "resources": runtime.get_resource_stats()},
+            headers=_NO_CACHE_HEADERS,
+        )
+
+    async def logs_live_clear(_req: Request) -> JSONResponse:
+        clear_live_log_entries()
+        return JSONResponse({"cleared": True}, headers=_NO_CACHE_HEADERS)
+
+    async def resources_status(_req: Request) -> JSONResponse:
+        return JSONResponse(runtime.get_resource_stats(), headers=_NO_CACHE_HEADERS)
+
+    async def app_create_shortcut(req: Request) -> JSONResponse:
+        body = await _json_body(req)
+        loc = str((body or {}).get("location") or "desktop").strip().lower()
+        return JSONResponse(runtime.handle_create_shortcut(location=loc), headers=_NO_CACHE_HEADERS)
+
+    async def recording_start(_req: Request) -> JSONResponse:
+        return JSONResponse(runtime.handle_start_recording(), headers=_NO_CACHE_HEADERS)
+
+    async def recording_stop(_req: Request) -> JSONResponse:
+        return JSONResponse(runtime.handle_stop_recording(), headers=_NO_CACHE_HEADERS)
+
+    async def recording_download(req: Request) -> Response:
+        raw_name = str(req.path_params.get("filename") or "")
+        if (
+            "/" in raw_name
+            or "\\" in raw_name
+            or ".." in raw_name
+            or not re.fullmatch(r"lexilens-session-[0-9A-Za-z._-]+\.zip", raw_name)
+        ):
+            return JSONResponse({"detail": "Invalid recording filename."}, status_code=400)
+        fpath = (LOGS_DIR / raw_name).resolve()
+        try:
+            fpath.relative_to(LOGS_DIR.resolve())
+        except ValueError:
+            return JSONResponse({"detail": "Invalid recording path."}, status_code=400)
+        if not fpath.exists():
+            return JSONResponse({"detail": "Recording file not found."}, status_code=404)
+        return FileResponse(
+            fpath,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{raw_name}"',
+                **_NO_CACHE_HEADERS,
+            },
+        )
+
     routes: List[Any] = [
         Route("/", index, methods=["GET"]),
         Route("/overlay", overlay_page, methods=["GET"]),
         Route("/api/status", status, methods=["GET"]),
+        Route("/api/resources", resources_status, methods=["GET"]),
         Route("/api/app/update-check", app_update_check, methods=["GET"]),
         Route("/api/app/update-apply", app_update_apply, methods=["POST"]),
         Route("/api/app/restart", app_restart, methods=["POST"]),
+        Route("/api/app/create-shortcut", app_create_shortcut, methods=["POST"]),
+        Route("/api/recording/start", recording_start, methods=["POST"]),
+        Route("/api/recording/stop", recording_stop, methods=["POST"]),
+        Route("/api/recording/download/{filename}", recording_download, methods=["GET"]),
         Route("/api/hud/status", hud_status, methods=["GET"]),
         Route("/api/hud/windows", hud_windows, methods=["GET"]),
         Route("/api/hud/window", hud_set_window, methods=["POST"]),
@@ -2404,6 +2756,8 @@ def _create_starlette_app() -> Starlette:
         Route("/api/quiz/cards", quiz_cards, methods=["GET"]),
         Route("/api/quiz/review", quiz_review, methods=["POST"]),
         Route("/api/logs", logs_endpoint, methods=["GET"]),
+        Route("/api/logs/live", logs_live, methods=["GET"]),
+        Route("/api/logs/live/clear", logs_live_clear, methods=["POST"]),
         Route("/api/logs/summary", logs_summary, methods=["GET"]),
         Route("/api/logs/bundle", logs_bundle, methods=["GET"]),
         Route("/api/logs/snapshot", logs_snapshot, methods=["GET"]),
@@ -2491,10 +2845,15 @@ if HAS_FASTAPI:
         wait_for_dialogue_settle: Optional[bool] = None
         redact_uid_in_snapshots: Optional[bool] = None
         redact_player_in_snapshots: Optional[bool] = None
+        auto_quit_on_window_close: Optional[bool] = None
+        performance_mode: Optional[str] = None
         auto_watch_interval: Optional[float] = Field(default=None, ge=0.5, le=10.0)
         game_preset: Optional[str] = None
         scan_mode: Optional[str] = None
         player_name: Optional[str] = None
+
+    class ShortcutRequest(BaseModel):
+        location: str = Field(default="desktop")
 
     class DBSyncRequest(BaseModel):
         url: Optional[str] = None
@@ -2810,6 +3169,63 @@ def _create_fastapi_app() -> Any:
     def post_open_logs_folder() -> Dict[str, Any]:
         opened, message = open_logs_folder()
         return {"opened": opened, "path": str(LOGS_DIR), "message": message}
+
+    @fast.get("/api/logs/live")
+    def get_logs_live(lines: int = 200) -> Response:
+        lim = max(1, min(400, int(lines)))
+        return JSONResponse(
+            {"entries": get_live_log_entries(limit=lim), "resources": runtime.get_resource_stats()},
+            headers=_NO_CACHE_HEADERS,
+        )
+
+    @fast.post("/api/logs/live/clear")
+    def post_logs_live_clear() -> Response:
+        clear_live_log_entries()
+        return JSONResponse({"cleared": True}, headers=_NO_CACHE_HEADERS)
+
+    @fast.get("/api/resources")
+    def get_resources() -> Response:
+        return JSONResponse(runtime.get_resource_stats(), headers=_NO_CACHE_HEADERS)
+
+    @fast.post("/api/app/create-shortcut")
+    def post_create_shortcut(req: ShortcutRequest) -> Response:
+        return JSONResponse(
+            runtime.handle_create_shortcut(location=req.location),
+            headers=_NO_CACHE_HEADERS,
+        )
+
+    @fast.post("/api/recording/start")
+    def post_recording_start() -> Response:
+        return JSONResponse(runtime.handle_start_recording(), headers=_NO_CACHE_HEADERS)
+
+    @fast.post("/api/recording/stop")
+    def post_recording_stop() -> Response:
+        return JSONResponse(runtime.handle_stop_recording(), headers=_NO_CACHE_HEADERS)
+
+    @fast.get("/api/recording/download/{filename}")
+    def get_recording_download(filename: str) -> Response:
+        if (
+            "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or not re.fullmatch(r"lexilens-session-[0-9A-Za-z._-]+\.zip", filename)
+        ):
+            raise HTTPException(status_code=400, detail="Invalid recording filename.")
+        fpath = (LOGS_DIR / filename).resolve()
+        try:
+            fpath.relative_to(LOGS_DIR.resolve())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid recording path.")
+        if not fpath.exists():
+            raise HTTPException(status_code=404, detail="Recording file not found.")
+        return FileResponse(
+            fpath,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                **_NO_CACHE_HEADERS,
+            },
+        )
 
     @fast.get("/overlay")
     def serve_overlay() -> Response:

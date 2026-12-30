@@ -20,7 +20,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 GITHUB_REPO = "akmalzurkanain/LexiLens"
 USER_AGENT = f"LexiLens/{APP_VERSION}"
 MAX_UPDATE_ZIP_BYTES = 25 * 1024 * 1024  # 25 MB safety cap
@@ -31,7 +31,7 @@ PROTECTED_TOP_DIRS = frozenset(
 ALLOWED_TOP_FILES = frozenset(
     {"README.md", "BRD.md", "requirements.txt", "pyproject.toml"}
 )
-ALLOWED_TOP_EXTS = frozenset({".py", ".bat"})
+ALLOWED_TOP_EXTS = frozenset({".py", ".bat", ".ps1"})
 ALLOWED_SUBDIRS = frozenset({"ui", "tests"})
 EXCLUDED_SEGMENTS = frozenset({"__pycache__", ".DS_Store", "Thumbs.db"})
 
@@ -170,7 +170,7 @@ def apply_update_from_zip_bytes(zip_bytes: bytes, app_root: Path) -> Dict[str, A
                 continue
 
             content = zf.read(info)
-            if dest.suffix.lower() == ".bat":
+            if dest.suffix.lower() in (".bat", ".ps1"):
                 content = _normalize_bat_crlf(content)
                 if dest.exists() and dest.read_bytes() == content:
                     skipped += 1

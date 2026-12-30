@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import re
 import sys
+import threading
+import time
 import zipfile
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 APP_ROOT = (
     Path(sys.executable).resolve().parent
@@ -24,6 +27,76 @@ RUNTIME_LOG_PATH = LOGS_DIR / "runtime.log"
 INSTALL_LOG_PATH = LOGS_DIR / "install.log"
 
 _CONFIGURED = False
+_LIVE_LOG_LOCK = threading.RLock()
+_LIVE_LOG_LISTENER: Optional[Callable[[Dict[str, Any]], None]] = None
+
+
+class LiveLogBufferHandler(logging.Handler):
+    """Bounded in-memory log ring buffer powering the opt-in in-app Live Console."""
+
+    def __init__(self, maxlen: int = 400) -> None:
+        super().__init__()
+        self._lock = threading.RLock()
+        self._entries: "deque[Dict[str, Any]]" = deque(maxlen=max(50, int(maxlen)))
+        self._seq = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+            if record.exc_info:
+                try:
+                    msg = f"{msg}\n{self.formatter.formatException(record.exc_info) if self.formatter else ''}".rstrip()
+                except Exception:
+                    pass
+            ts = datetime.fromtimestamp(record.created).strftime("%H:%M:%S")
+            with self._lock:
+                self._seq += 1
+                entry = {
+                    "seq": self._seq,
+                    "ts": ts,
+                    "level": "WARN" if record.levelname == "WARNING" else record.levelname,
+                    "logger": record.name,
+                    "message": msg,
+                }
+                self._entries.append(entry)
+            listener = _LIVE_LOG_LISTENER
+            if listener is not None:
+                try:
+                    listener(entry)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def get_entries(self, limit: int = 200) -> List[Dict[str, Any]]:
+        lim = max(1, min(400, int(limit)))
+        with self._lock:
+            if len(self._entries) <= lim:
+                return list(self._entries)
+            return list(self._entries)[-lim:]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+_LIVE_BUFFER_HANDLER = LiveLogBufferHandler(maxlen=400)
+
+
+def register_live_log_listener(callback: Optional[Callable[[Dict[str, Any]], None]]) -> None:
+    """Register a callback invoked for each log entry (used by opt-in WS Live Console)."""
+    global _LIVE_LOG_LISTENER
+    with _LIVE_LOG_LOCK:
+        _LIVE_LOG_LISTENER = callback
+
+
+def get_live_log_entries(limit: int = 200) -> List[Dict[str, Any]]:
+    """Return the most recent in-memory log entries for the Live Console."""
+    return _LIVE_BUFFER_HANDLER.get_entries(limit=limit)
+
+
+def clear_live_log_entries() -> None:
+    _LIVE_BUFFER_HANDLER.clear()
 
 
 def ensure_logging_configured() -> None:
@@ -49,9 +122,13 @@ def ensure_logging_configured() -> None:
         file_handler.setFormatter(fmt)
         root_logger.addHandler(file_handler)
 
-        stream_handler = logging.StreamHandler(sys.stdout)
-        stream_handler.setFormatter(fmt)
-        root_logger.addHandler(stream_handler)
+        if sys.stdout is not None:
+            stream_handler = logging.StreamHandler(sys.stdout)
+            stream_handler.setFormatter(fmt)
+            root_logger.addHandler(stream_handler)
+
+        _LIVE_BUFFER_HANDLER.setFormatter(fmt)
+        root_logger.addHandler(_LIVE_BUFFER_HANDLER)
 
     _CONFIGURED = True
 
@@ -230,6 +307,9 @@ def build_diagnostics_summary(
         f"- **Target Window:** mode=`{win.get('mode', hud.get('window_mode'))}`, status=`{win.get('status')}`, label=`{(win.get('window') or {}).get('label') or win.get('message') or 'none'}`",
         f"- **Translation DB:** `{db.get('active_db') or db.get('active_db_name') or 'none'}` ({db.get('line_count', 0)} lines, {db.get('name_count', 0)} names)",
         f"- **Learned Memory:** {db.get('learned_ocr_count', db.get('ocr_fix_count', 0))} OCR fixes · {db.get('user_override_count', 0)} overrides · {hud.get('menu_recall_count', 0)} menus · {scene.get('anchor_count', 0)} anchors · {learning.get('known_count', 0)} known",
+        *([
+            f"- **Resources:** CPU=`{res.get('cpu_percent', 0.0):.1f}%` (peak `{res.get('peak_cpu_percent', 0.0):.1f}%`) · RAM=`{res.get('ram_mb', 0.0):.1f} MB` (peak `{res.get('peak_ram_mb', 0.0):.1f} MB`) · mode=`{hud.get('performance_mode', 'balanced')}`"
+        ] if (res := (status.get("resources") or {})) else []),
         "",
         "### Log Metrics (latest runtime logs)",
         f"- **Lines scanned:** {len(all_lines)} · **Startup/watch markers:** {sessions}",
@@ -546,6 +626,7 @@ def build_debug_snapshot_zip(
             "overlay": ov,
         },
         "overlay_rect": frame.get("overlay_rect"),
+        "resources": status.get("resources"),
         "raw_regions": frame.get("raw_regions") or [],
         "regions": frame.get("regions") or [],
         "blocks": _trim_blocks_for_snapshot(frame.get("blocks")),
@@ -628,4 +709,449 @@ def open_logs_folder() -> Tuple[bool, str]:
         except Exception as exc:
             return False, f"Could not open logs folder: {exc}"
     return False, "Opening local Explorer folder is only available on Windows desktop."
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python / Microsoft-Signed Win32 CPU & RAM Monitor (zero psutil .pyd)
+# ---------------------------------------------------------------------------
+
+
+def _read_win32_pid_stats(pid: int) -> Tuple[float, int]:
+    """Return (cpu_seconds, working_set_bytes) for a Windows PID via kernel32/psapi."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    psapi = ctypes.windll.psapi
+    own = pid == os.getpid()
+    handle = kernel32.GetCurrentProcess() if own else kernel32.OpenProcess(0x0400 | 0x0010, False, int(pid))
+    if not handle:
+        return 0.0, 0
+    try:
+        ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+        cpu_sec = 0.0
+        if kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+            k_100ns = (kt.dwHighDateTime << 32) | kt.dwLowDateTime
+            u_100ns = (ut.dwHighDateTime << 32) | ut.dwLowDateTime
+            cpu_sec = (k_100ns + u_100ns) / 10_000_000.0
+        mem_bytes = 0
+        pmc = _PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(pmc)
+        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+            mem_bytes = int(pmc.WorkingSetSize)
+        return cpu_sec, mem_bytes
+    finally:
+        if not own:
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+
+
+def _read_posix_self_stats() -> Tuple[float, int]:
+    """Return (cpu_seconds, rss_bytes) on Linux/macOS without external packages."""
+    cpu_sec = 0.0
+    try:
+        t = os.times()
+        cpu_sec = float(t.user + t.system + t.children_user + t.children_system)
+    except Exception:
+        pass
+    rss_bytes = 0
+    try:
+        statm = Path("/proc/self/statm")
+        if statm.exists():
+            pages = int(statm.read_text(encoding="utf-8").split()[1])
+            page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+            rss_bytes = pages * page_sz
+    except Exception:
+        try:
+            import resource
+
+            rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            rss_bytes = int(rss_kb) * (1 if sys.platform == "darwin" else 1024)
+        except Exception:
+            pass
+    return cpu_sec, rss_bytes
+
+
+class ProcessResourceMonitor:
+    """Lightweight Task-Manager-style CPU% and RAM MB monitor (Python + WinRT worker)."""
+
+    def __init__(self, min_interval_sec: float = 1.5) -> None:
+        self.min_interval_sec = float(min_interval_sec)
+        self._lock = threading.RLock()
+        self._cpu_count = max(1, int(os.cpu_count() or 1))
+        self._last_wall: float = 0.0
+        self._last_cpu_by_pid: Dict[int, float] = {}
+        self._peak_cpu: float = 0.0
+        self._peak_ram_mb: float = 0.0
+        self._cached: Dict[str, Any] = {
+            "cpu_percent": 0.0,
+            "ram_mb": 0.0,
+            "peak_cpu_percent": 0.0,
+            "peak_ram_mb": 0.0,
+            "cpu_count": self._cpu_count,
+            "tracked_pids": 1,
+        }
+
+    def sample(self, extra_pids: Optional[List[int]] = None, force: bool = False) -> Dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if not force and self._last_wall > 0.0 and (now - self._last_wall) < self.min_interval_sec:
+                return dict(self._cached)
+
+            pids = [os.getpid()]
+            for ep in extra_pids or []:
+                try:
+                    eip = int(ep)
+                    if eip > 0 and eip not in pids:
+                        pids.append(eip)
+                except Exception:
+                    pass
+
+            cur_cpu_map: Dict[int, float] = {}
+            total_ram = 0
+            if sys.platform == "win32":
+                for pid in pids:
+                    c_sec, m_bytes = _read_win32_pid_stats(pid)
+                    cur_cpu_map[pid] = c_sec
+                    total_ram += m_bytes
+            else:
+                c_sec, m_bytes = _read_posix_self_stats()
+                cur_cpu_map[os.getpid()] = c_sec
+                total_ram = m_bytes
+
+            cpu_pct = 0.0
+            if self._last_wall > 0.0:
+                dt = max(0.05, now - self._last_wall)
+                delta_cpu = 0.0
+                for pid, c_sec in cur_cpu_map.items():
+                    prev = self._last_cpu_by_pid.get(pid)
+                    if prev is not None and c_sec >= prev:
+                        delta_cpu += c_sec - prev
+                cpu_pct = max(0.0, min(100.0, (delta_cpu / (dt * self._cpu_count)) * 100.0))
+
+            ram_mb = round(total_ram / (1024.0 * 1024.0), 1)
+            cpu_pct_r = round(cpu_pct, 1)
+            if cpu_pct_r > self._peak_cpu:
+                self._peak_cpu = cpu_pct_r
+            if ram_mb > self._peak_ram_mb:
+                self._peak_ram_mb = ram_mb
+
+            self._last_wall = now
+            self._last_cpu_by_pid = cur_cpu_map
+            self._cached = {
+                "cpu_percent": cpu_pct_r,
+                "ram_mb": ram_mb,
+                "peak_cpu_percent": self._peak_cpu,
+                "peak_ram_mb": self._peak_ram_mb,
+                "cpu_count": self._cpu_count,
+                "tracked_pids": len(cur_cpu_map),
+            }
+            return dict(self._cached)
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Session Flight Recorder (timeline.jsonl + 2x downscaled frames)
+# ---------------------------------------------------------------------------
+
+
+def _downscale_image_2x(image: Any) -> Tuple[Any, float]:
+    """Return a ~2x downscaled image copy (fast stride-2 for SimpleRGBImage) and scale factor."""
+    if image is None:
+        return None, 1.0
+    try:
+        w, h = getattr(image, "size", (0, 0))
+        if w <= 0 or h <= 0 or w <= 1024:
+            return image, 1.0
+        rgb = getattr(image, "rgb_bytes", None)
+        if rgb and len(rgb) >= w * h * 3:
+            from ocr_engine import SimpleRGBImage
+
+            nw = max(1, w // 2)
+            nh = max(1, h // 2)
+            stride_src = w * 3
+            out = bytearray(nw * nh * 3)
+            out_row_bytes = nw * 3
+            for r in range(nh):
+                src_row = (r * 2) * stride_src
+                src_end = src_row + nw * 6
+                dst_row = r * out_row_bytes
+                row_slice = rgb[src_row:src_end]
+                out[dst_row : dst_row + out_row_bytes : 3] = row_slice[0::6]
+                out[dst_row + 1 : dst_row + out_row_bytes : 3] = row_slice[1::6]
+                out[dst_row + 2 : dst_row + out_row_bytes : 3] = row_slice[2::6]
+            return SimpleRGBImage(size=(nw, nh), rgb_bytes=bytes(out)), (nw / float(w))
+        if hasattr(image, "resize"):
+            nw = max(1, w // 2)
+            nh = max(1, h // 2)
+            return image.resize((nw, nh)), (nw / float(w))
+    except Exception:
+        pass
+    return image, 1.0
+
+
+def _scale_boxes_list(items: Optional[List[Dict[str, Any]]], scale: float) -> List[Dict[str, Any]]:
+    if not items or abs(scale - 1.0) < 0.01:
+        return list(items or [])
+    out: List[Dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        copy_it = dict(it)
+        if isinstance(it.get("box"), list) and len(it["box"]) >= 4:
+            copy_it["box"] = [int(round(float(v) * scale)) for v in it["box"][:4]]
+        if {"x", "y", "w", "h"}.issubset(it.keys()):
+            copy_it["x"] = int(round(float(it["x"]) * scale))
+            copy_it["y"] = int(round(float(it["y"]) * scale))
+            copy_it["w"] = max(1, int(round(float(it["w"]) * scale)))
+            copy_it["h"] = max(1, int(round(float(it["h"]) * scale)))
+        out.append(copy_it)
+    return out
+
+
+class SessionRecorder:
+    """In-memory Flight Recorder capturing timeline events + smart downscaled keyframes."""
+
+    def __init__(
+        self,
+        max_keyframes: int = 30,
+        max_duration_sec: float = 300.0,
+        min_keyframe_interval_sec: float = 2.0,
+        max_events: int = 600,
+    ) -> None:
+        self.max_keyframes = max(1, int(max_keyframes))
+        self.max_duration_sec = max(10.0, float(max_duration_sec))
+        self.min_keyframe_interval_sec = max(0.5, float(min_keyframe_interval_sec))
+        self.max_events = max(50, int(max_events))
+        self._lock = threading.RLock()
+        self._recording = False
+        self._started_at: float = 0.0
+        self._last_kf_ts: float = 0.0
+        self._last_kf_sig: str = ""
+        self._events: List[Dict[str, Any]] = []
+        self._keyframes: List[Dict[str, Any]] = []
+        self._last_saved_filename: str = ""
+
+    def start(self) -> Dict[str, Any]:
+        with self._lock:
+            self._recording = True
+            self._started_at = time.monotonic()
+            self._last_kf_ts = 0.0
+            self._last_kf_sig = ""
+            self._events.clear()
+            self._keyframes.clear()
+            return self.get_status()
+
+    def is_recording(self) -> bool:
+        with self._lock:
+            return self._recording
+
+    def get_status(self) -> Dict[str, Any]:
+        with self._lock:
+            elapsed = (time.monotonic() - self._started_at) if self._recording else 0.0
+            return {
+                "recording": self._recording,
+                "elapsed_sec": round(max(0.0, elapsed), 1),
+                "events_count": len(self._events),
+                "keyframes_count": len(self._keyframes),
+                "max_keyframes": self.max_keyframes,
+                "max_duration_sec": int(self.max_duration_sec),
+                "last_saved_filename": self._last_saved_filename,
+            }
+
+    def record_event(
+        self,
+        *,
+        image: Any = None,
+        source: str = "auto_watch",
+        raw_regions: Optional[List[Dict[str, Any]]] = None,
+        regions: Optional[List[Dict[str, Any]]] = None,
+        overlay_covers: Optional[List[Dict[str, Any]]] = None,
+        overlay_rect: Optional[Dict[str, Any]] = None,
+        ocr_ms: float = 0.0,
+        sticky_kept: int = 0,
+        menu_recall_hit: bool = False,
+        dialogue_settling: bool = False,
+        resource_stats: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Record one timeline event and optionally store a 2x downscaled keyframe.
+
+        Returns True when auto-stop duration was reached (caller should save/stop).
+        """
+        now = time.monotonic()
+        with self._lock:
+            if not self._recording:
+                return False
+            elapsed = round(max(0.0, now - self._started_at), 2)
+            raw_list = list(raw_regions or [])
+            reg_list = list(regions or [])
+            cov_list = list(overlay_covers or [])
+            event = {
+                "t": elapsed,
+                "wall": round(time.time(), 2),
+                "source": source,
+                "ocr_ms": round(float(ocr_ms), 2),
+                "raw_count": len(raw_list),
+                "region_count": len(reg_list),
+                "cover_count": len(cov_list),
+                "sticky_kept": int(sticky_kept),
+                "menu_recall_hit": bool(menu_recall_hit),
+                "dialogue_settling": bool(dialogue_settling),
+                "resources": dict(resource_stats or {}),
+                "raw_texts": [str(r.get("text") or "")[:64] for r in raw_list[:20]],
+                "covers": [
+                    {
+                        "x": c.get("x"),
+                        "y": c.get("y"),
+                        "w": c.get("w"),
+                        "h": c.get("h"),
+                        "kind": c.get("kind"),
+                        "text": str(c.get("text") or "")[:80],
+                        "source_jp": str(c.get("source_jp") or "")[:64],
+                    }
+                    for c in cov_list[:20]
+                ],
+            }
+            if len(self._events) < self.max_events:
+                self._events.append(event)
+
+            sig = "|".join(
+                f"{c.get('kind')}:{str(c.get('text') or '')[:24]}" for c in cov_list
+            ) + "#" + str(len(raw_list))
+            should_capture_kf = (
+                image is not None
+                and len(self._keyframes) < self.max_keyframes
+                and (not self._keyframes or (now - self._last_kf_ts) >= self.min_keyframe_interval_sec)
+                and (not self._keyframes or sig != self._last_kf_sig)
+            )
+            if should_capture_kf:
+                small_img, scale = _downscale_image_2x(image)
+                self._last_kf_ts = now
+                self._last_kf_sig = sig
+                self._keyframes.append(
+                    {
+                        "index": len(self._keyframes) + 1,
+                        "t": elapsed,
+                        "image": small_img,
+                        "scale": scale,
+                        "raw_regions": _scale_boxes_list(raw_list, scale),
+                        "overlay_covers": _scale_boxes_list(cov_list, scale),
+                        "overlay_rect": dict(overlay_rect or {}),
+                    }
+                )
+            return elapsed >= self.max_duration_sec
+
+    def stop_and_save(
+        self,
+        *,
+        logs_dir: Path = LOGS_DIR,
+        version: str = "1.4.1",
+        status_snapshot: Optional[Dict[str, Any]] = None,
+        player_name: str = "",
+        redact_uid: bool = True,
+        redact_player: bool = True,
+    ) -> Dict[str, Any]:
+        """Render redacted keyframes, write timeline.jsonl + logs into a session ZIP, and free memory."""
+        with self._lock:
+            was_recording = self._recording
+            self._recording = False
+            duration_sec = round(max(0.0, time.monotonic() - self._started_at), 1) if was_recording else 0.0
+            events = list(self._events)
+            keyframes = list(self._keyframes)
+            self._events.clear()
+            self._keyframes.clear()
+
+        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.1"))
+        ts_str = datetime.now().strftime("%Y%m%d-%H%M%S")
+        filename = f"lexilens-session-v{ver}-{ts_str}.zip"
+
+        timeline_lines = [
+            json.dumps(
+                _redact_obj(ev, player_name=player_name, redact_uid=redact_uid, redact_player=redact_player),
+                ensure_ascii=False,
+            )
+            for ev in events
+        ]
+        summary_text = build_diagnostics_summary(
+            status_snapshot=status_snapshot,
+            tail_lines=100,
+            redact_uid=redact_uid,
+            redact_player=redact_player,
+            player_name=player_name,
+        )
+
+        buf = io.BytesIO()
+        saved_frames = 0
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("timeline.jsonl", ("\n".join(timeline_lines) + ("\n" if timeline_lines else "")).encode("utf-8"))
+            zf.writestr("summary.txt", summary_text.encode("utf-8"))
+            for kf in keyframes:
+                rect = kf.get("overlay_rect") or {}
+                scale = float(kf.get("scale", 1.0))
+                scaled_rect = {
+                    "left": rect.get("left", 0),
+                    "top": rect.get("top", 0),
+                    "width": max(1, int(round(float(rect.get("width", 1920)) * scale))),
+                    "height": max(1, int(round(float(rect.get("height", 1080)) * scale))),
+                } if rect else None
+                png_bytes = draw_debug_boxes_png(
+                    image=kf.get("image"),
+                    raw_regions=kf.get("raw_regions"),
+                    overlay_covers=kf.get("overlay_covers"),
+                    overlay_rect=scaled_rect,
+                    redact_uid=redact_uid,
+                    redact_player=redact_player,
+                    player_name=player_name,
+                )
+                if png_bytes:
+                    saved_frames += 1
+                    zf.writestr(f"frames/frame_{int(kf['index']):03d}.png", png_bytes)
+            for name in ("install.log", "runtime.log"):
+                lp = logs_dir / name
+                if lp.exists():
+                    raw = lp.read_text(encoding="utf-8", errors="replace")
+                    scrubbed = redact_sensitive_text(
+                        raw,
+                        player_name=player_name,
+                        redact_uid=redact_uid,
+                        redact_player=redact_player,
+                    )
+                    zf.writestr(name, scrubbed.encode("utf-8"))
+
+        zip_bytes = buf.getvalue()
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        out_path = logs_dir / filename
+        out_path.write_bytes(zip_bytes)
+
+        with self._lock:
+            self._last_saved_filename = filename
+
+        return {
+            "filename": filename,
+            "path": str(out_path),
+            "size_bytes": len(zip_bytes),
+            "keyframes": saved_frames,
+            "events": len(events),
+            "duration_sec": duration_sec,
+            "download_url": f"/api/recording/download/{filename}",
+        }
+
 

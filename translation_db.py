@@ -201,7 +201,10 @@ MAX_OCR_FIX_ROWS = 5000
 MAX_OCR_FIX_PRUNE_BUFFER = 400
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])")
 _CHAPTER_NUMERAL_RE = re.compile(r"[・･\-－:：]\s*([一二三四五六七八九十百序前後上下甲乙丙丁\d]+)\s*$")
-_LEADING_DIGIT_NOISE_RE = re.compile(r"^[0-9０-９・•◆◇\-_=+]+")
+_LEADING_DIGIT_NOISE_RE = re.compile(r"^[0-9０-９・•◆◇\-_=+ー〜~.]+")
+_REAL_UNIT_AFTER_DIGIT_RE = re.compile(
+    r"^[0-9０-９]+\s*(?:秒|分|時間|日|個|回|枚|本|体|人|%|％|m|M|km|Lv|LV)"
+)
 
 
 def _extract_chapter_suffix(text: str) -> str:
@@ -329,7 +332,7 @@ def strip_count_suffix(text: str) -> Tuple[str, str]:
 
 
 _EDGE_NOISE_RE = re.compile(
-    r"^[0-9０-９・、。,.!?\-_=+~〜/\\|:;'\"()\[\]{}◆◇●○■□▲△▼▽★☆•※►▶→⇒「」『』【】]+|[0-9０-９・、。,.!?\-_=+~〜/\\|:;'\"()\[\]{}◆◇●○■□▲△▼▽★☆•※►▶→⇒「」『』【】]+$"
+    r"^[0-9０-９・、。,.!?\-_=+~〜ー/\\|:;'\"()\[\]{}◆◇●○■□▲△▼▽★☆•※►▶→⇒「」『』【】]+|[0-9０-９・、。,.!?\-_=+~〜/\\|:;'\"()\[\]{}◆◇●○■□▲△▼▽★☆•※►▶→⇒「」『』【】]+$"
 )
 _TRIVIAL_SINGLE_KANJI = set("一二三丨｜ノ丶乙十口日")
 
@@ -1617,7 +1620,7 @@ class TranslationDBManager:
             result: Optional[Dict[str, Any]] = None
             trimmed = ""
             if self._exact_map or self._literal_map:
-                if _LEADING_DIGIT_NOISE_RE.match(raw):
+                if _LEADING_DIGIT_NOISE_RE.match(raw) and not _REAL_UNIT_AFTER_DIGIT_RE.match(raw):
                     cand_trim = strip_ocr_edge_noise(raw)
                     if cand_trim:
                         trimmed = cand_trim
@@ -1625,7 +1628,7 @@ class TranslationDBManager:
                         t_lit = normalize_key(cand_trim)
                         if "{n}" not in t_tmpl.key:
                             t_hit = self._lookup_single_in_db(cand_trim, player_name=player_name)
-                            if t_hit is not None and t_hit.get("match_kind") in ("exact", "literal", "folded", "bare"):
+                            if t_hit is not None and t_hit.get("match_kind") in ("exact", "literal", "folded", "bare", "prefix"):
                                 result = {
                                     **t_hit,
                                     "match_kind": f"{t_hit['match_kind']}+trimmed",

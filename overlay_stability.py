@@ -188,11 +188,13 @@ class StickyCoverTracker:
     def __init__(
         self,
         diff_threshold: float = 0.22,
-        max_age_sec: float = 45.0,
+        max_age_sec: float = 15.0,
         mean_shift_threshold: float = 34.0,
+        hud_max_age_sec: float = 6.0,
     ) -> None:
         self.diff_threshold = float(diff_threshold)
         self.max_age_sec = float(max_age_sec)
+        self.hud_max_age_sec = float(hud_max_age_sec)
         self.mean_shift_threshold = float(mean_shift_threshold)
         self._lock = threading.RLock()
         self._items: List[StickyCover] = []
@@ -234,7 +236,8 @@ class StickyCoverTracker:
         alive: List[StickyCover] = []
         for sc in self._items:
             age = ts - sc.last_seen
-            if age > self.max_age_sec:
+            limit = self.hud_max_age_sec if sc.cover.kind == "hud" else self.max_age_sec
+            if age > limit:
                 continue
             cur_sig, cur_mean = compute_patch_stats(image, sc.norm_box)
             # Translucent dialogue over animated 3D characters can shift patch pixels without changing dialogue text
@@ -288,7 +291,7 @@ class StickyCoverTracker:
 
     @classmethod
     def _dedupe_nearby_covers(cls, items: List[StickyCover]) -> List[StickyCover]:
-        """Collapse duplicate covers with identical English text within a small screen radius."""
+        """Collapse duplicate covers with identical text in the same column or near-identical HUD variants."""
         deduped: List[StickyCover] = []
         for sc in items:
             txt = sc.cover.text.strip().lower()
@@ -297,22 +300,37 @@ class StickyCoverTracker:
                 continue
             cx = float(sc.norm_box.get("x", 0.0)) + float(sc.norm_box.get("w", 0.0)) / 2.0
             cy = float(sc.norm_box.get("y", 0.0)) + float(sc.norm_box.get("h", 0.0)) / 2.0
+            words = {w for w in cls._strip_en_prefix(txt).split() if len(w) >= 2}
             merged_idx: Optional[int] = None
             for idx, existing in enumerate(deduped):
-                if existing.cover.text.strip().lower() != txt:
-                    continue
+                ex_txt = existing.cover.text.strip().lower()
                 ex_cx = float(existing.norm_box.get("x", 0.0)) + float(existing.norm_box.get("w", 0.0)) / 2.0
                 ex_cy = float(existing.norm_box.get("y", 0.0)) + float(existing.norm_box.get("h", 0.0)) / 2.0
-                if abs(cx - ex_cx) <= 0.14 and abs(cy - ex_cy) <= 0.10:
-                    merged_idx = idx
-                    break
+                if ex_txt == txt:
+                    # Same exact label in the same horizontal column (e.g. Quick Wheel / Map slid vertically)
+                    if abs(cx - ex_cx) <= 0.16 and abs(cy - ex_cy) <= 0.35:
+                        merged_idx = idx
+                        break
+                elif sc.cover.kind == "hud" and existing.cover.kind == "hud":
+                    if abs(cx - ex_cx) <= 0.12 and abs(cy - ex_cy) <= 0.12 and words:
+                        ex_words = {w for w in cls._strip_en_prefix(ex_txt).split() if len(w) >= 2}
+                        if ex_words:
+                            overlap = len(words & ex_words) / min(len(words), len(ex_words))
+                            if overlap >= 0.60 and len(words & ex_words) >= 2:
+                                # Only collapse when one is clearly fresher (stale variant lingering in column)
+                                if abs(sc.last_seen - existing.last_seen) >= 0.05:
+                                    merged_idx = idx
+                                    break
             if merged_idx is None:
                 deduped.append(sc)
             else:
                 prev = deduped[merged_idx]
                 prev_prio = _SOURCE_PRIORITY.get(prev.translation_source, 0)
                 cur_prio = _SOURCE_PRIORITY.get(sc.translation_source, 0)
-                if cur_prio > prev_prio or (cur_prio == prev_prio and sc.last_seen > prev.last_seen):
+                # Prefer newer timestamp when priorities are equal (fixes stale shifted HUD slots)
+                if sc.last_seen > prev.last_seen + 0.01 or (
+                    abs(sc.last_seen - prev.last_seen) <= 0.01 and cur_prio > prev_prio
+                ):
                     deduped[merged_idx] = sc
 
         # Also suppress stray HUD fragments overlapping or duplicating the prefix of a dialogue cover
@@ -751,7 +769,7 @@ class SceneLayoutLearner:
             return
         try:
             raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and int(raw.get("version", 1)) == 2 and isinstance(raw.get("games"), dict):
+            if isinstance(raw, dict) and int(raw.get("version", 1)) == 3 and isinstance(raw.get("games"), dict):
                 with self._lock:
                     self._games = raw["games"]
         except Exception:
@@ -762,7 +780,7 @@ class SceneLayoutLearner:
             return
         try:
             self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"version": 2, "games": self._games}
+            payload = {"version": 3, "games": self._games}
             tmp_path = self.storage_path.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp_path.replace(self.storage_path)
@@ -909,7 +927,7 @@ class SceneLayoutLearner:
         covers: List[OverlayCover],
         mon_w: int,
         mon_h: int,
-        max_dist: float = 0.035,
+        max_dist: float = 0.012,
     ) -> List[OverlayCover]:
         if not covers:
             return covers
