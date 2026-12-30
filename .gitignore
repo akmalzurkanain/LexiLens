@@ -31,6 +31,11 @@ data/jamdict.db
 data/translation_dbs/
 data/hud_settings.json
 data/translator_config.json
+data/learning_progress.json
+data/menu_recall_cache.json
+data/scene_layout_cache.json
+data/*.sqlite
+data/*.sqlite-*
 logs/
 *.tmp
 LexiLens-Windows.zip

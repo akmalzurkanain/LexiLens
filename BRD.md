@@ -1,44 +1,58 @@
-# Business Requirements Document: LexiLens (Universal Japanese Game & Media Learning Companion)
+# Business Requirements Document: LexiLens (`v1.4.4`)
 
 ## 1. Executive Summary & Objectives
-Build an offline-capable, non-intrusive Japanese Game & Media Learning Companion for Windows/PC. Unlike standard translators that encourage passive reading by outputting full English sentences immediately, LexiLens enforces active recall: it captures Japanese text externally from screen regions or clipboard images, breaks sentences down into readable tokens with kana/romaji, hides English definitions until clicked, and tracks custom terminology across switchable per-game glossaries.
 
-- **Active Learning:** Require the user to attempt reading Japanese kana/romaji and grammar structure before revealing English definitions.
-- **Anti-Cheat & ToS Safety:** Operate strictly as an external optical/image tool. Never attach to game processes, read memory, inject DirectX/Vulkan overlays, or modify game files.
-- **Universal Reusability:** Support any Japanese game, visual novel, manga reader, or video stream via switchable JSON glossary profiles.
+LexiLens is a **local-first, offline-capable, anti-cheat-safe Japanese Game & Media Active-Recall Learning Companion** for Windows 11. Unlike standard translators that encourage passive reading by displaying full English sentences without context, LexiLens pairs a lightweight, click-through **Monitor 1 HUD overlay** with a **Monitor 2 Material 3 Studio companion** that breaks Japanese lines into tokens with furigana/romaji, supports masked-by-default active recall, tracks custom per-game terminology, and preserves strict user privacy.
+
+- **Active Learning:** Let players attempt Japanese reading with furigana, Hepburn romaji, and grammar hints before revealing English definitions, and automatically fade furigana on mastered words.
+- **Anti-Cheat & ToS Safety:** Operate strictly as an external optical/display tool (`mss` / `Windows.Graphics.Capture` pixels + separate click-through Win32 overlay). Never attach to game processes, read memory, inject DirectX/Vulkan overlays, or modify game files.
+- **Universal Reusability:** Support any Japanese game, visual novel, manga reader, or video stream via switchable JSON glossary profiles and game layout presets.
+- **Smart App Control & Privacy First:** Run cleanly on Windows 11 with Smart App Control ON, `0% AI / 0% GPU` in the core runtime, zero telemetry, and default export redaction.
 
 ## 2. Scope
-- **In-Scope:** Multi-monitor screen region snipping + "re-capture last region" hotkey; clipboard image paste (`Ctrl + V`) and image upload (for cloud/browser workflows); offline Japanese OCR (horizontal & vertical text); morphological tokenization with furigana/hiragana, Hepburn romaji, and POS tags; masked-by-default English meanings; particle grammar & katakana loanword hints; switchable per-game JSON glossary profiles with longest-match pre-tokenization and inline term creation; Japanese TTS audio playback; persistent vocabulary bank; spaced-repetition quiz tab and Anki CSV export.
-- **Out-of-Scope:** Game process hooking/memory reading, modifying game files, multi-user authentication/billing, and native iOS/Android mobile apps.
+
+- **In-Scope:** Multi-monitor full-screen capture & custom region snipping; clipboard paste (`Ctrl + V`) & image upload; offline Japanese OCR (`Windows.Media.Ocr` primary on Windows 11, `RapidOCR` / `manga-ocr` fallbacks); Japanese tokenization with furigana/hiragana, Hepburn romaji, and POS tags (`pykakasi`, `jamdict`, optional `fugashi`/`unidic-lite`); masked-by-default English meanings; particle & katakana loanword hints; switchable per-game JSON glossaries (`glossaries/general.json` default); Monitor 1 click-through Win32 HUD overlay with Smart Auto-Detect window tracking; translation DB sync & self-learning OCR/override/menu/layout caches; Japanese TTS audio; persistent vocabulary bank; SM-2 spaced-repetition quiz & Anki CSV export; Smart Launcher, resource monitor & Auto-Quit lifecycle; privacy-redacted Bug Snapshots, Session Flight Recorder & opt-in Live Console.
+- **Out-of-Scope:** Game process hooking/memory reading, modifying game files, cloud user accounts/telemetry/billing, and native iOS/Android mobile apps.
 
 ## 3. Functional Requirements
-1. **FR-01 — Dual Image Input:**
-   - Support desktop multi-monitor region snipping via a customizable global hotkey (default `Alt + Q`) plus a "Re-capture Last Region" hotkey (`Alt + R`) for advancing dialogue boxes without redrawing the selection box.
-   - Support clipboard image paste (`Ctrl + V`) and drag-and-drop/file upload so the app also works cleanly if hosted/tested in a cloud or browser environment.
+
+1. **FR-01 — Dual Image Input & Full-Screen Capture:**
+   - Support full Monitor 1 / target-window capture, custom region snipping (`Alt + Q`), re-capture last region (`Alt + R`), clipboard image paste (`Ctrl + V`), drag-and-drop/file upload, and luminance-grid `Auto-Watch`.
 2. **FR-02 — Japanese OCR & Manual Correction:**
-   - Extract Japanese text from captured images using `manga-ocr` (supporting stylized game fonts as well as horizontal and vertical text layouts).
-   - Display the captured sentence in an editable text box so the user can manually fix any misread kanji/kana and re-run analysis immediately.
+   - Extract Japanese text offline via persistent PowerShell WinRT `Windows.Media.Ocr` worker on Windows 11 (with `FAST|` Auto-Watch mode, 1.5× missed-scene retry, and optional `RapidOCR`/`manga-ocr` fallback).
+   - Provide an editable sentence box for manual correction and immediate re-analysis.
 3. **FR-03 — Tokenization & Reading Aids:**
-   - Segment sentences using `fugashi` (`unidic-lite`) and generate hiragana readings + Hepburn romaji via `pykakasi`.
-   - Render each token as a clean card displaying surface form, dictionary base form, hiragana reading, romaji, and color-coded part of speech (noun, verb, adjective, particle).
-4. **FR-04 — Active-Recall Masking:**
-   - Keep English definitions (looked up via `jamdict`) blurred or hidden by default on every new capture.
-   - Allow single-click reveal per word card as well as a global "Reveal All / Hide All" toggle.
+   - Segment sentences and generate hiragana readings, furigana, Hepburn romaji, and POS metadata (`pykakasi` + `jamdict`, with optional `fugashi`/`unidic-lite` when installed).
+   - Render token cards with surface form, base form, reading, romaji, and color-coded part of speech.
+4. **FR-04 — Active-Recall Masking & Adaptive Furigana:**
+   - Keep English definitions blurred/hidden by default in **Companion Learn**, with per-card click reveal, global `Reveal All / Hide All`, and `✓ I Know This` tracking (`learning_progress.json`) that fades furigana on mastered words.
 5. **FR-05 — Grammar & Katakana Hints:**
-   - Provide concise hover/click grammar explanations for common particles (`は`, `が`, `を`, `に`, `で`, `も`, `へ`, `から`, `まで`, `の`, `と`).
-   - Flag katakana loanwords and show their likely English origin alongside dictionary results.
+   - Provide concise grammar explanations for common particles (`は`, `が`, `を`, `に`, `で`, `も`, `へ`, `から`, `まで`, `の`, `と`) and flag katakana loanwords alongside dictionary results.
 6. **FR-06 — Multi-Game Glossary Profiles (`glossaries/`):**
-   - Manage multiple JSON glossary files (e.g., `general.json` plus user-created game profiles) via a top-bar profile dropdown and `+ New Profile` button.
-   - Perform longest-match pre-tokenization against the active profile + `general.json` so multi-kanji character names, skills, and lore terms stay grouped as single tokens instead of splitting.
-   - Provide an inline `+ Add to Glossary` action on any token or highlighted text span to save custom readings and meanings to the active profile on the fly.
+   - Ship cleanly with only `glossaries/general.json` (`Default (General)`). Support creating per-game profiles, longest-match pre-tokenization, inline `+ Add to Glossary`, and on-demand starter glossary import.
 7. **FR-07 — Audio Pronunciation (TTS):**
-   - Include audio playback buttons (using local Windows TTS `pyttsx3` or `edge-tts`) to pronounce either the full captured sentence or individual words.
+   - Play pronunciation for full sentences or individual words (`edge-tts` cached or local `pyttsx3` fallback).
 8. **FR-08 — Vocabulary Bank:**
-   - Allow one-click saving of any word (surface form, base form, reading, romaji, meaning, full source sentence, and active game profile tag) into persistent local storage (`saved_vocab.csv`).
+   - One-click save of words (surface, base form, reading, romaji, meaning, source sentence, and profile tag) into persistent `data/saved_vocab.csv`.
 9. **FR-09 — Spaced-Repetition Quiz & Anki Export:**
-   - Include a dedicated "Study / Quick Quiz" tab that tests saved words using spaced-repetition flashcards (filterable by game profile or all profiles) and provides a one-click Anki-compatible CSV export.
+   - Dedicated **Quiz** tab using SM-2 flashcards (filterable by profile or all profiles) with one-click Anki-compatible CSV export.
+10. **FR-10 — Monitor 1 Click-Through HUD Overlay & Smart Window Picker:**
+    - Render a double-buffered Win32 GDI click-through always-on-top overlay (`Alt + O`) excluded from capture (`WDA_EXCLUDEFROMCAPTURE`).
+    - Support `Cover` vs `Above` label placement, adjustable opacity (`55%–100%`), strict speaker toggle, `DB / Live matches only` mode, auto-fit non-overlapping boxes, right-edge icon trimming, Smart Auto-Detect window tracking (skipping browsers/launchers), manual window override, and `Hide on Alt+Tab`.
+11. **FR-11 — Translation Database Sync & Self-Learning Memory:**
+    - Sync read-only validated/sanitized `.sqlite` translation DBs from public Google Drive folders or local upload, with text normalization, `{n}`/`{player}`/`{s}` templates, trigram/fuzzy recovery, `✎ Fix` personal overrides, auto-learned OCR fixes (`learned_memory.sqlite`), persistent 32×18 Menu Recall (`menu_recall_cache.json`), and `SceneLayoutLearner` (`v3`).
+    - Support an optional, off-by-default fallback translator (Ollama/OpenAI-compatible or DeepL) with masked API keys.
+12. **FR-12 — Smart Launcher, Resource Monitoring & Lifecycle:**
+    - First-run Microsoft-signed WPF setup card (`ui/launcher_ui.ps1`), windowless daily launch via PSF-signed `pythonw.exe` + offline splash (`ui/splash.html`), `LexiLens.lnk` desktop shortcut, `Start-LexiLens-Console.bat`, and in-place allowlisted GitHub updater (`Update-LexiLens.bat` / exit code `42` restart) preserving `data/`, `glossaries/`, `logs/`, `.tools/`, and `.venv/`.
+    - Live Task-Manager-style CPU% & RAM MB monitor (`kernel32.dll`/`psapi.dll`), **Eco / Balanced / Fast** performance modes, `BELOW_NORMAL_PRIORITY_CLASS`, and Option 1 **Auto-Quit on Window Close** (`3.5s` reload grace) + Navigation Rail Quit button.
+13. **FR-13 — Privacy-Redacted Diagnostics, Bug Snapshot & Flight Recorder:**
+    - Opt-in in-app **Live Console** (`` Ctrl + ` ``) with `ALL/INFO/WARN/ERROR` filtering, search, Pause/Resume, and Clear (zero gameplay overhead when closed).
+    - Manual-only **Bug Snapshot (`Alt + B`)** and **Session Flight Recorder (`Alt + Shift + B`)** saving redacted `.zip` bundles (`timeline.jsonl` + up to 30 `2×` downscaled annotated keyframes, 5-minute cap) locally under `logs/`.
 
 ## 4. Non-Functional Requirements
-- **NFR-01 — Multi-Monitor & High-DPI Awareness:** Screen capture coordinates must handle Windows multi-monitor virtual desktop offsets and mixed DPI scaling accurately.
-- **NFR-02 — Ergonomic Dark-Mode UI:** Use a modern dark-mode interface (CustomTkinter or PySide6, or a clean local web UI if better suited for dual desktop/cloud operation) designed for comfortable reading on a secondary monitor alongside games.
-- **NFR-03 — Modular Codebase:** Organize the project into clean, maintainable modules (e.g., `main.py`, `ocr_engine.py`, `nlp_analyzer.py`, `glossary_manager.py`, `quiz_manager.py`, `ui/`) along with `requirements.txt` and `README.md`.
+
+- **NFR-01 — Multi-Monitor & High-DPI Awareness:** Screen capture and overlay coordinates handle Windows multi-monitor virtual desktop offsets and Per-Monitor DPI V2 scaling accurately.
+- **NFR-02 — Dual-Theme Material 3 Studio UI:** Provide a responsive local web UI (`ui/`, Dark & Light themes, zero external CDNs) served on `127.0.0.1` via FastAPI with full **Starlette fallback parity**, rendered in a chromeless `--app` desktop window (Edge/Chrome/`pywebview`).
+- **NFR-03 — Modular, Tested Codebase:** Keep concerns separated across clean Python modules with automated pytest coverage isolated via `tmp_path`, and CRLF line endings on all `.bat` and `.ps1` scripts.
+- **NFR-04 — Windows 11 Smart App Control Compliance:** Require zero unsigned binaries (`.exe`/`.pyd`/`.dll`/`.vbs`) on the default launch path; keep core runtime at `0% AI / 0% GPU`.
+- **NFR-05 — Local-First Privacy & Default Export Redaction:** Zero telemetry or auto-uploads. Default-enable bottom-corner UID masking, OCR bounding-box masking (UID/UUID/Player Name), and text scrubbing for `player_name` (`[PLAYER]`), `UID:`/`UUID:` (`UID:[REDACTED]`), bare RFC-4122 UUIDs (`[UUID]`), 9–14 digit IDs (`[UID]`), and OS user home paths (`C:\Users\[USER]`, `/home/[USER]`) across snapshots, recordings, diagnostics ZIPs, Quick Reports, and clipboard log copies.

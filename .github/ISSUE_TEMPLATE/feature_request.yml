@@ -1,0 +1,28 @@
+name: Feature Request
+description: Suggest an improvement, new game preset, OCR/overlay enhancement, or study feature.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the pain point or workflow you want to improve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you'd like the feature to work.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Compatibility Check
+      options:
+        - label: Compatible with external optical capture only (no game memory reading/injection)
+        - label: Keeps Windows 11 Smart App Control compatibility (no unsigned binaries required)

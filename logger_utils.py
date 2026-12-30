@@ -173,7 +173,17 @@ def _percentile(sorted_vals: List[float], pct: float) -> float:
 
 
 _UID_SCRUB_RE = re.compile(r"(?:UID|Uの|UUID)\s*[:：=]?\s*[0-9A-Za-z\-]{6,}", re.I)
+_RFC_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
 _LONG_UID_DIGITS_RE = re.compile(r"(?<!\d)\d{9,14}(?!\d)")
+_WIN_USER_PATH_RE = re.compile(
+    r"([A-Za-z]:)(\\\\|\\|/)Users\2(?!(?:Public|Default(?:\s+User)?|All\s+Users|\[USER\]|\[PLAYER\])(?:\2|$))([^\\/'\"\s<>|?*:]+)",
+    re.I,
+)
+_POSIX_USER_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(/(?:home|Users))/(?!(?:Public|Shared|\[USER\]|\[PLAYER\])(?:/|$))([^/\\'\"\s<>|?*:]+)"
+)
 
 
 def redact_sensitive_text(
@@ -181,8 +191,9 @@ def redact_sensitive_text(
     player_name: str = "",
     redact_uid: bool = True,
     redact_player: bool = True,
+    redact_paths: bool = True,
 ) -> str:
-    """Scrub in-game UID/UUID numbers and player name from exported text/logs."""
+    """Scrub in-game UID/UUID numbers, bare RFC-4122 UUIDs, player name, and OS user paths."""
     out = str(text or "")
     if not out:
         return out
@@ -191,7 +202,11 @@ def redact_sensitive_text(
         out = re.sub(re.escape(clean_player), "[PLAYER]", out, flags=re.I)
     if redact_uid:
         out = _UID_SCRUB_RE.sub("UID:[REDACTED]", out)
+        out = _RFC_UUID_RE.sub("[UUID]", out)
         out = _LONG_UID_DIGITS_RE.sub("[UID]", out)
+    if redact_paths and (redact_uid or redact_player):
+        out = _WIN_USER_PATH_RE.sub(r"\1\2Users\2[USER]", out)
+        out = _POSIX_USER_PATH_RE.sub(r"\1/[USER]", out)
     return out
 
 
@@ -547,7 +562,7 @@ def draw_debug_boxes_png(
         for reg in raw_regions or []:
             r_txt = str(reg.get("text") or "")
             should_mask = (
-                (redact_uid and bool(_UID_SCRUB_RE.search(r_txt) or _LONG_UID_DIGITS_RE.search(r_txt)))
+                (redact_uid and bool(_UID_SCRUB_RE.search(r_txt) or _RFC_UUID_RE.search(r_txt) or _LONG_UID_DIGITS_RE.search(r_txt)))
                 or (redact_player and len(clean_player) >= 2 and clean_player in r_txt.lower())
             )
             if not should_mask:
@@ -1109,7 +1124,7 @@ class SessionRecorder:
         self,
         *,
         logs_dir: Path = LOGS_DIR,
-        version: str = "1.4.3",
+        version: str = "1.4.4",
         status_snapshot: Optional[Dict[str, Any]] = None,
         player_name: str = "",
         redact_uid: bool = True,
@@ -1125,7 +1140,7 @@ class SessionRecorder:
             self._events.clear()
             self._keyframes.clear()
 
-        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.3"))
+        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.4"))
         ts_str = datetime.now().strftime("%Y%m%d-%H%M%S")
         filename = f"lexilens-session-v{ver}-{ts_str}.zip"
 

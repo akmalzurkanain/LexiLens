@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a bug in LexiLens (OCR, overlay alignment, startup, updater, or privacy redaction).
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Privacy reminder:** keep both privacy redaction checkboxes enabled in **Settings & Privacy** and double-check any screenshots before attaching them to a public issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: LexiLens Version
+      description: Shown in the top bar (e.g. v1.4.4).
+      placeholder: v1.4.4
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: OS & Window Mode
+      description: e.g. Windows 11 (Smart App Control ON), Borderless Windowed 1920x1080
+      placeholder: Windows 11, Borderless Windowed, 1920x1080
+    validations:
+      required: true
+
+  - type: input
+    id: game
+    attributes:
+      label: Game / Preset (optional)
+      placeholder: e.g. Generic (Full Screen) or Azur Promilia (JP)
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Launch game and press Start Live Overlay
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Quick Report / Bug Snapshot / Recording (optional)
+      description: Paste your redacted Quick Report (from Live Console Ctrl+`) or attach a redacted Alt+B snapshot / Alt+Shift+B recording .zip after reviewing PNGs.
+      render: text

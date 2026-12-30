@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LexiLens v1.4.3 — Game &amp; Media Companion</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.4.3" />
+  <title>LexiLens v1.4.4 — Game &amp; Media Companion</title>
+  <link rel="stylesheet" href="/static/styles.css?v=1.4.4" />
 </head>
 <body class="m3-body">
   <div class="m3-app-shell">
@@ -72,7 +72,7 @@
         <div class="topbar-left">
           <div class="brand">
             <span class="brand-title" id="pageTitle">Live Overlay</span>
-            <span id="appVersionBadge" class="version-badge" title="Installed LexiLens version">v1.4.3</span>
+            <span id="appVersionBadge" class="version-badge" title="Installed LexiLens version">v1.4.4</span>
             <span id="liveStatusPill" class="status-dot-pill" title="Monitor 1 → Monitor 2 Live Sync">
               <span class="dot"></span>
               <span id="liveStatusText">Live</span>
@@ -491,16 +491,16 @@
               </div>
               <label class="m3-field-stack">
                 <span>Player Name / UUID (for <code>{player}</code> lines, max 48 chars)</span>
-                <input type="text" id="hudPlayerNameInput" class="text-input" maxlength="48" placeholder="e.g. Akmal or 550e8400-e29b..." />
+                <input type="text" id="hudPlayerNameInput" class="text-input" maxlength="48" placeholder="e.g. Traveler or 550e8400-e29b..." />
               </label>
               <div class="hud-checks">
                 <label class="switch-label" title="Masks bottom-left and bottom-right UID watermark corners on Bug Snapshot PNGs">
                   <input type="checkbox" id="hudRedactUidCheck" checked />
                   <span>Auto-redact in-game UID watermarks in Bug Snapshots</span>
                 </label>
-                <label class="switch-label" title="Replaces player name and long UID numbers with [PLAYER] / [UID] in exported JSON & logs">
+                <label class="switch-label" title="Replaces player name, UID/UUIDs, and local OS user paths with [PLAYER] / [UID] / [UUID] / [USER] in exported logs & JSON">
                   <input type="checkbox" id="hudRedactPlayerCheck" checked />
-                  <span>Scrub player name &amp; UID from exported logs &amp; JSON</span>
+                  <span>Scrub player name, UID/UUID &amp; user paths from exported logs &amp; JSON</span>
                 </label>
               </div>
               <div class="m3-privacy-well" id="privacyRedactionPreview">
@@ -509,7 +509,8 @@
                   <span id="privacyStatusTag" class="source-pill">Protected</span>
                 </div>
                 <div class="m3-privacy-line">frame_debug.json: Welcome, <span id="prevPlayerText">[PLAYER]</span>!</div>
-                <div class="m3-privacy-line">corner watermark: <span id="prevUidText">UID:[REDACTED]</span></div>
+                <div class="m3-privacy-line">corner &amp; UUID: <span id="prevUidText">UID:[REDACTED] &middot; [UUID]</span></div>
+                <div class="m3-privacy-line">log path: <span id="prevPathText">C:\Users\[USER]\Desktop\LexiLens</span></div>
               </div>
             </div>
           </div>
@@ -726,6 +727,6 @@
 
   <div id="toastContainer" class="toast-container"></div>
   <audio id="ttsAudioPlayer" hidden></audio>
-  <script src="/static/app.js?v=1.4.3"></script>
+  <script src="/static/app.js?v=1.4.4"></script>
 </body>
 </html>

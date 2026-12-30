@@ -20,7 +20,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.4.3"
+APP_VERSION = "1.4.4"
 GITHUB_REPO = "akmalzurkanain/LexiLens"
 USER_AGENT = f"LexiLens/{APP_VERSION}"
 MAX_UPDATE_ZIP_BYTES = 25 * 1024 * 1024  # 25 MB safety cap
@@ -29,7 +29,17 @@ PROTECTED_TOP_DIRS = frozenset(
     {"data", "glossaries", "logs", ".tools", ".venv", ".git", "__pycache__"}
 )
 ALLOWED_TOP_FILES = frozenset(
-    {"README.md", "BRD.md", "requirements.txt", "pyproject.toml"}
+    {
+        "README.md",
+        "BRD.md",
+        "LICENSE",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "PRIVACY.md",
+        "SECURITY.md",
+        "requirements.txt",
+        "pyproject.toml",
+    }
 )
 ALLOWED_TOP_EXTS = frozenset({".py", ".bat", ".ps1"})
 ALLOWED_SUBDIRS = frozenset({"ui", "tests"})

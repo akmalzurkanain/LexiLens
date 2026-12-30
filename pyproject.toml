@@ -1,3 +1,16 @@
+[project]
+name = "lexilens"
+version = "1.4.4"
+description = "Local-first, anti-cheat-safe Japanese game & media active-recall learning companion and Monitor 1 HUD overlay for Windows 11."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+
+[project.urls]
+Repository = "https://github.com/akmalzurkanain/LexiLens"
+Releases = "https://github.com/akmalzurkanain/LexiLens/releases"
+Issues = "https://github.com/akmalzurkanain/LexiLens/issues"
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

@@ -112,6 +112,7 @@ function updatePrivacyRedactionPreview() {
   const redactPlayer = !$("hudRedactPlayerCheck") || $("hudRedactPlayerCheck").checked;
   const pEl = $("prevPlayerText");
   const uEl = $("prevUidText");
+  const pathEl = $("prevPathText");
   const tag = $("privacyStatusTag");
   if (pEl) {
     pEl.innerHTML = redactPlayer
@@ -120,12 +121,39 @@ function updatePrivacyRedactionPreview() {
   }
   if (uEl) {
     uEl.innerHTML = redactUid
-      ? `<span class="m3-redact-chip">UID:[REDACTED]</span>`
-      : "UID: 100482913";
+      ? `<span class="m3-redact-chip">UID:[REDACTED]</span> &middot; <span class="m3-redact-chip">[UUID]</span>`
+      : "UID: 100482913 &middot; 550e8400-...";
+  }
+  if (pathEl) {
+    pathEl.innerHTML = (redactUid || redactPlayer)
+      ? `<span class="m3-redact-chip">C:\\Users\\[USER]\\Desktop\\LexiLens</span>`
+      : "C:\\Users\\Player\\Desktop\\LexiLens";
   }
   if (tag) {
     tag.textContent = (redactUid && redactPlayer) ? "Protected" : "Partial";
   }
+}
+
+function redactTextForClipboard(rawText) {
+  let out = String(rawText || "");
+  if (!out) return out;
+  const playerName = ($("hudPlayerNameInput") && $("hudPlayerNameInput").value.trim()) || "";
+  const redactUid = !$("hudRedactUidCheck") || $("hudRedactUidCheck").checked;
+  const redactPlayer = !$("hudRedactPlayerCheck") || $("hudRedactPlayerCheck").checked;
+  if (redactPlayer && playerName.length >= 2) {
+    const escaped = playerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(escaped, "gi"), "[PLAYER]");
+  }
+  if (redactUid) {
+    out = out.replace(/(?:UID|Uの|UUID)\s*[:：=]?\s*[0-9A-Za-z\-]{6,}/gi, "UID:[REDACTED]");
+    out = out.replace(/\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g, "[UUID]");
+    out = out.replace(/(?<!\d)\d{9,14}(?!\d)/g, "[UID]");
+  }
+  if (redactUid || redactPlayer) {
+    out = out.replace(/([A-Za-z]:)(\\\\|\\|\/)Users\2(?!(?:Public|Default(?:\s+User)?|All\s+Users|\[USER\]|\[PLAYER\])(?:\2|$))([^\\/'\"\s<>|?*:]+)/gi, "$1$2Users$2[USER]");
+    out = out.replace(/(?<![A-Za-z0-9_])(\/(?:home|Users))\/(?!(?:Public|Shared|\[USER\]|\[PLAYER\])(?:\/|$))([^/\\'\"\s<>|?*:]+)/g, "$1/[USER]");
+  }
+  return out;
 }
 
 function switchTab(tabName) {
@@ -1889,14 +1917,15 @@ function bindEvents() {
   $("refreshLogsBtn").addEventListener("click", loadLogsModal);
 
   $("copyLogsBtn").addEventListener("click", async () => {
-    const text =
+    const rawText =
       `=== RUNTIME LOG (${$("runtimeLogPath").textContent}) ===\n` +
       `${$("runtimeLogContent").textContent}\n\n` +
       `=== INSTALL LOG (${$("installLogPath").textContent}) ===\n` +
       `${$("installLogContent").textContent}\n`;
+    const text = redactTextForClipboard(rawText);
     try {
       await navigator.clipboard.writeText(text);
-      showToast("Copied raw logs to clipboard");
+      showToast("Copied redacted logs to clipboard");
     } catch (_) {
       showToast("Could not access clipboard");
     }

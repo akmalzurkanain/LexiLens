@@ -3592,7 +3592,7 @@ def test_v140_m3_studio_ui_assets_theme_privacy_controls_and_legacy_ids_preserve
 ) -> None:
     home = hud_client.get("/").text
     assert 'data-theme="dark"' in home
-    assert "v1.4.3" in home
+    assert "v1.4.4" in home
     for elem_id in (
         'id="themeToggleBtn"',
         'id="quickSnapshotBtn"',
@@ -3808,7 +3808,7 @@ def test_v141_menu_recall_no_unboundlocal_and_topdown_bmp_and_flight_recorder(
     )
     saved = sr.stop_and_save(
         logs_dir=tmp_path,
-        version="1.4.3",
+        version="1.4.4",
         player_name="TestPlayer",
         redact_uid=True,
         redact_player=True,
@@ -3866,7 +3866,7 @@ def test_v142_api_status_cors_and_no_cache_headers(hud_client: TestClient) -> No
         assert resp.status_code == 200
         assert resp.headers.get("access-control-allow-origin") == "*"
         assert "no-store" in (resp.headers.get("cache-control") or "").lower()
-        assert resp.json().get("version") == "1.4.3"
+        assert resp.json().get("version") == "1.4.4"
 
 
 def test_v142_win32_pid_stats_never_raises_on_ctypes_failure(
@@ -3894,14 +3894,14 @@ def test_v142_launcher_bat_parenthesized_crlf_and_splash_fallback() -> None:
     assert b"\r\n" in bat_bytes
     assert b"\n" not in bat_bytes.replace(b"\r\n", b"")
     bat_text = bat_bytes.decode("utf-8")
-    assert "v1.4.3" in bat_text
+    assert "v1.4.4" in bat_text
     assert "LEXILENS_SUPERVISED" not in bat_text
     assert ":launch_loop" not in bat_text
     assert "(\r\n    \"%PY_EXE%\" desktop_app.py --console" in bat_text
     assert "exit /b\r\n)" in bat_text
 
     splash_text = (root / "ui" / "splash.html").read_text(encoding="utf-8")
-    assert '"1.4.3"' in splash_text
+    assert '"1.4.4"' in splash_text
     assert 'mode: "no-cors"' in splash_text
     assert "redirectToApp" in splash_text
 
@@ -3932,7 +3932,7 @@ def test_v143_no_trailing_backslash_quote_in_bat_and_updater_sanitizes_root(
         captured["root"] = app_root
         return {
             "previous_version": "1.4.1",
-            "latest_version": "1.4.3",
+            "latest_version": "1.4.4",
             "updated_count": 3,
             "preserved": ["data/"],
         }
@@ -3941,3 +3941,110 @@ def test_v143_no_trailing_backslash_quote_in_bat_and_updater_sanitizes_root(
     rc = app_updater._main(["--apply", "--root", str(tmp_path) + "\""])
     assert rc == 0
     assert captured["root"] == tmp_path
+
+
+def test_v144_uuid_and_user_path_redaction_and_oss_docs_tally(
+    hud_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    import io
+    import zipfile
+    import app_updater
+    from logger_utils import SessionRecorder, draw_debug_boxes_png, redact_sensitive_text
+    from ocr_engine import SimpleRGBImage
+
+    bare_uuid = "550e8400-e29b-41d4-a716-446655440000"
+    raw = (
+        f"prefixed UUID: {bare_uuid} | bare={bare_uuid} | "
+        r"win1=C:\Users\alice\Desktop\LexiLens | "
+        r"win2=C:\\Users\\alice\\Desktop\LexiLens | "
+        "uri=file:///C:/Users/alice/LexiLens | "
+        "pub=C:\\Users\\Public\\Desktop\\LexiLens.lnk | "
+        "posix=/home/alice/LexiLens | mac=/Users/alice/LexiLens"
+    )
+    scrubbed = redact_sensitive_text(raw, player_name="", redact_uid=True, redact_player=True)
+    assert bare_uuid not in scrubbed
+    assert "UID:[REDACTED]" in scrubbed
+    assert "bare=[UUID]" in scrubbed
+    assert "alice" not in scrubbed.lower()
+    assert r"C:\Users\[USER]\Desktop\LexiLens" in scrubbed
+    assert r"C:\\Users\\[USER]\\Desktop\LexiLens" in scrubbed
+    assert "file:///C:/Users/[USER]/LexiLens" in scrubbed
+    assert r"C:\Users\Public\Desktop\LexiLens.lnk" in scrubbed
+    assert "/home/[USER]/LexiLens" in scrubbed
+    assert "/Users/[USER]/LexiLens" in scrubbed
+
+    # draw_debug_boxes_png blacks out bare RFC-4122 UUID OCR box even with empty player_name
+    img = SimpleRGBImage((200, 100), bytes([180, 180, 180] * (200 * 100)))
+    png_bytes = draw_debug_boxes_png(
+        image=img,
+        raw_regions=[{"text": bare_uuid, "box": [40, 20, 80, 20]}],
+        redact_uid=True,
+        redact_player=True,
+        player_name="",
+    )
+    decoded = SimpleRGBImage.from_bytes(png_bytes)
+    w, h = decoded.size
+    center_off = (30 * w + 80) * 3
+    assert tuple(decoded.rgb_bytes[center_off : center_off + 3]) == (8, 10, 14)
+
+    # SessionRecorder scrubs bare UUIDs and user paths in timeline.jsonl and bundled logs
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True)
+    (logs_dir / "runtime.log").write_text(
+        f"path=C:\\Users\\alice\\Desktop\\LexiLens id={bare_uuid}\n", encoding="utf-8"
+    )
+    (logs_dir / "install.log").write_text(
+        "install dir C:\\Users\\alice\\Desktop\\LexiLens\n", encoding="utf-8"
+    )
+    sr = SessionRecorder(max_keyframes=2, max_duration_sec=60.0, min_keyframe_interval_sec=0.0)
+    sr.start()
+    sr.record_event(
+        image=img,
+        source="auto_watch",
+        raw_regions=[{"text": f"token {bare_uuid}", "box": [40, 20, 80, 20]}],
+        overlay_covers=[{"x": 40, "y": 20, "w": 80, "h": 20, "kind": "hud", "text": bare_uuid}],
+        overlay_rect={"left": 0, "top": 0, "width": 200, "height": 100},
+    )
+    saved = sr.stop_and_save(
+        logs_dir=logs_dir,
+        version=app_updater.APP_VERSION,
+        player_name="",
+        redact_uid=True,
+        redact_player=True,
+    )
+    with zipfile.ZipFile(io.BytesIO(Path(saved["path"]).read_bytes())) as zf:
+        tl = zf.read("timeline.jsonl").decode("utf-8")
+        rt = zf.read("runtime.log").decode("utf-8")
+        inst = zf.read("install.log").decode("utf-8")
+        for blob in (tl, rt, inst):
+            assert bare_uuid not in blob
+            assert "alice" not in blob.lower()
+        assert "[UUID]" in tl and "[UUID]" in rt
+        assert "[USER]" in rt and "[USER]" in inst
+
+    # Public OSS docs, neutral UI placeholder, glossary hygiene, CRLF & version tally
+    root = Path(__file__).resolve().parent.parent
+    index_html = (root / "ui" / "index.html").read_text(encoding="utf-8")
+    assert "Akmal" not in index_html
+    assert 'id="prevPathText"' in index_html
+    assert sorted(p.name for p in (root / "glossaries").iterdir()) == ["general.json"]
+    for rel in (
+        "Start-LexiLens.bat",
+        "Start-LexiLens-Console.bat",
+        "Update-LexiLens.bat",
+        "Build-Windows-Exe.bat",
+        "ui/launcher_ui.ps1",
+    ):
+        raw_script = (root / rel).read_bytes()
+        assert b"\r\n" in raw_script and b"\n" not in raw_script.replace(b"\r\n", b""), f"CRLF failed: {rel}"
+
+    for doc in ("LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "PRIVACY.md", "SECURITY.md"):
+        assert doc in app_updater.ALLOWED_TOP_FILES
+        assert (root / doc).is_file()
+    assert app_updater.APP_VERSION == "1.4.4"
+    assert 'version = "1.4.4"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "v1.4.4" in (root / "README.md").read_text(encoding="utf-8")
+    assert "## [1.4.4]" in (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert hud_client.get("/api/status").json()["version"] == "1.4.4"
+
