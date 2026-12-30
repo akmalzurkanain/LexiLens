@@ -152,7 +152,7 @@
 
     const params = new URLSearchParams(window.location.search);
     const port = params.get("port") || "8000";
-    const ver = params.get("v") || "1.4.1";
+    const ver = params.get("v") || "1.4.2";
     const baseUrl = `http://127.0.0.1:${port}`;
     const bar = document.getElementById("bar");
     const statusMsg = document.getElementById("statusMsg");
@@ -162,8 +162,22 @@
 
     let startedAt = Date.now();
     let timer = null;
+    let redirecting = false;
+
+    function redirectToApp() {
+      if (redirecting) return;
+      redirecting = true;
+      clearInterval(timer);
+      bar.style.width = "100%";
+      bar.style.background = "var(--ok)";
+      s2.className = "done";
+      s3.className = "done";
+      statusMsg.textContent = "Ready!";
+      window.location.replace(`${baseUrl}/?v=${encodeURIComponent(ver)}`);
+    }
 
     function tick() {
+      if (redirecting) return;
       const elapsed = (Date.now() - startedAt) / 1000;
       if (elapsed > 1.0) {
         statusMsg.textContent = "Loading dictionary & translation DB…";
@@ -181,18 +195,19 @@
         statusMsg.textContent = "Startup timed out";
         return;
       }
-      fetch(`${baseUrl}/api/status?t=${Date.now()}`, { cache: "no-store" })
+      const probeUrl = `${baseUrl}/api/status?t=${Date.now()}`;
+      fetch(probeUrl, { cache: "no-store" })
         .then((res) => {
           if (!res.ok) throw new Error("not ready");
-          clearInterval(timer);
-          bar.style.width = "100%";
-          bar.style.background = "var(--ok)";
-          s2.className = "done";
-          s3.className = "done";
-          statusMsg.textContent = "Ready!";
-          window.location.replace(`${baseUrl}/?v=${encodeURIComponent(ver)}`);
+          redirectToApp();
         })
-        .catch(() => {});
+        .catch(() => {
+          if (elapsed > 2.5 && !redirecting) {
+            fetch(probeUrl, { mode: "no-cors", cache: "no-store" })
+              .then(() => redirectToApp())
+              .catch(() => {});
+          }
+        });
     }
 
     function startPolling() {

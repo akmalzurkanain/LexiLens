@@ -3592,7 +3592,7 @@ def test_v140_m3_studio_ui_assets_theme_privacy_controls_and_legacy_ids_preserve
 ) -> None:
     home = hud_client.get("/").text
     assert 'data-theme="dark"' in home
-    assert "v1.4.1" in home
+    assert "v1.4.2" in home
     for elem_id in (
         'id="themeToggleBtn"',
         'id="quickSnapshotBtn"',
@@ -3808,7 +3808,7 @@ def test_v141_menu_recall_no_unboundlocal_and_topdown_bmp_and_flight_recorder(
     )
     saved = sr.stop_and_save(
         logs_dir=tmp_path,
-        version="1.4.1",
+        version="1.4.2",
         player_name="TestPlayer",
         redact_uid=True,
         redact_player=True,
@@ -3854,4 +3854,55 @@ def test_v141_api_parity_and_option1_auto_quit_grace(
     assert app_main.runtime.has_active_ui_or_grace(grace_sec=3.5) is False
     monkeypatch.setattr(app_main.runtime, "_restart_requested", True)
     assert app_main.runtime.has_active_ui_or_grace(grace_sec=3.5) is True
+
+
+def test_v142_api_status_cors_and_no_cache_headers(hud_client: TestClient) -> None:
+    """file:// splash screen must be allowed to read /api/status on both FastAPI and Starlette."""
+    import main as app_main
+
+    star_client = TestClient(app_main._create_starlette_app())
+    for client in (hud_client, star_client):
+        resp = client.get("/api/status")
+        assert resp.status_code == 200
+        assert resp.headers.get("access-control-allow-origin") == "*"
+        assert "no-store" in (resp.headers.get("cache-control") or "").lower()
+        assert resp.json().get("version") == "1.4.2"
+
+
+def test_v142_win32_pid_stats_never_raises_on_ctypes_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    import logger_utils
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("simulated WinDLL failure")
+
+    monkeypatch.setattr(ctypes, "WinDLL", _boom, raising=False)
+    assert logger_utils._read_win32_pid_stats(12345) == (0.0, 0)
+
+    monkeypatch.setattr(logger_utils.sys, "platform", "win32")
+    mon = logger_utils.ProcessResourceMonitor(min_interval_sec=0.0)
+    snap = mon.sample(extra_pids=[99999], force=True)
+    assert isinstance(snap["cpu_percent"], float)
+    assert isinstance(snap["ram_mb"], float)
+
+
+def test_v142_launcher_bat_parenthesized_crlf_and_splash_fallback() -> None:
+    root = Path(__file__).resolve().parent.parent
+    bat_bytes = (root / "Start-LexiLens.bat").read_bytes()
+    assert b"\r\n" in bat_bytes
+    assert b"\n" not in bat_bytes.replace(b"\r\n", b"")
+    bat_text = bat_bytes.decode("utf-8")
+    assert "v1.4.2" in bat_text
+    assert "LEXILENS_SUPERVISED" not in bat_text
+    assert ":launch_loop" not in bat_text
+    assert "(\r\n    \"%PY_EXE%\" desktop_app.py --console" in bat_text
+    assert "exit /b\r\n)" in bat_text
+
+    splash_text = (root / "ui" / "splash.html").read_text(encoding="utf-8")
+    assert '"1.4.2"' in splash_text
+    assert 'mode: "no-cors"' in splash_text
+    assert "redirectToApp" in splash_text
+
 

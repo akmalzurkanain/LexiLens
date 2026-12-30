@@ -47,7 +47,7 @@ if (-not (Test-Path $LogsDir)) {
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="LexiLens Setup" Foreground="#F1F5F9" FontSize="15" FontWeight="SemiBold"/>
                         <Border CornerRadius="6" Background="#242936" Padding="6,1" Margin="8,0,0,0" VerticalAlignment="Center">
-                            <TextBlock Text="v1.4.1" Foreground="#93C5FD" FontSize="11" FontFamily="Consolas"/>
+                            <TextBlock Text="v1.4.2" Foreground="#93C5FD" FontSize="11" FontFamily="Consolas"/>
                         </Border>
                     </StackPanel>
                     <TextBlock Text="Preparing your local Japanese companion" Foreground="#94A3B8" FontSize="12" Margin="0,2,0,0"/>
@@ -228,7 +228,7 @@ $workerScript = {
             Get-ChildItem -Path $sitePkgs -Recurse -Include '*.pyd','*.dll' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
         }
 
-        Set-Content -LiteralPath $StampFile -Value "v1.4.1 $(Get-Date -Format 's')" -Encoding UTF8
+        Set-Content -LiteralPath $StampFile -Value "v1.4.2 $(Get-Date -Format 's')" -Encoding UTF8
 
         # Create clean LexiLens.lnk shortcut pointing directly to windowless pythonw.exe
         try {

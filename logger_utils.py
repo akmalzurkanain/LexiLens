@@ -130,6 +130,10 @@ def ensure_logging_configured() -> None:
         _LIVE_BUFFER_HANDLER.setFormatter(fmt)
         root_logger.addHandler(_LIVE_BUFFER_HANDLER)
 
+        uv_err_logger = logging.getLogger("uvicorn.error")
+        if file_handler not in uv_err_logger.handlers:
+            uv_err_logger.addHandler(file_handler)
+
     _CONFIGURED = True
 
 
@@ -718,51 +722,93 @@ def open_logs_folder() -> Tuple[bool, str]:
 
 def _read_win32_pid_stats(pid: int) -> Tuple[float, int]:
     """Return (cpu_seconds, working_set_bytes) for a Windows PID via kernel32/psapi."""
-    import ctypes
-    from ctypes import wintypes
-
-    class _FILETIME(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
-
-    class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-        _fields_ = [
-            ("cb", wintypes.DWORD),
-            ("PageFaultCount", wintypes.DWORD),
-            ("PeakWorkingSetSize", ctypes.c_size_t),
-            ("WorkingSetSize", ctypes.c_size_t),
-            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-            ("PagefileUsage", ctypes.c_size_t),
-            ("PeakPagefileUsage", ctypes.c_size_t),
-        ]
-
-    kernel32 = ctypes.windll.kernel32
-    psapi = ctypes.windll.psapi
-    own = pid == os.getpid()
-    handle = kernel32.GetCurrentProcess() if own else kernel32.OpenProcess(0x0400 | 0x0010, False, int(pid))
-    if not handle:
-        return 0.0, 0
     try:
-        ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
-        cpu_sec = 0.0
-        if kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
-            k_100ns = (kt.dwHighDateTime << 32) | kt.dwLowDateTime
-            u_100ns = (ut.dwHighDateTime << 32) | ut.dwLowDateTime
-            cpu_sec = (k_100ns + u_100ns) / 10_000_000.0
-        mem_bytes = 0
-        pmc = _PROCESS_MEMORY_COUNTERS()
-        pmc.cb = ctypes.sizeof(pmc)
-        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
-            mem_bytes = int(pmc.WorkingSetSize)
-        return cpu_sec, mem_bytes
-    finally:
-        if not own:
-            try:
-                kernel32.CloseHandle(handle)
-            except Exception:
-                pass
+        import ctypes
+        from ctypes import wintypes
+
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        get_mem_info = None
+        try:
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            get_mem_info = psapi.GetProcessMemoryInfo
+        except Exception:
+            if hasattr(kernel32, "K32GetProcessMemoryInfo"):
+                kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+                kernel32.K32GetProcessMemoryInfo.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
+                ]
+                get_mem_info = kernel32.K32GetProcessMemoryInfo
+
+        own = pid == os.getpid()
+        if own:
+            handle = kernel32.GetCurrentProcess()
+        else:
+            # PROCESS_QUERY_LIMITED_INFORMATION works reliably on Windows 11
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                handle = kernel32.OpenProcess(0x0400 | 0x0010, False, int(pid))
+        if not handle:
+            return 0.0, 0
+        try:
+            ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+            cpu_sec = 0.0
+            if kernel32.GetProcessTimes(
+                handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)
+            ):
+                k_100ns = (kt.dwHighDateTime << 32) | kt.dwLowDateTime
+                u_100ns = (ut.dwHighDateTime << 32) | ut.dwLowDateTime
+                cpu_sec = (k_100ns + u_100ns) / 10_000_000.0
+            mem_bytes = 0
+            if get_mem_info is not None:
+                pmc = _PROCESS_MEMORY_COUNTERS()
+                pmc.cb = ctypes.sizeof(pmc)
+                if get_mem_info(handle, ctypes.byref(pmc), pmc.cb):
+                    mem_bytes = int(pmc.WorkingSetSize)
+            return cpu_sec, mem_bytes
+        finally:
+            if not own:
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+    except Exception:
+        return 0.0, 0
 
 
 def _read_posix_self_stats() -> Tuple[float, int]:
@@ -1063,7 +1109,7 @@ class SessionRecorder:
         self,
         *,
         logs_dir: Path = LOGS_DIR,
-        version: str = "1.4.1",
+        version: str = "1.4.2",
         status_snapshot: Optional[Dict[str, Any]] = None,
         player_name: str = "",
         redact_uid: bool = True,
@@ -1079,7 +1125,7 @@ class SessionRecorder:
             self._events.clear()
             self._keyframes.clear()
 
-        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.1"))
+        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.2"))
         ts_str = datetime.now().strftime("%Y%m%d-%H%M%S")
         filename = f"lexilens-session-v{ver}-{ts_str}.zip"
 

@@ -2250,7 +2250,10 @@ def _create_starlette_app() -> Starlette:
         return FileResponse(index_path, headers=_NO_CACHE_HEADERS)
 
     async def status(_req: Request) -> JSONResponse:
-        return JSONResponse(runtime.handle_status())
+        return JSONResponse(
+            runtime.handle_status(),
+            headers={"Access-Control-Allow-Origin": "*", **_NO_CACHE_HEADERS},
+        )
 
     async def set_profile(req: Request) -> JSONResponse:
         body = await req.json()
@@ -2921,8 +2924,11 @@ def _create_fastapi_app() -> Any:
         return FileResponse(index_path, headers=_NO_CACHE_HEADERS)
 
     @fast.get("/api/status")
-    def get_status() -> Dict[str, Any]:
-        return runtime.handle_status()
+    def get_status() -> JSONResponse:
+        return JSONResponse(
+            runtime.handle_status(),
+            headers={"Access-Control-Allow-Origin": "*", **_NO_CACHE_HEADERS},
+        )
 
     @fast.post("/api/profile/active")
     def set_active_profile(req: ActiveProfileRequest) -> Dict[str, Any]:

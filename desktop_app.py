@@ -52,18 +52,21 @@ def _find_available_port(preferred: int = DEFAULT_PORT, wait_preferred_sec: floa
     return preferred
 
 
-def _wait_for_server(url: str, server_thread: threading.Thread, timeout_sec: float = 30.0) -> bool:
+def _wait_for_server(url: str, server_thread: threading.Thread, timeout_sec: float = 30.0) -> tuple[bool, str]:
     deadline = time.time() + timeout_sec
+    last_err = ""
     while time.time() < deadline:
         if not server_thread.is_alive():
-            return False
+            return False, last_err or "Server thread exited before becoming ready."
         try:
             with urllib.request.urlopen(f"{url}/api/status", timeout=1.5) as resp:
                 if resp.status == 200:
-                    return True
-        except Exception:
+                    return True, ""
+                last_err = f"HTTP {resp.status}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
             time.sleep(0.25)
-    return False
+    return False, last_err or "Timed out waiting for /api/status."
 
 
 def _find_chromium_app_binary() -> Optional[str]:
@@ -124,11 +127,16 @@ def _launch_chromium_window(
     )
 
 
-def _spawn_detached_restart(port: int) -> None:
+def _spawn_detached_restart(port: int, console: bool = False) -> None:
     cmd = [sys.executable, str(Path(__file__).resolve()), "--no-browser", "--port", str(port)]
+    if console:
+        cmd.append("--console")
     kwargs: Dict[str, Any] = {}
     if sys.platform == "win32":
-        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        if console:
+            flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        else:
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
         if flags:
             kwargs["creationflags"] = flags
     subprocess.Popen(cmd, **kwargs)
@@ -137,7 +145,13 @@ def _spawn_detached_restart(port: int) -> None:
 def _set_below_normal_priority() -> None:
     if sys.platform == "win32":
         try:
-            k32 = ctypes.windll.kernel32
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.GetCurrentProcess.argtypes = []
+            k32.SetPriorityClass.restype = wintypes.BOOL
+            k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
             k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00004000)
         except Exception:
             pass
@@ -181,7 +195,24 @@ def main() -> None:
     try:
         from app_updater import APP_VERSION
     except Exception:
-        APP_VERSION = "1.4.1"
+        APP_VERSION = "1.4.2"
+
+    launcher_log = None
+    try:
+        from logger_utils import get_logger
+
+        launcher_log = get_logger("launcher")
+        launcher_log.info(
+            "LexiLens v%s launcher starting (port=%d, headless=%s, console=%s, no_browser=%s, supervised=%s)",
+            APP_VERSION,
+            args.port,
+            is_headless,
+            args.console,
+            args.no_browser,
+            os.environ.get("LEXILENS_SUPERVISED") == "1",
+        )
+    except Exception:
+        launcher_log = None
 
     # Single-instance check: if LexiLens is already serving on args.port, just open/focus the UI window
     if not args.no_browser and _is_lexilens_running(args.port):
@@ -219,6 +250,8 @@ def main() -> None:
     try:
         import main as lexilens_server
     except Exception as exc:
+        if launcher_log is not None:
+            launcher_log.exception("Failed to import LexiLens server: %s", exc)
         detail = f"Failed to import LexiLens server:\n{exc}\n\nCheck logs\\runtime.log for details."
         _show_native_error("LexiLens Startup Error", detail)
         sys.exit(1)
@@ -263,15 +296,21 @@ def main() -> None:
         try:
             server.run()
         except Exception:
-            traceback.print_exc()
+            if launcher_log is not None:
+                launcher_log.exception("Uvicorn server crashed")
+            else:
+                traceback.print_exc()
 
     server_thread = threading.Thread(target=_run_server, daemon=True, name="lexilens-uvicorn")
     server_thread.start()
 
-    if not _wait_for_server(app_url, server_thread):
+    ready, wait_err = _wait_for_server(app_url, server_thread)
+    if not ready:
+        if launcher_log is not None:
+            launcher_log.error("Server failed readiness check on %s: %s", app_url, wait_err)
         _show_native_error(
             "LexiLens Startup Error",
-            f"LexiLens server did not start cleanly on {app_url}.\nCheck logs\\runtime.log for details.",
+            f"LexiLens server did not start cleanly on {app_url}.\nLast error: {wait_err}\n\nCheck logs\\runtime.log for details.",
         )
         sys.exit(1)
 
@@ -295,7 +334,7 @@ def main() -> None:
             if lifecycle_action["mode"] == "restart":
                 if os.environ.get("LEXILENS_SUPERVISED") == "1":
                     sys.exit(RESTART_EXIT_CODE)
-                _spawn_detached_restart(port)
+                _spawn_detached_restart(port, console=args.console)
             sys.exit(0)
         except Exception:
             pywebview_win["ref"] = None
@@ -315,7 +354,7 @@ def main() -> None:
 
     try:
         while server_thread.is_alive():
-            if not args.no_auto_quit and not lexilens_server.runtime.has_active_ui_or_grace(grace_sec=3.5):
+            if not args.no_auto_quit and not lexilens_server.runtime.has_active_ui_or_grace(grace_sec=6.0):
                 _on_lifecycle("close")
                 break
             time.sleep(0.5)
@@ -327,7 +366,7 @@ def main() -> None:
     if lifecycle_action["mode"] == "restart":
         if os.environ.get("LEXILENS_SUPERVISED") == "1":
             sys.exit(RESTART_EXIT_CODE)
-        _spawn_detached_restart(port)
+        _spawn_detached_restart(port, console=args.console)
         sys.exit(0)
     if lifecycle_action["mode"] == "close":
         sys.exit(0)

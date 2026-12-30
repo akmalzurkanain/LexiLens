@@ -20,7 +20,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 GITHUB_REPO = "akmalzurkanain/LexiLens"
 USER_AGENT = f"LexiLens/{APP_VERSION}"
 MAX_UPDATE_ZIP_BYTES = 25 * 1024 * 1024  # 25 MB safety cap

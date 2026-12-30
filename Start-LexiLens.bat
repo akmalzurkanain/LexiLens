@@ -117,28 +117,20 @@ if exist "%PY_DIR%\Lib\site-packages" (
 )
 
 :stamp_and_launch
-echo v1.4.1 > "%DEPS_STAMP%"
+echo v1.4.2 > "%DEPS_STAMP%"
 echo [%DATE% %TIME%] Installation check complete.>> "%INSTALL_LOG%"
 
-set "LEXILENS_SUPERVISED=1"
-set "LAUNCH_ARGS=--console"
-:launch_loop
 echo.
-echo Launching LexiLens desktop window...
+echo Launching LexiLens desktop window ^(Console mode^)...
 echo Runtime ^& OCR logs are saved to: logs\runtime.log
 echo Installation logs are saved to:  logs\install.log
 echo.
-"%PY_EXE%" desktop_app.py %LAUNCH_ARGS%
-set "EXIT_CODE=%errorlevel%"
-if "%EXIT_CODE%"=="42" (
-    echo.
-    echo Restarting LexiLens with the newly installed update...
-    set "LAUNCH_ARGS=--no-browser --console"
-    timeout /t 1 /nobreak >nul
-    goto :launch_loop
-)
-if not "%EXIT_CODE%"=="0" (
-    echo.
-    echo LexiLens exited with an error. Check logs\runtime.log and logs\install.log.
-    pause
+(
+    "%PY_EXE%" desktop_app.py --console
+    if errorlevel 1 (
+        echo.
+        echo LexiLens exited with an error. Check logs\runtime.log and logs\install.log.
+        pause
+    )
+    exit /b
 )
