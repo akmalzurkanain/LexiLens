@@ -184,6 +184,10 @@ _WIN_USER_PATH_RE = re.compile(
 _POSIX_USER_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_])(/(?:home|Users))/(?!(?:Public|Shared|\[USER\]|\[PLAYER\])(?:/|$))([^/\\'\"\s<>|?*:]+)"
 )
+_CHAT_BROWSER_TITLE_RE = re.compile(
+    r"\b(Discord|WhatsApp[\w.]*|Telegram|Slack|Signal|Teams|msedge|chrome|firefox|brave|opera)\.exe\('[^']*'",
+    re.I,
+)
 
 
 def redact_sensitive_text(
@@ -207,6 +211,7 @@ def redact_sensitive_text(
     if redact_paths and (redact_uid or redact_player):
         out = _WIN_USER_PATH_RE.sub(r"\1\2Users\2[USER]", out)
         out = _POSIX_USER_PATH_RE.sub(r"\1/[USER]", out)
+        out = _CHAT_BROWSER_TITLE_RE.sub(r"\1.exe('[REDACTED]'", out)
     return out
 
 
@@ -1125,7 +1130,7 @@ class SessionRecorder:
         self,
         *,
         logs_dir: Path = LOGS_DIR,
-        version: str = "1.4.5",
+        version: str = "1.4.6",
         status_snapshot: Optional[Dict[str, Any]] = None,
         player_name: str = "",
         redact_uid: bool = True,
@@ -1142,7 +1147,7 @@ class SessionRecorder:
             self._events.clear()
             self._keyframes.clear()
 
-        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.5"))
+        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.6"))
         ts_str = datetime.now().strftime("%Y%m%d-%H%M%S")
         filename = f"lexilens-session-v{ver}-{ts_str}.zip"
 
@@ -1224,6 +1229,69 @@ class SessionRecorder:
         }
 
 
+def _redact_structured_text(
+    text: str,
+    filename: str,
+    *,
+    player_name: str = "",
+    redact_uid: bool = True,
+    redact_player: bool = True,
+) -> str:
+    """Scrub JSON/JSONL string values without breaking numeric fields like `"wall": 1798713400.99`."""
+    low = filename.lower()
+    if low.endswith(".jsonl"):
+        repaired = re.sub(r"(:\s*)\[UID\](\.\d+)?", lambda m: f"{m.group(1)}0{m.group(2) or ''}", text)
+        out_lines: List[str] = []
+        for line in repaired.splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+                out_lines.append(
+                    json.dumps(
+                        _redact_obj(
+                            obj,
+                            player_name=player_name,
+                            redact_uid=redact_uid,
+                            redact_player=redact_player,
+                        ),
+                        ensure_ascii=False,
+                    )
+                )
+            except Exception:
+                out_lines.append(
+                    redact_sensitive_text(
+                        line,
+                        player_name=player_name,
+                        redact_uid=redact_uid,
+                        redact_player=redact_player,
+                    )
+                )
+        return "\n".join(out_lines) + ("\n" if out_lines else "")
+    if low.endswith(".json"):
+        repaired = re.sub(r"(:\s*)\[UID\](\.\d+)?", lambda m: f"{m.group(1)}0{m.group(2) or ''}", text)
+        try:
+            obj = json.loads(repaired)
+            return json.dumps(
+                _redact_obj(
+                    obj,
+                    player_name=player_name,
+                    redact_uid=redact_uid,
+                    redact_player=redact_player,
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+        except Exception:
+            pass
+    return redact_sensitive_text(
+        text,
+        player_name=player_name,
+        redact_uid=redact_uid,
+        redact_player=redact_player,
+    )
+
+
 def shrink_session_zip(
     zip_path: Optional[Path] = None,
     *,
@@ -1297,8 +1365,9 @@ def shrink_session_zip(
                     zout.writestr(info.filename, chosen, compress_type=zipfile.ZIP_STORED)
                 elif low.endswith((".jsonl", ".json", ".txt", ".log")) or ".log." in low:
                     text = raw.decode("utf-8", errors="replace")
-                    scrubbed = redact_sensitive_text(
+                    scrubbed = _redact_structured_text(
                         text,
+                        info.filename,
                         player_name=player_name,
                         redact_uid=redact_uid,
                         redact_player=redact_player,

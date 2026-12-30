@@ -2258,3 +2258,90 @@ code {
 .log-row.lvl-ERROR .log-lvl,
 .log-row.lvl-CRITICAL .log-lvl { color: #f87171; font-weight: 600; margin-right: 6px; }
 
+/* ===== v1.4.6: Console & Logs Modal Layout + Dark Slim Scrollbars ===== */
+.logs-modal-card {
+  max-width: 780px;
+  width: min(94vw, 780px);
+}
+.logs-modal-header {
+  margin-bottom: 10px;
+  align-items: center;
+  gap: 12px;
+}
+.logs-close-btn {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  font-size: 1.25rem;
+  line-height: 1;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.logs-close-btn:hover {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text);
+}
+.logs-actions-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.logs-actions-primary,
+.logs-actions-utility {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.live-console-box,
+.log-box,
+.terms-list,
+.live-feed-list {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.32) rgba(15, 18, 24, 0.45);
+}
+.live-console-box::-webkit-scrollbar,
+.log-box::-webkit-scrollbar,
+.terms-list::-webkit-scrollbar,
+.live-feed-list::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.live-console-box::-webkit-scrollbar-track,
+.log-box::-webkit-scrollbar-track,
+.terms-list::-webkit-scrollbar-track,
+.live-feed-list::-webkit-scrollbar-track {
+  background: rgba(15, 18, 24, 0.45);
+  border-radius: 8px;
+}
+.live-console-box::-webkit-scrollbar-thumb,
+.log-box::-webkit-scrollbar-thumb,
+.terms-list::-webkit-scrollbar-thumb,
+.live-feed-list::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.30);
+  border-radius: 8px;
+}
+.live-console-box::-webkit-scrollbar-thumb:hover,
+.log-box::-webkit-scrollbar-thumb:hover,
+.terms-list::-webkit-scrollbar-thumb:hover,
+.live-feed-list::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.50);
+}
+:root[data-theme="light"] .terms-list,
+:root[data-theme="light"] .live-feed-list {
+  scrollbar-color: rgba(100, 116, 139, 0.35) rgba(226, 232, 240, 0.5);
+}
+:root[data-theme="light"] .terms-list::-webkit-scrollbar-track,
+:root[data-theme="light"] .live-feed-list::-webkit-scrollbar-track {
+  background: rgba(226, 232, 240, 0.5);
+}
+
+

@@ -3,6 +3,15 @@
 All notable changes to **LexiLens** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.4.6] — 2026-12-30
+
+### Fixed
+- **Console & Logs Modal UI (`ui/index.html`, `ui/styles.css`):** Fixed the wrapped `×` close button by separating the header title/CPU badge + pinned close button from a clean two-group actions bar (**Copy Quick Report / Bug Snapshot / Shrink Recording / Export .zip** + **Open Folder / Refresh / Copy Raw**), widened the modal (`780px`), and added sleek dark custom scrollbars across logs, terms, and the live feed.
+- **Flight Recorder JSONL & Window-Title Privacy (`logger_utils.py`, `main.py`):** Fixed `shrink_session_zip()` corrupting numeric floats (`"wall": 1798713400.99` → `[UID].99`) by introducing structured JSON/JSONL redaction that also repairs previously affected files, scrubbed Discord/WhatsApp/browser titles in legacy logs, and changed `handle_list_windows()` to log only the matched game process & resolution on state change (removing background app title leakage and log spam).
+- **Quest Line Separation & 64px Pillar Fix (`game_profiles.py`, `overlay_hud.py`):** Stopped `_merge_wrapped_quest_lines()` from gluing separate quest objectives (`・ティティとノノと話す` + `9シャルル村へ移動` / `。シャルル村へ移動`), and fixed Pass 2 horizontal clamping in `build_overlay_covers()` so split quest fragments can never crush labels like `The Shells' Ghost Story` into `64px`-wide vertical pillars.
+- **Unfilled `{n}` Placeholders & False Matches (`translation_db.py`):** Rejected template matches lacking extracted numbers (`Moving to Charlulu Village in {n}s`), blocked `<5`-char pure-kana fuzzy mutations (`ホイール` → `Paul`), stopped `lookup()` from resurrecting out-of-ratio trigram hits (`Divine Skill: Spitehorn`), and prevented `{n}`/`{s}` templates from being saved to learned OCR memory.
+- **Cutscene Stability & Noise Filtering (`game_profiles.py`, `main.py`):** Promoted short typing-in lines beneath speaker nameplates into `dialogue_rows` so settle-wait holds them cleanly, added dialogue box micro-jitter locking and 1.8s particle-garble grace, filtered top-edge FPS/GPU telemetry (`℃`/`MHz`/`CPLI`/`GPLJ`/`RPM`), and dropped noisy 2-kana scraps (`たた`, etc.).
+
 ## [1.4.5] — 2026-12-30
 
 ### Added

@@ -311,6 +311,12 @@ def fill_template(
     return out
 
 
+def _has_unfilled_placeholders(translation: str, templated: Templated) -> bool:
+    """Return True if a template translation requires more {n}/{s} slots than OCR extracted."""
+    needed = len(re.findall(r"\{[ns]\}", translation or ""))
+    return needed > len(templated.values)
+
+
 def strip_count_suffix(text: str) -> Tuple[str, str]:
     """Split trailing item count suffixes such as ``繊維×2`` or ``強化+5``.
 
@@ -1221,7 +1227,7 @@ class TranslationDBManager:
         bk = bare_key(tmpl.key)
         if bk:
             hit = self._bare_map.get(bk)
-            if hit:
+            if hit and not _has_unfilled_placeholders(hit[0], tmpl):
                 return {
                     "translation": format_key_prompts(fill_template(hit[0], tmpl)),
                     "match_kind": "bare",
@@ -1242,6 +1248,10 @@ class TranslationDBManager:
                 if not cand_k.startswith(bk):
                     break
                 entry = self._bare_map[cand_k]
+                if _has_unfilled_placeholders(entry[0], tmpl):
+                    checked += 1
+                    idx += 1
+                    continue
                 prefix_en.add(entry[0].strip().lower())
                 chosen = entry
                 checked += 1
@@ -1255,7 +1265,8 @@ class TranslationDBManager:
                 }
 
         # 6. Pure-Python fuzzy lookup (difflib.SequenceMatcher on bounded buckets)
-        if len(fk) >= 4 and self._length_buckets:
+        has_kanji = bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", fk))
+        if len(fk) >= (4 if has_kanji else 5) and self._length_buckets:
             lo = max(3, int(len(fk) * 0.75))
             hi = int(len(fk) * 1.25) + 1
             first_ch = fk[0]
@@ -1275,6 +1286,8 @@ class TranslationDBManager:
             best_ratio = 0.0
             best_entry: Optional[Tuple[str, str, str]] = None
             for ek, tr_s, tier in candidates:
+                if _has_unfilled_placeholders(tr_s, tmpl):
+                    continue
                 if query_chap and _has_mismatched_chapter_suffix(query_chap, self._folded_chapter_suffix.get(ek, "")):
                     continue
                 sm = difflib.SequenceMatcher(None, fk, ek)
@@ -1338,6 +1351,8 @@ class TranslationDBManager:
             if hit_count < min_hits:
                 break
             cand_bk, tr_s, tier = self._trigram_entries[entry_idx]
+            if _has_unfilled_placeholders(tr_s, tmpl):
+                continue
             if query_chap and _has_mismatched_chapter_suffix(query_chap, self._bare_chapter_suffix.get(cand_bk, "")):
                 continue
             sm = difflib.SequenceMatcher(None, bk, cand_bk)
@@ -1478,6 +1493,8 @@ class TranslationDBManager:
     def _record_ocr_fix_locked(self, raw_text: str, match_kind: str, translation: str) -> None:
         raw_key = normalize_key(raw_text)
         if not raw_key or len(raw_key) < 4 or not translation:
+            return
+        if "{n}" in translation or "{s}" in translation:
             return
         if raw_key in self._user_overrides_map:
             return
@@ -1674,8 +1691,13 @@ class TranslationDBManager:
                                     }
                 if result is None:
                     tri_hit = self._lookup_trigram_in_db(trimmed or raw, player_name=player_name)
-                    if (
+                    tri_valid = (
                         tri_hit is not None
+                        and 0.68 <= float(tri_hit.get("length_ratio", 1.0)) <= 1.42
+                        and float(tri_hit.get("score", 0.0)) >= 0.70
+                    )
+                    if (
+                        tri_valid
                         and 0.72 <= float(tri_hit.get("length_ratio", 1.0)) <= 1.35
                         and float(tri_hit.get("score", 0.0)) >= 0.72
                     ):
@@ -1684,8 +1706,10 @@ class TranslationDBManager:
                         ms_hit = self._lookup_multi_sentence_in_db(raw, player_name=player_name)
                         if ms_hit is not None and ms_hit.get("match_kind") == "multi_sentence":
                             result = ms_hit
+                        elif tri_valid:
+                            result = tri_hit
                         else:
-                            result = tri_hit or ms_hit
+                            result = ms_hit
 
                 if result is None and self._names_map:
                     cand_norms = [norm_raw]

@@ -140,7 +140,9 @@ def _in_rect(cx: float, cy: float, rect: Dict[str, float], pad: float = 0.0) -> 
     return x <= cx <= x + w and y <= cy <= y + h
 
 
-_TELEMETRY_NOISE_RE = re.compile(r"(?:MHz|GHz|FPS|GPU|CPU|RPM|LAT|°C|UID[:\s]*\d{5,}|\d{9,})", re.I)
+_TELEMETRY_NOISE_RE = re.compile(r"(?:MHz|GHz|FPS|GPU|CPU|RPM|LAT|°C|℃|UID[:\s]*\d{5,}|\d{9,})", re.I)
+_TOP_TELEMETRY_RE = re.compile(r"(?:℃|°C|MHz|MH[=zZ]?|FPS|GPU|CPU|CPLI|GPLJ|RPM)", re.I)
+_NOISY_2KANA = frozenset({"たた", "かか", "なな", "かな", "たか", "だな", "から", "けど", "のに", "まま", "よよ"})
 
 
 def is_hud_noise(
@@ -158,12 +160,20 @@ def is_hud_noise(
     if _TELEMETRY_NOISE_RE.search(clean):
         return True
 
+    bare_kana = re.sub(r"[\s。、！？!?…・「」『』()（）.,\-_=+◆◇●○■□▲△▼▽★☆•※►▶→⇒]+", "", clean)
+    if bare_kana in _NOISY_2KANA or (
+        len(bare_kana) == 2 and bare_kana[0] == bare_kana[1] and "\u3040" <= bare_kana[0] <= "\u309f"
+    ):
+        return True
+
     if norm_box:
         ny = float(norm_box.get("y", 1.0))
-        if ny < 0.042:
+        if ny < 0.048:
             alnum_cnt = len(re.findall(r"[0-9A-Za-z]", clean))
             jp_cnt = len(re.findall(r"[\u3040-\u30ff\u4e00-\u9fff]", clean))
-            if alnum_cnt >= 4 and jp_cnt <= 4:
+            if _TOP_TELEMETRY_RE.search(clean) or (
+                alnum_cnt >= 4 and (jp_cnt <= 4 or alnum_cnt >= jp_cnt)
+            ):
                 return True
 
     preset = get_preset(preset_id)
@@ -371,6 +381,28 @@ def filter_and_group_regions(
             item["kind"] = "hud"
             item["align"] = _guess_alignment(cx, preset_id, cy, w=snb["w"], x=snb["x"])
             hud_items.append(item)
+
+    if speaker_candidates:
+        spk_y = min(p[1]["y"] for p in speaker_candidates)
+        promoted_idxs: List[int] = []
+        for h_idx, h_item in enumerate(hud_items):
+            h_nb = h_item.get("norm_box")
+            if not isinstance(h_nb, dict):
+                continue
+            h_txt = str(h_item.get("text") or "").strip()
+            if _is_ui_action_word(h_txt) or _SHOP_COUNTER_RE.match(h_txt):
+                continue
+            h_cx = float(h_nb["x"]) + float(h_nb["w"]) / 2.0
+            h_cy = float(h_nb["y"]) + float(h_nb["h"]) / 2.0
+            if (
+                _in_rect(h_cx, h_cy, dialogue_rect, pad=0.02)
+                and 0.20 <= h_cx <= 0.80
+                and float(h_nb["y"]) >= spk_y + 0.01
+            ):
+                promoted_idxs.append(h_idx)
+        for h_idx in reversed(promoted_idxs):
+            p_item = hud_items.pop(h_idx)
+            dialogue_rows.append((p_item, p_item["norm_box"]))
 
     result: List[Dict[str, Any]] = []
 
@@ -621,6 +653,13 @@ def _is_ui_action_word(text: str) -> bool:
     return bare.translate(_DAKUTEN_FOLD) in _UI_ACTION_WORDS_FOLDED
 
 
+_COMPLETE_QUEST_ENDINGS = (
+    "話す", "向かう", "移動", "倒す", "探す", "調べる", "集める", "渡す",
+    "戻る", "入る", "出る", "使う", "見る", "聞く", "完了", "達成", "報告",
+)
+_MAP_PIN_PREFIX_RE = re.compile(r"^[0-9０-９。◎○O〇・◆◇●★]+\s*[\u30a0-\u30ff\u4e00-\u9fff]")
+
+
 def _merge_wrapped_quest_lines(
     hud_items: List[Dict[str, Any]],
     preset_id: str,
@@ -663,8 +702,12 @@ def _merge_wrapped_quest_lines(
             len(bare_c) <= 4 or ("\u3040" <= bare_c[0] <= "\u30ff")
         )
 
+        is_separate_objective = bool(_MAP_PIN_PREFIX_RE.match(c_txt)) or (
+            p_txt.endswith(_COMPLETE_QUEST_ENDINGS) and c_txt.endswith(_COMPLETE_QUEST_ENDINGS)
+        )
         can_merge_short = (
-            bool(bare_c)
+            not is_separate_objective
+            and bool(bare_c)
             and 1 <= len(bare_c) <= 6
             and looks_like_continuation
             and not c_txt.startswith(_QUEST_BULLET_PREFIXES)
@@ -674,8 +717,12 @@ def _merge_wrapped_quest_lines(
             and 0.0 <= row_gap <= 0.016
             and x_delta <= 0.045
         )
+        has_warning_kw = any(
+            kw in p_txt for kw in ("メインスト", "クエスト", "進行中", "完了して", "できません", "解放")
+        )
         is_quest_warning_cont = (
-            bool(bare_c)
+            not is_separate_objective
+            and bool(bare_c)
             and 1 <= len(bare_c) <= 22
             and not c_txt.startswith(("◆", "◇", "●", "★", "本"))
             and not re.match(r"^(?:・|[0-9０-９]+[.\s・])", c_txt)
@@ -683,13 +730,17 @@ def _merge_wrapped_quest_lines(
             and 0.0 <= row_gap <= 0.016
             and x_delta <= 0.04
             and (
-                not p_txt.endswith(("。", "！", "？"))
-                or (
-                    any(kw in p_txt for kw in ("メインスト", "クエスト", "進行中"))
+                (
+                    has_warning_kw
                     and (
-                        c_txt.startswith(("ー", "リ", "スト", "クエ", "、"))
+                        not p_txt.endswith(("。", "！", "？"))
+                        or c_txt.startswith(("ー", "リ", "スト", "クエ", "、"))
                         or ("\u3040" <= bare_c[0] <= "\u30ff")
                     )
+                )
+                or (
+                    len(p_txt) >= 14
+                    and not p_txt.endswith(("。", "！", "？") + _COMPLETE_QUEST_ENDINGS)
                 )
             )
         )

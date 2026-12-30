@@ -373,10 +373,10 @@ def build_overlay_covers(
                 if v_overlap < 0.40 * min(raw_h, rh_j):
                     continue
                 if align == "left":
-                    if rx_j > raw_x + 12:
+                    if rx_j >= raw_x + max(96, raw_w - 12):
                         spans.append(rx_j - raw_x - 4)
                 elif align == "right":
-                    if rx_j + rw_j < raw_x + raw_w - 12:
+                    if rx_j + rw_j <= raw_x + raw_w - max(96, raw_w - 12):
                         spans.append((raw_x + raw_w) - (rx_j + rw_j) - 4)
                 else:
                     if rx_j > cx_i + 12:
@@ -384,9 +384,9 @@ def build_overlay_covers(
                     elif rx_j + rw_j < cx_i - 12:
                         half_gaps.append(int(round(cx_i - (rx_j + rw_j) - 4)))
             if align in ("left", "right") and spans:
-                max_w_override = max(64, min(default_hud_max_w, min(spans)))
+                max_w_override = max(110, min(default_hud_max_w, min(spans)))
             elif align == "center" and half_gaps:
-                max_w_override = max(64, min(default_hud_max_w, 2 * min(half_gaps)))
+                max_w_override = max(110, min(default_hud_max_w, 2 * min(half_gaps)))
 
         lx, ly, lw, lh = estimate_cover_box(
             raw_x,

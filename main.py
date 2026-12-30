@@ -287,6 +287,8 @@ class CompanionRuntime:
         self._pending_dialogue_last_seen: float = 0.0
         self._last_shown_dialogue_jp: str = ""
         self._last_shown_dialogue_en: str = ""
+        self._last_active_dialogue_cover: Optional[Any] = None
+        self._last_active_dialogue_ts: float = 0.0
         self._load_hud_settings()
 
         self._kakasi = pykakasi.kakasi()
@@ -843,6 +845,8 @@ class CompanionRuntime:
                         self._pending_dialogue_last_seen = 0.0
                         self._last_shown_dialogue_jp = ""
                         self._last_shown_dialogue_en = ""
+                        self._last_active_dialogue_cover = None
+                        self._last_active_dialogue_ts = 0.0
                         _LOG.info(
                             "Auto-Watch cleared stale overlay covers on empty scene transition (grid=%.2f%%).",
                             frame_change * 100.0,
@@ -1085,6 +1089,8 @@ class CompanionRuntime:
                 self._pending_dialogue_last_seen = 0.0
                 self._last_shown_dialogue_jp = ""
                 self._last_shown_dialogue_en = ""
+                self._last_active_dialogue_cover = None
+                self._last_active_dialogue_ts = 0.0
 
         import copy as _copy
 
@@ -1135,17 +1141,86 @@ class CompanionRuntime:
             covers = resolve_cover_overlaps(stabilized_pre, mon_size[0], mon_size[1])
             preserved = 0
 
+        import copy as _dlg_copy
+
+        now_mono = time.monotonic()
+        dlg_cov = next((c for c in covers if c.kind == "dialogue"), None)
+        with self._lock:
+            prev_dlg_cov = self._last_active_dialogue_cover
+            prev_dlg_ts = self._last_active_dialogue_ts
+
+        if dlg_cov is not None and prev_dlg_cov is not None and dlg_cov.text == prev_dlg_cov.text:
+            if (
+                abs(dlg_cov.x - prev_dlg_cov.x) <= 12
+                and abs(dlg_cov.y - prev_dlg_cov.y) <= 12
+                and abs(dlg_cov.w - prev_dlg_cov.w) <= 16
+                and abs(dlg_cov.h - prev_dlg_cov.h) <= 14
+            ):
+                dlg_cov.x = prev_dlg_cov.x
+                dlg_cov.y = prev_dlg_cov.y
+                dlg_cov.w = prev_dlg_cov.w
+                dlg_cov.h = prev_dlg_cov.h
+                dlg_cov.norm_x = prev_dlg_cov.norm_x
+                dlg_cov.norm_y = prev_dlg_cov.norm_y
+                dlg_cov.norm_w = prev_dlg_cov.norm_w
+                dlg_cov.norm_h = prev_dlg_cov.norm_h
+        elif (
+            source == "auto_watch"
+            and dlg_cov is None
+            and not dialogue_settling
+            and prev_dlg_cov is not None
+            and (now_mono - prev_dlg_ts) <= 1.8
+        ):
+            has_bottom_ocr = any(
+                (
+                    isinstance(r.get("norm_box"), dict)
+                    and float(r["norm_box"].get("y", 0.0)) >= 0.72
+                )
+                or (
+                    isinstance(r.get("box"), list)
+                    and len(r["box"]) >= 2
+                    and float(r["box"][1]) >= mon_size[1] * 0.72
+                )
+                for r in (raw_regions or [])
+            )
+            if has_bottom_ocr:
+                restored_dlg = _dlg_copy.copy(prev_dlg_cov)
+                covers = [
+                    c
+                    for c in covers
+                    if not (
+                        c.kind == "hud"
+                        and c.y >= mon_size[1] * 0.75
+                        and len(re.sub(r"\s+", "", str(c.source_jp or ""))) <= 3
+                    )
+                ]
+                covers.append(restored_dlg)
+                dlg_cov = restored_dlg
+
         cover_dicts = [c.to_dict() for c in covers]
         covers_changed = self.overlay_hud.update_covers(covers)
 
-        dlg_cov = next((c for c in covers if c.kind == "dialogue"), None)
         with self._lock:
             if dlg_cov is not None:
                 self._last_shown_dialogue_jp = re.sub(r"\s+", "", str(dlg_cov.source_jp or ""))
                 self._last_shown_dialogue_en = str(dlg_cov.text or "").strip().lower()
+                if prev_dlg_cov is None or dlg_cov is not prev_dlg_cov:
+                    if not (
+                        prev_dlg_cov is not None
+                        and source == "auto_watch"
+                        and dlg_cov.source_jp == prev_dlg_cov.source_jp
+                        and dlg_cov.text == prev_dlg_cov.text
+                        and not any(
+                            b.get("kind") == "dialogue" for b in cover_blocks
+                        )
+                    ):
+                        self._last_active_dialogue_cover = _dlg_copy.copy(dlg_cov)
+                        self._last_active_dialogue_ts = now_mono
             elif not dialogue_settling:
                 self._last_shown_dialogue_jp = ""
                 self._last_shown_dialogue_en = ""
+                self._last_active_dialogue_cover = None
+                self._last_active_dialogue_ts = 0.0
 
         if pre_nudge_covers and not dialogue_settling:
             pre_obs_sources = [src_by_jp.get(c.source_jp, "gloss") for c in pre_nudge_covers]
@@ -1611,17 +1686,25 @@ class CompanionRuntime:
     def handle_list_windows(self) -> Dict[str, Any]:
         open_wins = list_open_windows()
         target = self.resolve_window_state(windows=open_wins)
-        win_sig = "|".join(f"{w.process_name}:{w.title}:{w.width}x{w.height}" for w in open_wins[:8])
+        matched_win = target.get("window") or {}
+        win_sig = (
+            f"{target.get('mode')}:{target.get('status')}:"
+            f"{matched_win.get('process_name')}:{matched_win.get('width')}x{matched_win.get('height')}"
+        )
         if win_sig != self._last_logged_windows_sig:
             self._last_logged_windows_sig = win_sig
-            if open_wins:
-                _LOG.info(
-                    "Detected %d window(s) [target=%s/%s]: %s",
-                    len(open_wins),
-                    target.get("mode"),
-                    target.get("status"),
-                    ", ".join(f"{w.process_name or '?'}('{w.title[:24]}',{w.width}x{w.height})" for w in open_wins[:5]),
-                )
+            matched_desc = (
+                f"{matched_win.get('process_name')} ({matched_win.get('width')}x{matched_win.get('height')})"
+                if matched_win.get("process_name")
+                else "none"
+            )
+            _LOG.info(
+                "Window target [%s/%s]: matched=%s (%d desktop windows).",
+                target.get("mode"),
+                target.get("status"),
+                matched_desc,
+                len(open_wins),
+            )
         return {
             "windows": [w.to_dict() for w in open_wins],
             "target": target,

@@ -3592,7 +3592,7 @@ def test_v140_m3_studio_ui_assets_theme_privacy_controls_and_legacy_ids_preserve
 ) -> None:
     home = hud_client.get("/").text
     assert 'data-theme="dark"' in home
-    assert "v1.4.5" in home
+    assert "v1.4.6" in home
     for elem_id in (
         'id="themeToggleBtn"',
         'id="quickSnapshotBtn"',
@@ -3808,7 +3808,7 @@ def test_v141_menu_recall_no_unboundlocal_and_topdown_bmp_and_flight_recorder(
     )
     saved = sr.stop_and_save(
         logs_dir=tmp_path,
-        version="1.4.5",
+        version="1.4.6",
         player_name="TestPlayer",
         redact_uid=True,
         redact_player=True,
@@ -3866,7 +3866,7 @@ def test_v142_api_status_cors_and_no_cache_headers(hud_client: TestClient) -> No
         assert resp.status_code == 200
         assert resp.headers.get("access-control-allow-origin") == "*"
         assert "no-store" in (resp.headers.get("cache-control") or "").lower()
-        assert resp.json().get("version") == "1.4.5"
+        assert resp.json().get("version") == "1.4.6"
 
 
 def test_v142_win32_pid_stats_never_raises_on_ctypes_failure(
@@ -3894,14 +3894,14 @@ def test_v142_launcher_bat_parenthesized_crlf_and_splash_fallback() -> None:
     assert b"\r\n" in bat_bytes
     assert b"\n" not in bat_bytes.replace(b"\r\n", b"")
     bat_text = bat_bytes.decode("utf-8")
-    assert "v1.4.5" in bat_text
+    assert "v1.4.6" in bat_text
     assert "LEXILENS_SUPERVISED" not in bat_text
     assert ":launch_loop" not in bat_text
     assert "(\r\n    \"%PY_EXE%\" desktop_app.py --console" in bat_text
     assert "exit /b\r\n)" in bat_text
 
     splash_text = (root / "ui" / "splash.html").read_text(encoding="utf-8")
-    assert '"1.4.5"' in splash_text
+    assert '"1.4.6"' in splash_text
     assert 'mode: "no-cors"' in splash_text
     assert "redirectToApp" in splash_text
 
@@ -3932,7 +3932,7 @@ def test_v143_no_trailing_backslash_quote_in_bat_and_updater_sanitizes_root(
         captured["root"] = app_root
         return {
             "previous_version": "1.4.1",
-            "latest_version": "1.4.5",
+            "latest_version": "1.4.6",
             "updated_count": 3,
             "preserved": ["data/"],
         }
@@ -4042,11 +4042,11 @@ def test_v144_uuid_and_user_path_redaction_and_oss_docs_tally(
     for doc in ("LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "PRIVACY.md", "SECURITY.md"):
         assert doc in app_updater.ALLOWED_TOP_FILES
         assert (root / doc).is_file()
-    assert app_updater.APP_VERSION == "1.4.5"
-    assert 'version = "1.4.5"' in (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert "v1.4.5" in (root / "README.md").read_text(encoding="utf-8")
-    assert "## [1.4.5]" in (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert hud_client.get("/api/status").json()["version"] == "1.4.5"
+    assert app_updater.APP_VERSION == "1.4.6"
+    assert 'version = "1.4.6"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "v1.4.6" in (root / "README.md").read_text(encoding="utf-8")
+    assert "## [1.4.6]" in (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert hud_client.get("/api/status").json()["version"] == "1.4.6"
 
 
 def test_v145_compact_indexed_png_flight_recorder_and_shrink_endpoint_parity(
@@ -4090,7 +4090,7 @@ def test_v145_compact_indexed_png_flight_recorder_and_shrink_endpoint_parity(
     sr = logger_utils.SessionRecorder(max_keyframes=2, max_duration_sec=60.0, min_keyframe_interval_sec=0.0)
     sr.start()
     sr.record_event(image=img, source="auto_watch", raw_regions=[], overlay_covers=[], overlay_rect={"left": 0, "top": 0, "width": w, "height": h})
-    saved = sr.stop_and_save(logs_dir=rec_logs, version="1.4.5")
+    saved = sr.stop_and_save(logs_dir=rec_logs, version="1.4.6")
     with zipfile.ZipFile(io.BytesIO(Path(saved["path"]).read_bytes())) as zf:
         kf_png = zf.read("frames/frame_001.png")
         assert kf_png[25] == 3
@@ -4132,5 +4132,137 @@ def test_v145_compact_indexed_png_flight_recorder_and_shrink_endpoint_parity(
     assert 'set "APP_DIR=%~dp0"' in bat_txt
     assert "--shrink" in bat_txt
     assert 'id="shrinkRecordingBtn"' in hud_client.get("/").text
+
+
+def test_v146_flight_recorder_findings_and_console_ui_fixes(
+    hud_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    import io
+    import json
+    import sqlite3
+    import zipfile
+    import logger_utils
+    from game_profiles import filter_and_group_regions, is_hud_noise
+    from ocr_engine import SimpleRGBImage
+    from overlay_hud import build_overlay_covers
+    from translation_db import TranslationDBManager
+
+    # 1. Console & Logs modal UI layout + dark scrollbars
+    home = hud_client.get("/").text
+    assert "logs-modal-card" in home
+    assert "logs-actions-bar" in home
+    assert "logs-close-btn" in home
+    css = hud_client.get("/static/styles.css").text
+    assert ".logs-actions-bar" in css
+    assert "::-webkit-scrollbar" in css
+
+    # 2. shrink_session_zip preserves valid JSON floats, repairs legacy [UID].99 & scrubs chat/browser titles
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True)
+    src_zip = logs_dir / "lexilens-session-v1.4.4-20261230-184120.zip"
+    img = SimpleRGBImage((64, 36), bytes([120, 140, 160] * (64 * 36)))
+    with zipfile.ZipFile(src_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("frames/frame_001.png", img.to_png_bytes())
+        zf.writestr(
+            "timeline.jsonl",
+            '{"t": 1.4, "wall": 1798713400.99, "raw": ["UID: 1234567890"]}\n'
+            '{"t": 2.2, "wall": [UID].55, "raw": ["ok"]}\n',
+        )
+        zf.writestr(
+            "runtime.log",
+            "Detected 15 window(s): Discord.exe('Private Server | Chat',1078x959), "
+            "msedge.exe('My Secret Tab',1920x1032), AzurPromiliaJP.exe('AzurPromiliaJP',1920x1080)\n",
+        )
+    res = logger_utils.shrink_session_zip(src_zip, logs_dir=logs_dir, redact_uid=True, redact_player=True)
+    with zipfile.ZipFile(io.BytesIO(Path(res["path"]).read_bytes())) as zf:
+        tl_lines = zf.read("timeline.jsonl").decode("utf-8").splitlines()
+        assert len(tl_lines) == 2
+        ev1 = json.loads(tl_lines[0])
+        ev2 = json.loads(tl_lines[1])
+        assert ev1["wall"] == 1798713400.99
+        assert ev2["wall"] == 0.55
+        assert "1234567890" not in tl_lines[0]
+        rt = zf.read("runtime.log").decode("utf-8")
+        assert "Private Server" not in rt
+        assert "My Secret Tab" not in rt
+        assert "Discord.exe('[REDACTED]'" in rt
+        assert "AzurPromiliaJP.exe('AzurPromiliaJP'" in rt
+
+    # 3. Quest sub-objective separation (never glue 9シャルル村へ移動 or 。シャルル村へ移動 onto ・ティティとノノと話す)
+    for second_line in ("9シャルル村へ移動", "。シャルル村へ移動", "シャルル村へ移動"):
+        grouped_q = filter_and_group_regions(
+            [
+                {"id": 0, "text": "・ティティとノノと話す", "box": [81, 360, 210, 20], "norm_box": {"x": 0.042, "y": 0.333, "w": 0.109, "h": 0.019}},
+                {"id": 1, "text": second_line, "box": [81, 388, 210, 20], "norm_box": {"x": 0.042, "y": 0.359, "w": 0.109, "h": 0.019}},
+            ],
+            preset_id="azur-promilia",
+            scan_mode="all",
+        )
+        assert len(grouped_q) == 2, f"Should keep separate for {second_line}: {grouped_q}"
+
+    # 4. build_overlay_covers never crushes left quest title into a 64px vertical pillar
+    mon = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+    covs = build_overlay_covers(
+        [
+            {"sentence": "本貝殻怪談", "display_translation": "The Shells' Ghost Story", "kind": "hud", "align": "left", "box": [23, 394, 150, 24], "norm_box": {"x": 23 / 1920, "y": 394 / 1080, "w": 150 / 1920, "h": 24 / 1080}},
+            {"sentence": "fragment", "display_translation": "Sub", "kind": "hud", "align": "left", "box": [87, 394, 40, 24], "norm_box": {"x": 87 / 1920, "y": 394 / 1080, "w": 40 / 1920, "h": 24 / 1080}},
+        ],
+        None,
+        mon,
+    )
+    shell_cov = next(c for c in covs if c.source_jp == "本貝殻怪談")
+    assert shell_cov.w >= 110
+    assert shell_cov.h <= 48
+
+    # 5. DB rejects unfilled {n} templates, short pure-kana fuzzy mutations, and out-of-ratio trigram hits
+    db_file = tmp_path / "v146.sqlite"
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY,
+                source_text TEXT NOT NULL,
+                speaker TEXT,
+                screen_type TEXT,
+                is_template INTEGER,
+                translation TEXT,
+                tier TEXT,
+                source TEXT
+            );
+            CREATE TABLE names (
+                source TEXT PRIMARY KEY,
+                translation TEXT NOT NULL,
+                type TEXT,
+                notes TEXT
+            );
+            INSERT INTO lines VALUES ('{n}秒後シャルル村へ移動', '{n}秒後シャルル村へ移動', '', '', 1, 'Moving to Charlulu Village in {n}s', 'official', 'db');
+            INSERT INTO lines VALUES ('ポール', 'ポール', '', '', 0, 'Paul', 'official', 'db');
+            INSERT INTO lines VALUES ('神技スパイトホーン', '神技スパイトホーン', '', '', 0, 'Divine Skill: Spitehorn', 'official', 'db');
+            """
+        )
+    mgr = TranslationDBManager(tmp_path / "db_data")
+    mgr.load_active_db(db_file)
+    assert mgr.lookup("0シ帋ルル村へ移動") is None or "{n}" not in str(mgr.lookup("0シ帋ルル村へ移動"))
+    wh_hit = mgr.lookup("ホイール")
+    assert wh_hit is None or wh_hit.get("translation") != "Paul"
+    sp_hit = mgr.lookup("スハイ・トホ-ンと決着をつけるつもり?")
+    assert sp_hit is None or sp_hit.get("translation") != "Divine Skill: Spitehorn"
+
+    # 6. Typing-in short line below speaker promotes to dialogue; top FPS overlay & noisy 2-kana dropped
+    grouped_typing = filter_and_group_regions(
+        [
+            {"id": 0, "text": "、セレネ", "box": [890, 825, 140, 28], "norm_box": {"x": 0.464, "y": 0.764, "w": 0.073, "h": 0.026}},
+            {"id": 1, "text": "スパイトホー)一", "box": [736, 942, 261, 23], "norm_box": {"x": 0.383, "y": 0.872, "w": 0.136, "h": 0.021}},
+        ],
+        preset_id="azur-promilia",
+        scan_mode="all",
+    )
+    assert any(g.get("kind") == "dialogue" and "スパイトホー" in g.get("text", "") for g in grouped_typing)
+
+    assert is_hud_noise(".町W当・イ第MOIMHを、|CPLI30%60℃4241", {"x": 0.25, "y": 0.01, "w": 0.3, "h": 0.02}, preset_id="azur-promilia") is True
+    assert is_hud_noise("たた", {"x": 0.4, "y": 0.85, "w": 0.03, "h": 0.02}, preset_id="azur-promilia") is True
+
 
 
