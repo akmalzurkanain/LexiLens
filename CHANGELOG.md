@@ -3,6 +3,12 @@
 All notable changes to **LexiLens** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.4.5] — 2026-12-30
+
+### Added
+- **Compact 8-bit indexed (`PLTE`) PNG keyframes:** Added pure-Python `SimpleRGBImage.to_compact_png_bytes()` and extended `_from_png_bytes()` to decode color-type `3` PNGs and fast-path filter-0 rows (`ocr_engine.py`). Flight Recorder `.zip` files now drop ~12× (from **~31.3 MB** down to **~2.5 MB** for 30 keyframes) while keeping lossless 24-bit RGB for single-frame `Alt + B` Bug Snapshots.
+- **1-Click Shrink Recording:** Added `shrink_session_zip()` + CLI `--shrink` (`logger_utils.py`), `POST /api/recording/shrink` (FastAPI + Starlette parity), a **Shrink Recording** button in the Live Console modal, and **`Shrink-Recording.bat`** (double-click to shrink latest recording or drag-and-drop any `lexilens-session-*.zip`) to compress older bloated recordings into `*-slim.zip` while also scrubbing bare UUIDs and OS user paths.
+
 ## [1.4.4] — 2026-12-30
 
 ### Security & Privacy

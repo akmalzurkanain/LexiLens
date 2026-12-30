@@ -3592,7 +3592,7 @@ def test_v140_m3_studio_ui_assets_theme_privacy_controls_and_legacy_ids_preserve
 ) -> None:
     home = hud_client.get("/").text
     assert 'data-theme="dark"' in home
-    assert "v1.4.4" in home
+    assert "v1.4.5" in home
     for elem_id in (
         'id="themeToggleBtn"',
         'id="quickSnapshotBtn"',
@@ -3808,7 +3808,7 @@ def test_v141_menu_recall_no_unboundlocal_and_topdown_bmp_and_flight_recorder(
     )
     saved = sr.stop_and_save(
         logs_dir=tmp_path,
-        version="1.4.4",
+        version="1.4.5",
         player_name="TestPlayer",
         redact_uid=True,
         redact_player=True,
@@ -3866,7 +3866,7 @@ def test_v142_api_status_cors_and_no_cache_headers(hud_client: TestClient) -> No
         assert resp.status_code == 200
         assert resp.headers.get("access-control-allow-origin") == "*"
         assert "no-store" in (resp.headers.get("cache-control") or "").lower()
-        assert resp.json().get("version") == "1.4.4"
+        assert resp.json().get("version") == "1.4.5"
 
 
 def test_v142_win32_pid_stats_never_raises_on_ctypes_failure(
@@ -3894,14 +3894,14 @@ def test_v142_launcher_bat_parenthesized_crlf_and_splash_fallback() -> None:
     assert b"\r\n" in bat_bytes
     assert b"\n" not in bat_bytes.replace(b"\r\n", b"")
     bat_text = bat_bytes.decode("utf-8")
-    assert "v1.4.4" in bat_text
+    assert "v1.4.5" in bat_text
     assert "LEXILENS_SUPERVISED" not in bat_text
     assert ":launch_loop" not in bat_text
     assert "(\r\n    \"%PY_EXE%\" desktop_app.py --console" in bat_text
     assert "exit /b\r\n)" in bat_text
 
     splash_text = (root / "ui" / "splash.html").read_text(encoding="utf-8")
-    assert '"1.4.4"' in splash_text
+    assert '"1.4.5"' in splash_text
     assert 'mode: "no-cors"' in splash_text
     assert "redirectToApp" in splash_text
 
@@ -3932,7 +3932,7 @@ def test_v143_no_trailing_backslash_quote_in_bat_and_updater_sanitizes_root(
         captured["root"] = app_root
         return {
             "previous_version": "1.4.1",
-            "latest_version": "1.4.4",
+            "latest_version": "1.4.5",
             "updated_count": 3,
             "preserved": ["data/"],
         }
@@ -4042,9 +4042,95 @@ def test_v144_uuid_and_user_path_redaction_and_oss_docs_tally(
     for doc in ("LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "PRIVACY.md", "SECURITY.md"):
         assert doc in app_updater.ALLOWED_TOP_FILES
         assert (root / doc).is_file()
-    assert app_updater.APP_VERSION == "1.4.4"
-    assert 'version = "1.4.4"' in (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert "v1.4.4" in (root / "README.md").read_text(encoding="utf-8")
-    assert "## [1.4.4]" in (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert hud_client.get("/api/status").json()["version"] == "1.4.4"
+    assert app_updater.APP_VERSION == "1.4.5"
+    assert 'version = "1.4.5"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "v1.4.5" in (root / "README.md").read_text(encoding="utf-8")
+    assert "## [1.4.5]" in (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert hud_client.get("/api/status").json()["version"] == "1.4.5"
+
+
+def test_v145_compact_indexed_png_flight_recorder_and_shrink_endpoint_parity(
+    hud_client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import struct
+    import zipfile
+    import logger_utils
+    from ocr_engine import SimpleRGBImage
+
+    # 1. Build a noisy gradient 320x180 RGB image (mimics real game frame)
+    w, h = 320, 180
+    px = bytearray(w * h * 3)
+    for y in range(h):
+        for x in range(w):
+            off = (y * w + x) * 3
+            px[off] = (x * 7 + y * 3) & 0xFF
+            px[off + 1] = (x * 5 + y * 11 + ((x ^ y) * 13)) & 0xFF
+            px[off + 2] = (y * 9 + ((x * 3) ^ (y * 7))) & 0xFF
+    img = SimpleRGBImage((w, h), bytes(px))
+    full_png = img.to_png_bytes()
+    compact_png = img.to_compact_png_bytes()
+    assert compact_png.startswith(b"\x89PNG\r\n\x1a\n")
+    # IHDR color type at offset 8+4+4+9 = 25 must be 3 (PLTE indexed)
+    assert compact_png[25] == 3
+    assert len(compact_png) < len(full_png)
+
+    # Round-trip decode works cleanly via SimpleRGBImage.from_bytes
+    dec = SimpleRGBImage.from_bytes(compact_png)
+    assert dec.size == (w, h)
+    assert len(dec.rgb_bytes) == w * h * 3
+    # Quantized 3-3-2 pixel error is bounded
+    assert max(abs(dec.rgb_bytes[i] - px[i]) for i in range(0, len(px), 97)) <= 43
+
+    # 2. SessionRecorder.stop_and_save writes compact color-type-3 keyframes by default
+    rec_logs = tmp_path / "logs"
+    rec_logs.mkdir(parents=True)
+    sr = logger_utils.SessionRecorder(max_keyframes=2, max_duration_sec=60.0, min_keyframe_interval_sec=0.0)
+    sr.start()
+    sr.record_event(image=img, source="auto_watch", raw_regions=[], overlay_covers=[], overlay_rect={"left": 0, "top": 0, "width": w, "height": h})
+    saved = sr.stop_and_save(logs_dir=rec_logs, version="1.4.5")
+    with zipfile.ZipFile(io.BytesIO(Path(saved["path"]).read_bytes())) as zf:
+        kf_png = zf.read("frames/frame_001.png")
+        assert kf_png[25] == 3
+
+    # 3. POST /api/recording/shrink works identically on FastAPI & Starlette + scrubs UUIDs/paths
+    bare_uuid = "123e4567-e89b-12d3-a456-426614174000"
+    big_zip = rec_logs / "lexilens-session-v1.4.1-20261230-120000.zip"
+    with zipfile.ZipFile(big_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("frames/frame_001.png", full_png, compress_type=zipfile.ZIP_STORED)
+        zf.writestr("timeline.jsonl", f'{{"id":"{bare_uuid}","path":"C:\\\\Users\\\\alice\\\\LexiLens"}}\n')
+        zf.writestr("runtime.log", f"C:\\Users\\alice\\Desktop\\LexiLens {bare_uuid}\n")
+
+    monkeypatch.setattr(main, "LOGS_DIR", rec_logs)
+    monkeypatch.setattr(logger_utils, "LOGS_DIR", rec_logs)
+    star_client = TestClient(main._create_starlette_app())
+    for client in (hud_client, star_client):
+        resp = client.post("/api/recording/shrink", json={"filename": big_zip.name})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["filename"] == "lexilens-session-v1.4.1-20261230-120000-slim.zip"
+        assert body["size_bytes"] < body["original_bytes"]
+        assert body["frames_shrunk"] == 1
+        dl = client.get(body["download_url"])
+        assert dl.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+            assert zf.read("frames/frame_001.png")[25] == 3
+            tl = zf.read("timeline.jsonl").decode("utf-8")
+            rt = zf.read("runtime.log").decode("utf-8")
+            assert bare_uuid not in tl and bare_uuid not in rt
+            assert "alice" not in tl.lower() and "alice" not in rt.lower()
+            assert "[UUID]" in tl and "[USER]" in rt
+
+    # 4. Shrink-Recording.bat follows APP_DIR quoting rule and pure CRLF
+    root = Path(__file__).resolve().parent.parent
+    raw_bat = (root / "Shrink-Recording.bat").read_bytes()
+    assert b"\r\n" in raw_bat and b"\n" not in raw_bat.replace(b"\r\n", b"")
+    bat_txt = raw_bat.decode("utf-8")
+    assert 'set "APP_DIR=%~dp0"' in bat_txt
+    assert "--shrink" in bat_txt
+    assert 'id="shrinkRecordingBtn"' in hud_client.get("/").text
+
 

@@ -2808,6 +2808,42 @@ function bindEvents() {
     });
   }
 
+  if ($("shrinkRecordingBtn")) {
+    $("shrinkRecordingBtn").addEventListener("click", async () => {
+      const btn = $("shrinkRecordingBtn");
+      const origLabel = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Shrinking…";
+      try {
+        const res = await apiJson("/api/recording/shrink", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        if (res.ok && res.download_url) {
+          const link = document.createElement("a");
+          link.href = res.download_url;
+          link.download = res.filename || "lexilens-session-slim.zip";
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          const beforeMb = (Number(res.original_bytes || 0) / (1024 * 1024)).toFixed(1);
+          const afterMb = (Number(res.size_bytes || 0) / (1024 * 1024)).toFixed(1);
+          showToast(
+            `Shrunk recording: ${beforeMb} MB → ${afterMb} MB (-${res.saved_percent || 0}%)`,
+            5500
+          );
+        } else {
+          showToast(res.detail || "Could not shrink recording");
+        }
+      } catch (err) {
+        showToast(`Shrink error: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origLabel;
+      }
+    });
+  }
+
   if ($("quitAppBtn")) {
     $("quitAppBtn").addEventListener("click", async () => {
       try {

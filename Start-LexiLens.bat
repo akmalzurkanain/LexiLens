@@ -119,7 +119,7 @@ if exist "%PY_DIR%\Lib\site-packages" (
 )
 
 :stamp_and_launch
-echo v1.4.4 > "%DEPS_STAMP%"
+echo v1.4.5 > "%DEPS_STAMP%"
 echo [%DATE% %TIME%] Installation check complete.>> "%INSTALL_LOG%"
 
 echo.

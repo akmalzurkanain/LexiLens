@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**LexiLens (`v1.4.4`)** is built to be **100% local-first, offline-capable, and privacy-respecting**.
+**LexiLens (`v1.4.5`)** is built to be **100% local-first, offline-capable, and privacy-respecting**.
 
 ## Summary
 
@@ -17,13 +17,13 @@ All personal state stays inside your LexiLens folder and is **preserved during i
 | --- | --- |
 | `data/` | Settings (`hud_settings.json`), saved vocabulary (`saved_vocab.csv`), adaptive reading progress (`learning_progress.json`), menu recall & scene layout caches, translation DBs (`translation_dbs/`), learned OCR memory, TTS cache, and optional local translator config (`translator_config.json`). |
 | `glossaries/` | Ships with only `general.json` by default; any custom game glossaries you create stay local. |
-| `logs/` | Rotating `runtime.log`, `install.log`, and any `Alt + B` snapshot / `Alt + Shift + B` recording ZIP files you generate. |
+| `logs/` | Rotating `runtime.log`, `install.log`, and any `Alt + B` snapshot / `Alt + Shift + B` recording (and `*-slim.zip`) files you generate. |
 
 Delete any file in `logs/` or `data/` at any time to clear it.
 
 ## Automatic Export Redaction (Enabled by Default)
 
-Whenever you export a **Bug Snapshot (`Alt + B`)**, **Flight Recording (`Alt + Shift + B`)**, **Diagnostics `.zip`**, **Quick Report**, or click **Copy Raw** in the Live Console, LexiLens scrubs identifying data automatically using the two privacy toggles in **Settings & Privacy**:
+Whenever you export a **Bug Snapshot (`Alt + B`)**, **Flight Recording (`Alt + Shift + B`)**, **Shrink Recording (`Shrink-Recording.bat`)**, **Diagnostics `.zip`**, **Quick Report**, or click **Copy Raw** in the Live Console, LexiLens scrubs identifying data automatically using the two privacy toggles in **Settings & Privacy**:
 
 1. **Keyframe & Snapshot PNGs (`frames/frame_*.png`, `snapshot_annotated.png`)**
    - Blacks out the **bottom-left and bottom-right corner UID watermark zones** (bottom `5.5%` height × `24%` width on each side).
@@ -35,7 +35,7 @@ Whenever you export a **Bug Snapshot (`Alt + B`)**, **Flight Recording (`Alt + S
    - Bare 9–14 digit numeric game UIDs → `[UID]`
    - Local OS home-directory usernames (`C:\Users\<name>\...`, `C:/Users/<name>/...`, `file:///C:/Users/<name>/...`, `/home/<name>/...`, `/Users/<name>/...`) → `[USER]` (shared folders like `Public` / `Default` are preserved).
 
-During a Flight Recording, raw frames are held in memory only (capped at **30 keyframes** / **5 minutes**), downscaled `2×`, and discarded immediately once the redacted `.zip` is written to `logs/`.
+During a Flight Recording, raw frames are held in memory only (capped at **30 keyframes** / **5 minutes**), saved as compact 8-bit indexed PNGs (`~2.5 MB` typical total), and discarded immediately once the redacted `.zip` is written to `logs/`.
 
 ## Before Sharing a Snapshot or Recording Publicly
 

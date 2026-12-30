@@ -56,6 +56,21 @@ def _png_chunk(tag: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
 
+def _build_332_palette_tables() -> Tuple[bytes, bytes, bytes, bytes]:
+    pal = bytearray(256 * 3)
+    for idx in range(256):
+        pal[idx * 3] = ((idx >> 5) & 7) * 255 // 7
+        pal[idx * 3 + 1] = ((idx >> 2) & 7) * 255 // 7
+        pal[idx * 3 + 2] = (idx & 3) * 255 // 3
+    r_lut = bytes(((v * 7 + 127) // 255) << 5 for v in range(256))
+    g_lut = bytes(((v * 7 + 127) // 255) << 2 for v in range(256))
+    b_lut = bytes(((v * 3 + 127) // 255) for v in range(256))
+    return bytes(pal), r_lut, g_lut, b_lut
+
+
+_PLTE_332, _R332_LUT, _G332_LUT, _B332_LUT = _build_332_palette_tables()
+
+
 def _paeth_predictor(a: int, b: int, c: int) -> int:
     p = a + b - c
     pa = abs(p - a)
@@ -152,6 +167,40 @@ class SimpleRGBImage:
         chunks.append(_png_chunk(b"IEND", b""))
         return b"".join(chunks)
 
+    def to_compact_png_bytes(self) -> bytes:
+        """Encode RGB buffer as a compact 8-bit 3-3-2 indexed (PLTE) PNG (~10-12x smaller)."""
+        w, h = self.size
+        if w <= 0 or h <= 0 or not self.rgb_bytes:
+            if self.raw_bytes:
+                return self.raw_bytes
+            return b""
+        n_px = w * h
+        rgb = self.rgb_bytes
+        if len(rgb) < n_px * 3:
+            return self.to_png_bytes()
+        r_m = rgb[0::3].translate(_R332_LUT)
+        g_m = rgb[1::3].translate(_G332_LUT)
+        b_m = rgb[2::3].translate(_B332_LUT)
+        idx_bytes = (
+            int.from_bytes(r_m, "big")
+            | int.from_bytes(g_m, "big")
+            | int.from_bytes(b_m, "big")
+        ).to_bytes(n_px, "big")
+        row_span = w + 1
+        raw_rows = bytearray(row_span * h)
+        for y in range(h):
+            raw_rows[y * row_span + 1 : (y + 1) * row_span] = idx_bytes[y * w : (y + 1) * w]
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 3, 0, 0, 0)
+        return b"".join(
+            [
+                b"\x89PNG\r\n\x1a\n",
+                _png_chunk(b"IHDR", ihdr),
+                _png_chunk(b"PLTE", _PLTE_332),
+                _png_chunk(b"IDAT", zlib.compress(bytes(raw_rows), level=6)),
+                _png_chunk(b"IEND", b""),
+            ]
+        )
+
     def to_bmp_bytes(self) -> bytes:
         """Encode RGB pixel buffer as a standard bottom-up 24-bit uncompressed Windows BMP."""
         w, h = self.size
@@ -208,6 +257,7 @@ class SimpleRGBImage:
         color_type = 2
         bit_depth = 8
         idat_parts: List[bytes] = []
+        plte_data = b""
         info: Dict[str, str] = {}
 
         while pos + 8 <= len(data):
@@ -217,6 +267,8 @@ class SimpleRGBImage:
             pos += 12 + length
             if ctype == b"IHDR" and len(chunk_data) >= 13:
                 width, height, bit_depth, color_type = struct.unpack(">IIBB", chunk_data[:10])
+            elif ctype == b"PLTE":
+                plte_data = chunk_data
             elif ctype == b"IDAT":
                 idat_parts.append(chunk_data)
             elif ctype == b"tEXt" and b"\x00" in chunk_data:
@@ -231,13 +283,20 @@ class SimpleRGBImage:
             elif ctype == b"IEND":
                 break
 
-        if bit_depth != 8 or color_type not in (2, 6) or width <= 0 or height <= 0:
+        if (
+            bit_depth != 8
+            or color_type not in (2, 3, 6)
+            or width <= 0
+            or height <= 0
+            or (color_type == 3 and len(plte_data) < 3)
+        ):
             return cls(size=(width, height), rgb_bytes=b"", info=info, raw_bytes=data)
 
-        bpp = 3 if color_type == 2 else 4
+        bpp = 1 if color_type == 3 else (3 if color_type == 2 else 4)
         stride = width * bpp
         raw = zlib.decompress(b"".join(idat_parts))
         rgb_out = bytearray(width * height * 3)
+        idx_out = bytearray(width * height) if color_type == 3 else bytearray()
         prev_row = bytearray(stride)
         in_pos = 0
 
@@ -248,27 +307,38 @@ class SimpleRGBImage:
             in_pos += 1
             row = bytearray(raw[in_pos : in_pos + stride])
             in_pos += stride
-            for x in range(len(row)):
-                left = row[x - bpp] if x >= bpp else 0
-                up = prev_row[x]
-                up_left = prev_row[x - bpp] if x >= bpp else 0
-                if ftype == 1:
-                    row[x] = (row[x] + left) & 0xFF
-                elif ftype == 2:
-                    row[x] = (row[x] + up) & 0xFF
-                elif ftype == 3:
-                    row[x] = (row[x] + ((left + up) >> 1)) & 0xFF
-                elif ftype == 4:
-                    row[x] = (row[x] + _paeth_predictor(left, up, up_left)) & 0xFF
+            if ftype != 0:
+                for x in range(len(row)):
+                    left = row[x - bpp] if x >= bpp else 0
+                    up = prev_row[x]
+                    up_left = prev_row[x - bpp] if x >= bpp else 0
+                    if ftype == 1:
+                        row[x] = (row[x] + left) & 0xFF
+                    elif ftype == 2:
+                        row[x] = (row[x] + up) & 0xFF
+                    elif ftype == 3:
+                        row[x] = (row[x] + ((left + up) >> 1)) & 0xFF
+                    elif ftype == 4:
+                        row[x] = (row[x] + _paeth_predictor(left, up, up_left)) & 0xFF
             prev_row = row
-            out_row_off = y * width * 3
-            if bpp == 3:
+            if color_type == 3:
+                row_off = y * width
+                idx_out[row_off : row_off + width] = row
+            elif bpp == 3:
+                out_row_off = y * width * 3
                 rgb_out[out_row_off : out_row_off + width * 3] = row
             else:
+                out_row_off = y * width * 3
                 for px in range(width):
                     s_off = px * 4
                     d_off = out_row_off + px * 3
                     rgb_out[d_off : d_off + 3] = row[s_off : s_off + 3]
+
+        if color_type == 3:
+            pal_padded = plte_data[:768].ljust(768, b"\x00")
+            rgb_out[0::3] = idx_out.translate(pal_padded[0::3])
+            rgb_out[1::3] = idx_out.translate(pal_padded[1::3])
+            rgb_out[2::3] = idx_out.translate(pal_padded[2::3])
 
         return cls(size=(width, height), rgb_bytes=bytes(rgb_out), info=info, raw_bytes=data)
 

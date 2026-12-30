@@ -497,6 +497,7 @@ def draw_debug_boxes_png(
     redact_uid: bool = True,
     redact_player: bool = True,
     player_name: str = "",
+    compact: bool = False,
 ) -> bytes:
     """Draw OCR (green), dialogue cover (cyan), HUD cover (amber) boxes and mask UID/player zones."""
     from ocr_engine import SimpleRGBImage
@@ -582,7 +583,7 @@ def draw_debug_boxes_png(
             _fill_rect_rgb(buf, w, h, rx - 2, ry - 2, rw + 4, rh + 4)
 
     annotated = SimpleRGBImage((w, h), bytes(buf))
-    return annotated.to_png_bytes()
+    return annotated.to_compact_png_bytes() if compact else annotated.to_png_bytes()
 
 
 def _trim_blocks_for_snapshot(blocks: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
@@ -1124,11 +1125,12 @@ class SessionRecorder:
         self,
         *,
         logs_dir: Path = LOGS_DIR,
-        version: str = "1.4.4",
+        version: str = "1.4.5",
         status_snapshot: Optional[Dict[str, Any]] = None,
         player_name: str = "",
         redact_uid: bool = True,
         redact_player: bool = True,
+        compact_frames: bool = True,
     ) -> Dict[str, Any]:
         """Render redacted keyframes, write timeline.jsonl + logs into a session ZIP, and free memory."""
         with self._lock:
@@ -1140,7 +1142,7 @@ class SessionRecorder:
             self._events.clear()
             self._keyframes.clear()
 
-        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.4"))
+        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.5"))
         ts_str = datetime.now().strftime("%Y%m%d-%H%M%S")
         filename = f"lexilens-session-v{ver}-{ts_str}.zip"
 
@@ -1178,13 +1180,19 @@ class SessionRecorder:
                     raw_regions=kf.get("raw_regions"),
                     overlay_covers=kf.get("overlay_covers"),
                     overlay_rect=scaled_rect,
+                    max_size=(960, 540),
                     redact_uid=redact_uid,
                     redact_player=redact_player,
                     player_name=player_name,
+                    compact=compact_frames,
                 )
                 if png_bytes:
                     saved_frames += 1
-                    zf.writestr(f"frames/frame_{int(kf['index']):03d}.png", png_bytes)
+                    zf.writestr(
+                        f"frames/frame_{int(kf['index']):03d}.png",
+                        png_bytes,
+                        compress_type=zipfile.ZIP_STORED,
+                    )
             for name in ("install.log", "runtime.log"):
                 lp = logs_dir / name
                 if lp.exists():
@@ -1214,5 +1222,181 @@ class SessionRecorder:
             "duration_sec": duration_sec,
             "download_url": f"/api/recording/download/{filename}",
         }
+
+
+def shrink_session_zip(
+    zip_path: Optional[Path] = None,
+    *,
+    logs_dir: Path = LOGS_DIR,
+    max_size: Tuple[int, int] = (960, 540),
+    player_name: str = "",
+    redact_uid: bool = True,
+    redact_player: bool = True,
+) -> Dict[str, Any]:
+    """Re-encode PNG frames in a Flight Recorder .zip to compact 8-bit PLTE PNG and scrub text."""
+    from ocr_engine import SimpleRGBImage
+
+    src: Optional[Path] = None
+    if zip_path is not None:
+        cand = Path(zip_path)
+        if not cand.exists() and not cand.is_absolute():
+            alt = logs_dir / cand.name
+            if alt.exists():
+                cand = alt
+        if not cand.exists() or not cand.is_file():
+            raise FileNotFoundError(f"Recording ZIP not found: {zip_path}")
+        src = cand.resolve()
+    else:
+        search_dirs = [logs_dir, Path.home() / "Downloads"]
+        for sdir in search_dirs:
+            if not sdir.exists():
+                continue
+            candidates = [
+                p
+                for p in sdir.glob("lexilens-session-*.zip")
+                if p.is_file() and not p.stem.endswith("-slim")
+            ]
+            if candidates:
+                src = max(candidates, key=lambda p: p.stat().st_mtime).resolve()
+                break
+        if src is None:
+            raise FileNotFoundError("No Flight Recorder session .zip found in logs/ (or Downloads/).")
+
+    if not zipfile.is_zipfile(src):
+        raise ValueError(f"File is not a valid ZIP archive: {src.name}")
+
+    orig_size = src.stat().st_size
+    base_stem = src.stem[:-5] if src.stem.endswith("-slim") else src.stem
+    out_name = f"{base_stem}-slim.zip"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    out_path = logs_dir / out_name
+    tmp_path = logs_dir / f".{out_name}.tmp"
+
+    frames_shrunk = 0
+    try:
+        with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(
+            tmp_path, "w", compression=zipfile.ZIP_DEFLATED
+        ) as zout:
+            for info in zin.infolist():
+                if info.is_dir():
+                    continue
+                raw = zin.read(info)
+                low = info.filename.lower()
+                if low.endswith(".png"):
+                    chosen = raw
+                    try:
+                        im = SimpleRGBImage.from_bytes(raw)
+                        if im.rgb_bytes:
+                            im.thumbnail(max_size)
+                            comp = im.to_compact_png_bytes()
+                            if comp and len(comp) < len(raw):
+                                chosen = comp
+                                frames_shrunk += 1
+                    except Exception:
+                        chosen = raw
+                    zout.writestr(info.filename, chosen, compress_type=zipfile.ZIP_STORED)
+                elif low.endswith((".jsonl", ".json", ".txt", ".log")) or ".log." in low:
+                    text = raw.decode("utf-8", errors="replace")
+                    scrubbed = redact_sensitive_text(
+                        text,
+                        player_name=player_name,
+                        redact_uid=redact_uid,
+                        redact_player=redact_player,
+                    )
+                    zout.writestr(info.filename, scrubbed.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+                else:
+                    zout.writestr(info.filename, raw, compress_type=zipfile.ZIP_DEFLATED)
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    new_size = out_path.stat().st_size
+    saved_pct = round((1.0 - (new_size / max(1, orig_size))) * 100.0, 1)
+    return {
+        "ok": True,
+        "source_filename": src.name,
+        "filename": out_name,
+        "path": str(out_path),
+        "original_bytes": orig_size,
+        "size_bytes": new_size,
+        "saved_percent": saved_pct,
+        "frames_shrunk": frames_shrunk,
+        "download_url": f"/api/recording/download/{out_name}",
+    }
+
+
+def _load_saved_privacy_settings() -> Tuple[str, bool, bool]:
+    cfg_path = APP_ROOT / "data" / "hud_settings.json"
+    if not cfg_path.exists():
+        return "", True, True
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return "", True, True
+        return (
+            str(data.get("player_name") or "").strip(),
+            bool(data.get("redact_uid_in_snapshots", True)),
+            bool(data.get("redact_player_in_snapshots", True)),
+        )
+    except Exception:
+        return "", True, True
+
+
+def _cli_main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+    import subprocess
+
+    parser = argparse.ArgumentParser(description="LexiLens log & Flight Recorder utilities")
+    parser.add_argument(
+        "--shrink",
+        nargs="?",
+        const="__LATEST__",
+        default=None,
+        help="Shrink a Flight Recorder session .zip (defaults to latest in logs/ or Downloads/).",
+    )
+    parser.add_argument(
+        "--open-explorer",
+        action="store_true",
+        help="Select the output *-slim.zip file in Windows File Explorer.",
+    )
+    args = parser.parse_args(argv)
+    if args.shrink is None:
+        parser.print_help()
+        return 0
+
+    player_name, redact_uid, redact_player = _load_saved_privacy_settings()
+    target = None if args.shrink == "__LATEST__" else Path(args.shrink.strip().strip('"'))
+    try:
+        res = shrink_session_zip(
+            target,
+            logs_dir=LOGS_DIR,
+            player_name=player_name,
+            redact_uid=redact_uid,
+            redact_player=redact_player,
+        )
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    orig_mb = res["original_bytes"] / (1024.0 * 1024.0)
+    new_mb = res["size_bytes"] / (1024.0 * 1024.0)
+    print(
+        f"Shrunk {res['source_filename']} ({orig_mb:.1f} MB -> {new_mb:.1f} MB, "
+        f"-{res['saved_percent']:.1f}%, {res['frames_shrunk']} frames) -> {res['path']}"
+    )
+    if args.open_explorer and sys.platform == "win32":
+        try:
+            subprocess.Popen(["explorer.exe", f"/select,{res['path']}"])
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_cli_main())
 
 

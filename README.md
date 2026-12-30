@@ -2,7 +2,7 @@
 
 **Local-first, anti-cheat-safe Japanese game & media active-recall learning companion — with a click-through Monitor 1 HUD overlay and a Material 3 Studio companion on Monitor 2.**
 
-![Release](https://img.shields.io/badge/release-v1.4.4-blue)
+![Release](https://img.shields.io/badge/release-v1.4.5-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011-0078D4)
 ![Smart App Control](https://img.shields.io/badge/Smart%20App%20Control-Compatible-success)
 ![Runtime](https://img.shields.io/badge/core%20runtime-0%25%20AI%20%2F%200%25%20GPU-8A2BE2)
@@ -22,7 +22,7 @@ LexiLens runs strictly as an external optical/display tool: it reads game text f
 
 ### Option 1 — Zero-Install Desktop App (`Start-LexiLens.bat`) *(Recommended)*
 
-1. Download the latest release ZIP from [**GitHub Releases**](https://github.com/akmalzurkanain/LexiLens/releases/latest) (e.g. `v1.4.4`) and extract it to a folder such as `C:\Apps\LexiLens`.
+1. Download the latest release ZIP from [**GitHub Releases**](https://github.com/akmalzurkanain/LexiLens/releases/latest) (e.g. `v1.4.5`) and extract it to a folder such as `C:\Apps\LexiLens`.
 2. Double-click **`Start-LexiLens.bat`** — **no Python installation required**.
    - **First run:** Opens a Microsoft-signed WPF visual setup card (`ui/launcher_ui.ps1`) that downloads **official PSF-signed Python 3.12.8** into `.tools\psf-python\`, installs pure-Python dependencies + offline Japanese dictionary (`jamdict-data`), removes any unsigned `.pyd`/`.dll` files, and creates a `LexiLens.lnk` desktop shortcut.
    - **Daily launches:** Starts silently via windowless PSF-signed `pythonw.exe` (no terminal window), displays an instant offline Material 3 splash (`ui/splash.html`), and opens the companion app on **Monitor 2**.
@@ -45,7 +45,7 @@ Click the **Update** icon in the Navigation Rail — or run **`Update-LexiLens.b
 
 ---
 
-## Feature Tour (`v1.4.4`)
+## Feature Tour (`v1.4.5`)
 
 ### 1. Google Material 3 Studio UI
 - **Dark & Light themes** with a slim Top App Bar and left Navigation Rail: **Live Overlay**, **Companion Learn**, **Saved**, **Quiz**, and **Settings & Privacy**.
@@ -76,8 +76,9 @@ Click the **Update** icon in the Navigation Rail — or run **`Update-LexiLens.b
 
 ### 5. Privacy-Redacted Diagnostics, Bug Snapshot & Flight Recorder
 - **In-App Live Console (`` Ctrl + ` ``):** **Live Console**, **Runtime Log**, and **Install Log** tabs with `ALL / INFO / WARN / ERROR` filter chips, search, Pause/Resume, and Clear. Real-time streaming runs **only** while open (zero gameplay overhead).
+- **Shrink Recording (`Shrink-Recording.bat` / Live Console):** Compresses older Flight Recorder `.zip` files into `*-slim.zip` (~12× smaller) and scrubs bare UUIDs / OS user paths.
 - **Bug Snapshot (`Alt + B`):** Saves a local redacted `.zip` (`snapshot_annotated.png`, `frame_debug.json`, `summary.txt`, logs) to `logs/`.
-- **Session Flight Recorder (`Alt + Shift + B`):** Records a lightweight redacted session `.zip` (`timeline.jsonl` + up to **30** `2×` downscaled annotated keyframes, auto-stops at **5 minutes**).
+- **Session Flight Recorder (`Alt + Shift + B`):** Records a lightweight redacted session `.zip` (`timeline.jsonl` + up to **30** compact 8-bit indexed PNG keyframes (`~2.5 MB` typical), auto-stops at **5 minutes**).
 - **Automatic Redaction (On by Default):** Blacks out bottom-left/bottom-right corner UID zones and matching OCR boxes on PNGs, and scrubs configured `player_name` → `[PLAYER]`, `UID:`/`UUID:` → `UID:[REDACTED]`, bare RFC-4122 UUIDs → `[UUID]`, 9–14 digit IDs → `[UID]`, and OS usernames in paths (`C:\Users\[USER]\...`, `/home/[USER]/...`) across exported JSON, logs, Quick Reports, and **Copy Raw** clipboard text. See [`PRIVACY.md`](PRIVACY.md) for full details and tips before sharing bundles publicly.
 
 ---
@@ -103,6 +104,7 @@ Click the **Update** icon in the Navigation Rail — or run **`Update-LexiLens.b
 ├── Start-LexiLens.bat           # One-click Windows launcher (fast pythonw.exe / WPF setup / --console)
 ├── Start-LexiLens-Console.bat   # Convenience shortcut for console diagnostic startup
 ├── Update-LexiLens.bat          # One-click in-place code & docs updater (preserves user data/)
+├── Shrink-Recording.bat         # Double-click or drag-and-drop Flight Recording ZIP shrinker
 ├── Build-Windows-Exe.bat        # Optional standalone PyInstaller LexiLens.exe builder
 ├── app_updater.py               # Pure-stdlib GitHub Releases checker & safe allowlisted updater
 ├── desktop_app.py               # Standalone chromeless window wrapper (127.0.0.1 loopback)
@@ -165,7 +167,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) before submitting a pull request.
 - [`SECURITY.md`](SECURITY.md) — Smart App Control architecture, anti-cheat boundaries, and vulnerability reporting.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Rules and workflows for contributors.
 - [`CHANGELOG.md`](CHANGELOG.md) — Version-by-version release notes.
-- [`BRD.md`](BRD.md) — Functional and non-functional requirements aligned with `v1.4.4`.
+- [`BRD.md`](BRD.md) — Functional and non-functional requirements aligned with `v1.4.5`.
 
 ---
 

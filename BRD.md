@@ -1,4 +1,4 @@
-# Business Requirements Document: LexiLens (`v1.4.4`)
+# Business Requirements Document: LexiLens (`v1.4.5`)
 
 ## 1. Executive Summary & Objectives
 
@@ -47,7 +47,7 @@ LexiLens is a **local-first, offline-capable, anti-cheat-safe Japanese Game & Me
     - Live Task-Manager-style CPU% & RAM MB monitor (`kernel32.dll`/`psapi.dll`), **Eco / Balanced / Fast** performance modes, `BELOW_NORMAL_PRIORITY_CLASS`, and Option 1 **Auto-Quit on Window Close** (`3.5s` reload grace) + Navigation Rail Quit button.
 13. **FR-13 — Privacy-Redacted Diagnostics, Bug Snapshot & Flight Recorder:**
     - Opt-in in-app **Live Console** (`` Ctrl + ` ``) with `ALL/INFO/WARN/ERROR` filtering, search, Pause/Resume, and Clear (zero gameplay overhead when closed).
-    - Manual-only **Bug Snapshot (`Alt + B`)** and **Session Flight Recorder (`Alt + Shift + B`)** saving redacted `.zip` bundles (`timeline.jsonl` + up to 30 `2×` downscaled annotated keyframes, 5-minute cap) locally under `logs/`.
+    - Manual-only **Bug Snapshot (`Alt + B`)** and **Session Flight Recorder (`Alt + Shift + B`)** saving redacted `.zip` bundles (`timeline.jsonl` + up to 30 compact 8-bit indexed PNG keyframes (`~2.5 MB` typical), 5-minute cap) locally under `logs/`, plus 1-click **Shrink Recording** (`Shrink-Recording.bat` / `POST /api/recording/shrink`) to compress older `.zip` bundles into `*-slim.zip`.
 
 ## 4. Non-Functional Requirements
 

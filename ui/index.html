@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LexiLens v1.4.4 — Game &amp; Media Companion</title>
-  <link rel="stylesheet" href="/static/styles.css?v=1.4.4" />
+  <title>LexiLens v1.4.5 — Game &amp; Media Companion</title>
+  <link rel="stylesheet" href="/static/styles.css?v=1.4.5" />
 </head>
 <body class="m3-body">
   <div class="m3-app-shell">
@@ -72,7 +72,7 @@
         <div class="topbar-left">
           <div class="brand">
             <span class="brand-title" id="pageTitle">Live Overlay</span>
-            <span id="appVersionBadge" class="version-badge" title="Installed LexiLens version">v1.4.4</span>
+            <span id="appVersionBadge" class="version-badge" title="Installed LexiLens version">v1.4.5</span>
             <span id="liveStatusPill" class="status-dot-pill" title="Monitor 1 → Monitor 2 Live Sync">
               <span class="dot"></span>
               <span id="liveStatusText">Live</span>
@@ -670,6 +670,7 @@
           <button id="copyQuickReportBtn" class="btn btn-primary btn-sm" type="button" title="Copy compact redacted Markdown report to paste into chat">Copy Quick Report</button>
           <button id="exportLogsZipBtn" class="btn btn-secondary btn-sm" type="button" title="Download compact redacted diagnostics .zip (summary + logs)">Export .zip</button>
           <button id="downloadBugSnapshotBtn" class="btn btn-secondary btn-sm" type="button" title="Download privacy-redacted annotated game frame (OCR + overlay boxes) + frame debug JSON + logs .zip">Bug Snapshot</button>
+          <button id="shrinkRecordingBtn" class="btn btn-secondary btn-sm" type="button" title="Compress latest Flight Recorder session .zip (~12x smaller) &amp; scrub UUIDs/paths for easy sharing">Shrink Recording</button>
           <button id="openLogsFolderBtn" class="btn btn-ghost btn-sm" type="button" title="Open logs folder in File Explorer">Open Folder</button>
           <button id="refreshLogsBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
           <button id="copyLogsBtn" class="btn btn-ghost btn-sm" type="button">Copy Raw</button>
@@ -727,6 +728,6 @@
 
   <div id="toastContainer" class="toast-container"></div>
   <audio id="ttsAudioPlayer" hidden></audio>
-  <script src="/static/app.js?v=1.4.4"></script>
+  <script src="/static/app.js?v=1.4.5"></script>
 </body>
 </html>

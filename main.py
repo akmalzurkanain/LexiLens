@@ -80,6 +80,7 @@ from logger_utils import (
     read_logs,
     register_live_log_listener,
     save_debug_snapshot_to_logs,
+    shrink_session_zip,
 )
 from nlp_analyzer import (
     DEFAULT_LANGUAGE,
@@ -1343,6 +1344,45 @@ class CompanionRuntime:
             info["duration_sec"],
         )
         self.schedule_broadcast({"type": "recording_saved", "payload": info})
+        return info
+
+    def handle_shrink_recording(self, filename: Optional[str] = None) -> Dict[str, Any]:
+        target: Optional[Path] = None
+        if filename:
+            raw_name = str(filename).strip()
+            if (
+                "/" in raw_name
+                or "\\" in raw_name
+                or ".." in raw_name
+                or not re.fullmatch(r"lexilens-session-[0-9A-Za-z._-]+\.zip", raw_name)
+            ):
+                raise ApiError(400, "Invalid recording filename.")
+            cand = (LOGS_DIR / raw_name).resolve()
+            try:
+                cand.relative_to(LOGS_DIR.resolve())
+            except ValueError as exc:
+                raise ApiError(400, "Invalid recording path.") from exc
+            target = cand
+        try:
+            info = shrink_session_zip(
+                target,
+                logs_dir=LOGS_DIR,
+                player_name=self.player_name,
+                redact_uid=self.redact_uid_in_snapshots,
+                redact_player=self.redact_player_in_snapshots,
+            )
+        except FileNotFoundError as exc:
+            raise ApiError(404, str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        _LOG.info(
+            "Shrunk recording %s -> %s (%.1f MB -> %.1f MB, -%.1f%%).",
+            info["source_filename"],
+            info["filename"],
+            info["original_bytes"] / (1024.0 * 1024.0),
+            info["size_bytes"] / (1024.0 * 1024.0),
+            info["saved_percent"],
+        )
         return info
 
     def _auto_stop_recording(self) -> None:
@@ -2676,6 +2716,16 @@ def _create_starlette_app() -> Starlette:
     async def resources_status(_req: Request) -> JSONResponse:
         return JSONResponse(runtime.get_resource_stats(), headers=_NO_CACHE_HEADERS)
 
+    async def _json_body(req: Request) -> Dict[str, Any]:
+        try:
+            raw = await req.body()
+            if not raw or not raw.strip():
+                return {}
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
     async def app_create_shortcut(req: Request) -> JSONResponse:
         body = await _json_body(req)
         loc = str((body or {}).get("location") or "desktop").strip().lower()
@@ -2686,6 +2736,14 @@ def _create_starlette_app() -> Starlette:
 
     async def recording_stop(_req: Request) -> JSONResponse:
         return JSONResponse(runtime.handle_stop_recording(), headers=_NO_CACHE_HEADERS)
+
+    async def recording_shrink(req: Request) -> JSONResponse:
+        body = await _json_body(req)
+        fname = (body or {}).get("filename") if isinstance(body, dict) else None
+        try:
+            return JSONResponse(runtime.handle_shrink_recording(filename=fname), headers=_NO_CACHE_HEADERS)
+        except ApiError as exc:
+            return _err(exc)
 
     async def recording_download(req: Request) -> Response:
         raw_name = str(req.path_params.get("filename") or "")
@@ -2723,6 +2781,7 @@ def _create_starlette_app() -> Starlette:
         Route("/api/app/create-shortcut", app_create_shortcut, methods=["POST"]),
         Route("/api/recording/start", recording_start, methods=["POST"]),
         Route("/api/recording/stop", recording_stop, methods=["POST"]),
+        Route("/api/recording/shrink", recording_shrink, methods=["POST"]),
         Route("/api/recording/download/{filename}", recording_download, methods=["GET"]),
         Route("/api/hud/status", hud_status, methods=["GET"]),
         Route("/api/hud/windows", hud_windows, methods=["GET"]),
@@ -3207,6 +3266,14 @@ def _create_fastapi_app() -> Any:
     @fast.post("/api/recording/stop")
     def post_recording_stop() -> Response:
         return JSONResponse(runtime.handle_stop_recording(), headers=_NO_CACHE_HEADERS)
+
+    @fast.post("/api/recording/shrink")
+    def post_recording_shrink(payload: Optional[Dict[str, Any]] = None) -> Response:
+        fname = payload.get("filename") if isinstance(payload, dict) else None
+        try:
+            return JSONResponse(runtime.handle_shrink_recording(filename=fname), headers=_NO_CACHE_HEADERS)
+        except ApiError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
     @fast.get("/api/recording/download/{filename}")
     def get_recording_download(filename: str) -> Response:
