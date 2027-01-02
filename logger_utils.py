@@ -1013,6 +1013,7 @@ class SessionRecorder:
         self._started_at: float = 0.0
         self._last_kf_ts: float = 0.0
         self._last_kf_sig: str = ""
+        self._effective_kf_interval: float = self.min_keyframe_interval_sec
         self._events: List[Dict[str, Any]] = []
         self._keyframes: List[Dict[str, Any]] = []
         self._last_saved_filename: str = ""
@@ -1023,6 +1024,7 @@ class SessionRecorder:
             self._started_at = time.monotonic()
             self._last_kf_ts = 0.0
             self._last_kf_sig = ""
+            self._effective_kf_interval = self.min_keyframe_interval_sec
             self._events.clear()
             self._keyframes.clear()
             return self.get_status()
@@ -1097,7 +1099,9 @@ class SessionRecorder:
                     for c in cov_list[:20]
                 ],
             }
+            event_idx = -1
             if len(self._events) < self.max_events:
+                event_idx = len(self._events)
                 self._events.append(event)
 
             sig = "|".join(
@@ -1105,10 +1109,18 @@ class SessionRecorder:
             ) + "#" + str(len(raw_list))
             should_capture_kf = (
                 image is not None
-                and len(self._keyframes) < self.max_keyframes
-                and (not self._keyframes or (now - self._last_kf_ts) >= self.min_keyframe_interval_sec)
+                and (not self._keyframes or (now - self._last_kf_ts) >= self._effective_kf_interval)
                 and (not self._keyframes or sig != self._last_kf_sig)
             )
+            if should_capture_kf and len(self._keyframes) >= self.max_keyframes:
+                if self.max_keyframes >= 4:
+                    # Spread keyframes across the full session by thinning older frames & doubling interval
+                    self._keyframes = [self._keyframes[0]] + [
+                        self._keyframes[i] for i in range(1, len(self._keyframes)) if i % 2 == 1
+                    ]
+                    self._effective_kf_interval = min(15.0, self._effective_kf_interval * 2.0)
+                else:
+                    should_capture_kf = False
             if should_capture_kf:
                 small_img, scale = _downscale_image_2x(image)
                 self._last_kf_ts = now
@@ -1116,6 +1128,7 @@ class SessionRecorder:
                 self._keyframes.append(
                     {
                         "index": len(self._keyframes) + 1,
+                        "event_index": event_idx,
                         "t": elapsed,
                         "image": small_img,
                         "scale": scale,
@@ -1130,7 +1143,7 @@ class SessionRecorder:
         self,
         *,
         logs_dir: Path = LOGS_DIR,
-        version: str = "1.4.6",
+        version: str = "1.4.7",
         status_snapshot: Optional[Dict[str, Any]] = None,
         player_name: str = "",
         redact_uid: bool = True,
@@ -1147,9 +1160,39 @@ class SessionRecorder:
             self._events.clear()
             self._keyframes.clear()
 
-        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.6"))
+        ver = re.sub(r"[^0-9A-Za-z._-]+", "", str(version or "1.4.7"))
         ts_str = datetime.now().strftime("%Y%m%d-%H%M%S")
         filename = f"lexilens-session-v{ver}-{ts_str}.zip"
+
+        rendered_frames: List[Tuple[str, bytes]] = []
+        saved_frames = 0
+        for kf in keyframes:
+            rect = kf.get("overlay_rect") or {}
+            scale = float(kf.get("scale", 1.0))
+            scaled_rect = {
+                "left": rect.get("left", 0),
+                "top": rect.get("top", 0),
+                "width": max(1, int(round(float(rect.get("width", 1920)) * scale))),
+                "height": max(1, int(round(float(rect.get("height", 1080)) * scale))),
+            } if rect else None
+            png_bytes = draw_debug_boxes_png(
+                image=kf.get("image"),
+                raw_regions=kf.get("raw_regions"),
+                overlay_covers=kf.get("overlay_covers"),
+                overlay_rect=scaled_rect,
+                max_size=(960, 540),
+                redact_uid=redact_uid,
+                redact_player=redact_player,
+                player_name=player_name,
+                compact=compact_frames,
+            )
+            if png_bytes:
+                saved_frames += 1
+                rel_name = f"frames/frame_{saved_frames:03d}.png"
+                rendered_frames.append((rel_name, png_bytes))
+                ev_idx = int(kf.get("event_index", -1))
+                if 0 <= ev_idx < len(events):
+                    events[ev_idx]["keyframe"] = rel_name
 
         timeline_lines = [
             json.dumps(
@@ -1167,37 +1210,11 @@ class SessionRecorder:
         )
 
         buf = io.BytesIO()
-        saved_frames = 0
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("timeline.jsonl", ("\n".join(timeline_lines) + ("\n" if timeline_lines else "")).encode("utf-8"))
             zf.writestr("summary.txt", summary_text.encode("utf-8"))
-            for kf in keyframes:
-                rect = kf.get("overlay_rect") or {}
-                scale = float(kf.get("scale", 1.0))
-                scaled_rect = {
-                    "left": rect.get("left", 0),
-                    "top": rect.get("top", 0),
-                    "width": max(1, int(round(float(rect.get("width", 1920)) * scale))),
-                    "height": max(1, int(round(float(rect.get("height", 1080)) * scale))),
-                } if rect else None
-                png_bytes = draw_debug_boxes_png(
-                    image=kf.get("image"),
-                    raw_regions=kf.get("raw_regions"),
-                    overlay_covers=kf.get("overlay_covers"),
-                    overlay_rect=scaled_rect,
-                    max_size=(960, 540),
-                    redact_uid=redact_uid,
-                    redact_player=redact_player,
-                    player_name=player_name,
-                    compact=compact_frames,
-                )
-                if png_bytes:
-                    saved_frames += 1
-                    zf.writestr(
-                        f"frames/frame_{int(kf['index']):03d}.png",
-                        png_bytes,
-                        compress_type=zipfile.ZIP_STORED,
-                    )
+            for rel_name, png_bytes in rendered_frames:
+                zf.writestr(rel_name, png_bytes, compress_type=zipfile.ZIP_STORED)
             for name in ("install.log", "runtime.log"):
                 lp = logs_dir / name
                 if lp.exists():

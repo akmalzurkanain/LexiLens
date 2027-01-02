@@ -1,4 +1,4 @@
-# Business Requirements Document: LexiLens (`v1.4.6`)
+# Business Requirements Document: LexiLens (`v1.4.7`)
 
 ## 1. Executive Summary & Objectives
 

@@ -425,7 +425,11 @@ class StickyCoverTracker:
                     if cov.kind == "dialogue" and same_text and old_prio == new_prio:
                         old_bottom = sc.cover.y + sc.cover.h
                         new_bottom = cov.y + cov.h
-                        expands = cov.y < sc.cover.y - 4 or new_bottom > old_bottom + 6
+                        expands = (
+                            cov.y < sc.cover.y - 4
+                            or new_bottom > old_bottom + 6
+                            or cov.w > sc.cover.w + 24
+                        )
                         if not expands:
                             sc.last_seen = ts
                             merged_items.append(sc)
@@ -517,6 +521,20 @@ _COVER_FIELDS = (
 )
 
 
+def is_fade_or_blank_grid(grid: List[int]) -> bool:
+    """Return True for near-black fade-to-black or near-white flash luminance grids."""
+    if not grid:
+        return True
+    n = len(grid)
+    mean = sum(grid) / n
+    edge_min = max(12, n // 16)
+    if mean < 22.0 and sum(1 for v in grid if v >= 36) < edge_min:
+        return True
+    if mean > 235.0 and sum(1 for v in grid if v <= 215) < edge_min:
+        return True
+    return False
+
+
 class MenuRecallCache:
     """Remembers menus with verified DB/Live/Override covers and restores them without OCR."""
 
@@ -579,12 +597,17 @@ class MenuRecallCache:
                 return
             loaded: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
             seq = 0
+            dropped_any = False
             for item in (raw.get("entries") or [])[-self.max_entries :]:
                 grid = item.get("grid")
                 cov_dicts = item.get("covers")
                 if not isinstance(grid, list) or len(grid) != self.grid_w * self.grid_h:
                     continue
                 if not isinstance(cov_dicts, list) or not cov_dicts:
+                    continue
+                int_grid = [int(v) for v in grid]
+                if is_fade_or_blank_grid(int_grid):
+                    dropped_any = True
                     continue
                 covers: List[OverlayCover] = []
                 for cd in cov_dicts:
@@ -596,7 +619,7 @@ class MenuRecallCache:
                     continue
                 seq += 1
                 loaded[seq] = {
-                    "grid": [int(v) for v in grid],
+                    "grid": int_grid,
                     "covers": covers,
                     "blocks": list(item.get("blocks") or []),
                     "primary_block_index": int(item.get("primary_block_index", 0)),
@@ -606,6 +629,8 @@ class MenuRecallCache:
             with self._lock:
                 self._entries = loaded
                 self._seq = seq
+                if dropped_any:
+                    self._save_to_disk_locked()
         except Exception:
             pass
 
@@ -644,7 +669,7 @@ class MenuRecallCache:
             return False
 
         grid = compute_luma_grid(image, grid_w=self.grid_w, grid_h=self.grid_h)
-        if not grid:
+        if not grid or is_fade_or_blank_grid(grid):
             return False
 
         entry = {
@@ -692,7 +717,7 @@ class MenuRecallCache:
             items = list(self._entries.items())
 
         grid = compute_luma_grid(image, grid_w=self.grid_w, grid_h=self.grid_h)
-        if not grid:
+        if not grid or is_fade_or_blank_grid(grid):
             return None
 
         best_id: Optional[int] = None

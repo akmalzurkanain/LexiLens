@@ -243,6 +243,92 @@ def _guess_alignment(cx: float, preset_id: str, cy: float, w: float = 0.0, x: fl
     return "left"
 
 
+_COUNTER_HEAD_RE = re.compile(r"^(?:層|階|個|回|秒|分|時間|日|枚|本|体|人|章|話|波|戦|勝|敗|連|倍|級|段|%|％)\b")
+_BOTTOM_BAR_ICON_SEP_RE = re.compile(r"(?:[4AＢBＸXＹY]{0,2}[0０OＯ◎○〇①②③④⑤⑥⑦⑧⑨]+[AＢBＸXＹY・\-ー,、\s]*)")
+_SHORTCUT_JP_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def _split_horizontal_shortcut_regions(
+    kept: List[Tuple[Dict[str, Any], Optional[Dict[str, float]]]],
+) -> List[Tuple[Dict[str, Any], Optional[Dict[str, float]]]]:
+    """Split glued bottom-bar controller shortcut prompts separated by misread round button glyphs."""
+    out: List[Tuple[Dict[str, Any], Optional[Dict[str, float]]]] = []
+    for reg, snb in kept:
+        if not (
+            isinstance(snb, dict)
+            and float(snb.get("y", 0.0)) >= 0.88
+            and float(snb.get("h", 1.0)) <= 0.065
+            and float(snb.get("w", 0.0)) >= 0.10
+        ):
+            out.append((reg, snb))
+            continue
+
+        txt = str(reg.get("text") or "").strip()
+        if not txt:
+            out.append((reg, snb))
+            continue
+
+        raw_chunks: List[Tuple[str, int, int, bool]] = []
+        cursor = 0
+        for m in _BOTTOM_BAR_ICON_SEP_RE.finditer(txt):
+            if m.start() > cursor:
+                raw_chunks.append((txt[cursor : m.start()], cursor, m.start(), cursor > 0))
+            cursor = m.end()
+        if cursor < len(txt):
+            raw_chunks.append((txt[cursor:], cursor, len(txt), cursor > 0))
+
+        valid_chunks: List[Tuple[str, int, int]] = []
+        has_counter_collision = False
+        for piece, s_idx, e_idx, after_sep in raw_chunks:
+            cleaned = piece.strip(" ・-ー,、.。　")
+            if not cleaned:
+                continue
+            if after_sep and _COUNTER_HEAD_RE.match(cleaned):
+                has_counter_collision = True
+                break
+            if len(_SHORTCUT_JP_RE.findall(cleaned)) >= 2:
+                left_trim = piece.find(cleaned)
+                adj_s = s_idx + max(0, left_trim)
+                adj_e = adj_s + len(cleaned)
+                valid_chunks.append((cleaned, adj_s, adj_e))
+
+        if has_counter_collision or len(valid_chunks) < 2:
+            out.append((reg, snb))
+            continue
+
+        total_len = max(1, len(txt))
+        orig_box = reg.get("box")
+        orig_nb = reg.get("norm_box")
+        for chunk_txt, s_idx, e_idx in valid_chunks:
+            f0 = s_idx / total_len
+            f1 = e_idx / total_len
+            sub_snb = {
+                "x": round(float(snb["x"]) + f0 * float(snb["w"]), 4),
+                "y": float(snb["y"]),
+                "w": round(max(0.02, (f1 - f0) * float(snb["w"])), 4),
+                "h": float(snb["h"]),
+            }
+            sub_reg = dict(reg)
+            sub_reg["text"] = chunk_txt
+            if isinstance(orig_nb, dict):
+                sub_reg["norm_box"] = {
+                    "x": round(float(orig_nb["x"]) + f0 * float(orig_nb["w"]), 4),
+                    "y": float(orig_nb["y"]),
+                    "w": round(max(0.02, (f1 - f0) * float(orig_nb["w"])), 4),
+                    "h": float(orig_nb["h"]),
+                }
+            if isinstance(orig_box, list) and len(orig_box) >= 4:
+                bx, by, bw, bh = float(orig_box[0]), float(orig_box[1]), float(orig_box[2]), float(orig_box[3])
+                sub_reg["box"] = [
+                    int(round(bx + f0 * bw)),
+                    int(round(by)),
+                    max(12, int(round((f1 - f0) * bw))),
+                    int(round(bh)),
+                ]
+            out.append((sub_reg, sub_snb))
+    return out
+
+
 def filter_and_group_regions(
     regions: List[Dict[str, Any]],
     preset_id: str = "generic",
@@ -289,6 +375,7 @@ def filter_and_group_regions(
                 continue
         kept.append((reg, screen_norm))
 
+    kept = _split_horizontal_shortcut_regions(kept)
     if not kept:
         return []
 
@@ -461,6 +548,28 @@ def filter_and_group_regions(
                 hud_items.append(item)
 
     if dialogue_rows:
+        # Promote non-action fragments sitting on the exact same vertical row as dialogue_rows
+        same_row_promoted: List[int] = []
+        for h_idx, h_item in enumerate(hud_items):
+            if h_item.get("kind") == "speaker":
+                continue
+            h_nb = h_item.get("norm_box")
+            if not isinstance(h_nb, dict):
+                continue
+            h_txt = str(h_item.get("text") or "").strip()
+            if _is_ui_action_word(h_txt) or _SHOP_COUNTER_RE.match(h_txt):
+                continue
+            h_cx = float(h_nb["x"]) + float(h_nb["w"]) / 2.0
+            h_cy = float(h_nb["y"]) + float(h_nb["h"]) / 2.0
+            if 0.18 <= h_cx <= 0.82 and any(
+                abs(h_cy - (float(d_nb["y"]) + float(d_nb["h"]) / 2.0)) <= 0.020
+                for _, d_nb in dialogue_rows
+            ):
+                same_row_promoted.append(h_idx)
+        for h_idx in reversed(same_row_promoted):
+            p_item = hud_items.pop(h_idx)
+            dialogue_rows.append((p_item, p_item["norm_box"]))
+
         # Pull contiguous centered tutorial/body lines sitting just above dialogue_rows (bottom-up)
         pulled_any = True
         while pulled_any:
@@ -517,7 +626,7 @@ def filter_and_group_regions(
                 snb["x"] + snb["w"] < grp_min_x - 0.02
                 or snb["x"] > grp_max_x + 0.02
             )
-            if (same_row and horiz_gap > 0.06) or (not same_row and (row_gap > 0.065 or no_horiz_overlap)):
+            if (same_row and horiz_gap > 0.22) or (not same_row and (row_gap > 0.065 or no_horiz_overlap)):
                 groups.append([pair])
             else:
                 prev_group.append(pair)

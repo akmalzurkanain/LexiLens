@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**LexiLens (`v1.4.6`)** is built to be **100% local-first, offline-capable, and privacy-respecting**.
+**LexiLens (`v1.4.7`)** is built to be **100% local-first, offline-capable, and privacy-respecting**.
 
 ## Summary
 

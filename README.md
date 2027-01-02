@@ -2,7 +2,7 @@
 
 **Local-first, anti-cheat-safe Japanese game & media active-recall learning companion — with a click-through Monitor 1 HUD overlay and a Material 3 Studio companion on Monitor 2.**
 
-![Release](https://img.shields.io/badge/release-v1.4.6-blue)
+![Release](https://img.shields.io/badge/release-v1.4.7-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011-0078D4)
 ![Smart App Control](https://img.shields.io/badge/Smart%20App%20Control-Compatible-success)
 ![Runtime](https://img.shields.io/badge/core%20runtime-0%25%20AI%20%2F%200%25%20GPU-8A2BE2)
@@ -22,7 +22,7 @@ LexiLens runs strictly as an external optical/display tool: it reads game text f
 
 ### Option 1 — Zero-Install Desktop App (`Start-LexiLens.bat`) *(Recommended)*
 
-1. Download the latest release ZIP from [**GitHub Releases**](https://github.com/akmalzurkanain/LexiLens/releases/latest) (e.g. `v1.4.6`) and extract it to a folder such as `C:\Apps\LexiLens`.
+1. Download the latest release ZIP from [**GitHub Releases**](https://github.com/akmalzurkanain/LexiLens/releases/latest) (e.g. `v1.4.7`) and extract it to a folder such as `C:\Apps\LexiLens`.
 2. Double-click **`Start-LexiLens.bat`** — **no Python installation required**.
    - **First run:** Opens a Microsoft-signed WPF visual setup card (`ui/launcher_ui.ps1`) that downloads **official PSF-signed Python 3.12.8** into `.tools\psf-python\`, installs pure-Python dependencies + offline Japanese dictionary (`jamdict-data`), removes any unsigned `.pyd`/`.dll` files, and creates a `LexiLens.lnk` desktop shortcut.
    - **Daily launches:** Starts silently via windowless PSF-signed `pythonw.exe` (no terminal window), displays an instant offline Material 3 splash (`ui/splash.html`), and opens the companion app on **Monitor 2**.
@@ -45,7 +45,7 @@ Click the **Update** icon in the Navigation Rail — or run **`Update-LexiLens.b
 
 ---
 
-## Feature Tour (`v1.4.6`)
+## Feature Tour (`v1.4.7`)
 
 ### 1. Google Material 3 Studio UI
 - **Dark & Light themes** with a slim Top App Bar and left Navigation Rail: **Live Overlay**, **Companion Learn**, **Saved**, **Quiz**, and **Settings & Privacy**.
@@ -167,7 +167,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) before submitting a pull request.
 - [`SECURITY.md`](SECURITY.md) — Smart App Control architecture, anti-cheat boundaries, and vulnerability reporting.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Rules and workflows for contributors.
 - [`CHANGELOG.md`](CHANGELOG.md) — Version-by-version release notes.
-- [`BRD.md`](BRD.md) — Functional and non-functional requirements aligned with `v1.4.6`.
+- [`BRD.md`](BRD.md) — Functional and non-functional requirements aligned with `v1.4.7`.
 
 ---
 

@@ -125,6 +125,7 @@ _WIDE_DIGITS = str.maketrans("０１２３４５６７８９", "0123456789")
 _THOUSANDS_RE = re.compile(r"(?<=\d)[,、](?=\d{3}(?!\d))")
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
 _COUNT_RE = re.compile(r"\s*([×xX✕✖＊*+＋])\s*([0-9０-９]{1,6})\s*$")
+_PERCENT_SUFFIX_RE = re.compile(r"\s*([0-9０-９]{1,3}(?:\.[0-9０-９]{1,2})?)\s*[%％]\s*$")
 _JP_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 
 _KEY_PROMPT_RE = re.compile(
@@ -199,6 +200,7 @@ CREATE TABLE IF NOT EXISTS ocr_fixes (
 """
 MAX_OCR_FIX_ROWS = 5000
 MAX_OCR_FIX_PRUNE_BUFFER = 400
+LEARNED_FIX_SCHEMA_VERSION = 2
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])")
 _CHAPTER_NUMERAL_RE = re.compile(r"[・･\-－:：]\s*([一二三四五六七八九十百序前後上下甲乙丙丁\d]+)\s*$")
 _LEADING_DIGIT_NOISE_RE = re.compile(r"^[0-9０-９・•◆◇\-_=+ー〜~.]+")
@@ -318,41 +320,51 @@ def _has_unfilled_placeholders(translation: str, templated: Templated) -> bool:
 
 
 def strip_count_suffix(text: str) -> Tuple[str, str]:
-    """Split trailing item count suffixes such as ``繊維×2`` or ``強化+5``.
+    """Split trailing item count/percentage suffixes such as ``繊維×2``, ``強化+5``, or ``探索度53%``.
 
     Returns ``(base_text, formatted_suffix)``.
     """
     if not text:
         return "", ""
     m = _COUNT_RE.search(text)
-    if not m:
-        return text, ""
-    base = text[: m.start()].strip()
-    if not base:
-        return text, ""
-    op = m.group(1)
-    digits = m.group(2).translate(_WIDE_DIGITS)
-    if op in ("+", "＋"):
-        return base, f" +{digits}"
-    return base, f" ×{digits}"
+    if m:
+        base = text[: m.start()].strip()
+        if not base:
+            return text, ""
+        op = m.group(1)
+        digits = m.group(2).translate(_WIDE_DIGITS)
+        if op in ("+", "＋"):
+            return base, f" +{digits}"
+        return base, f" ×{digits}"
+    mp = _PERCENT_SUFFIX_RE.search(text)
+    if mp:
+        base = text[: mp.start()].strip()
+        if len(_JP_CHAR_RE.findall(base)) >= 2:
+            digits = mp.group(1).translate(_WIDE_DIGITS)
+            return base, f" {digits}%"
+    return text, ""
 
 
 _EDGE_NOISE_RE = re.compile(
     r"^[0-9０-９・、。,.!?\-_=+~〜ー/\\|:;'\"()\[\]{}◆◇●○■□▲△▼▽★☆•※►▶→⇒「」『』【】]+|[0-9０-９・、。,.!?\-_=+~〜/\\|:;'\"()\[\]{}◆◇●○■□▲△▼▽★☆•※►▶→⇒「」『』【】]+$"
 )
-_TRIVIAL_SINGLE_KANJI = set("一二三丨｜ノ丶乙十口日")
+_MISREAD_BANG_ASCII_RE = re.compile(r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]{2})[LIil|｜]+$")
+_MISREAD_BANG_HIRA_RE = re.compile(r"(?<=[\u3040-\u309f]{2})[一ー]+$")
+_TRIVIAL_SINGLE_KANJI = set("一二三丨｜ノ丶乙十口日第祠祚")
 
 
 def strip_ocr_edge_noise(text: str) -> str:
-    """Strip stray leading/trailing digits, bullets, or punctuation from OCR lines.
+    """Strip stray leading/trailing digits, bullets, punctuation, or misread trailing '!' from OCR lines.
 
-    Example: ``"9芽吹の谷へ移動-"`` -> ``"芽吹の谷へ移動"``, ``"ショップ."`` -> ``"ショップ"``.
+    Example: ``"9芽吹の谷へ移動-"`` -> ``"芽吹の谷へ移動"``, ``"ぶるるL"`` -> ``"ぶるる"``.
     Returns ``""`` when nothing meaningful remains or the string is unchanged.
     """
     raw = (text or "").strip()
     if not raw:
         return ""
     cleaned = _EDGE_NOISE_RE.sub("", raw).strip()
+    cleaned = _MISREAD_BANG_ASCII_RE.sub("", cleaned).strip()
+    cleaned = _MISREAD_BANG_HIRA_RE.sub("", cleaned).strip()
     if not cleaned or cleaned == raw or not _JP_CHAR_RE.search(cleaned):
         return ""
     return cleaned
@@ -817,6 +829,16 @@ class TranslationDBManager:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.executescript(_LEARNED_MEMORY_SCHEMA)
+                ver_row = conn.execute("PRAGMA user_version").fetchone()
+                cur_ver = int(ver_row[0]) if ver_row else 0
+                if cur_ver < LEARNED_FIX_SCHEMA_VERSION:
+                    conn.execute("DELETE FROM ocr_fixes")
+                    conn.execute(f"PRAGMA user_version = {LEARNED_FIX_SCHEMA_VERSION}")
+                    conn.commit()
+                    _LOG.info(
+                        "Upgraded learned_memory.sqlite ocr_fixes schema to v%d (cleared stale cached OCR fixes; user_overrides preserved).",
+                        LEARNED_FIX_SCHEMA_VERSION,
+                    )
                 ov_rows = conn.execute(
                     "SELECT key, bare_key, source_text, translation FROM user_overrides"
                 ).fetchall()
@@ -837,7 +859,11 @@ class TranslationDBManager:
                     self._ocr_fixes_map = {
                         str(rk): (str(mk), str(tr), max(1, int(cnt)))
                         for rk, mk, tr, cnt in fix_rows
-                        if rk and tr
+                        if rk
+                        and tr
+                        and len(bare_key(str(rk))) >= 4
+                        and "{n}" not in str(tr)
+                        and "{s}" not in str(tr)
                     }
         except Exception as exc:
             _LOG.warning("Failed to initialize learned_memory.sqlite: %s", exc)
@@ -1226,18 +1252,31 @@ class TranslationDBManager:
         # 4. Bare key (punctuation stripped)
         bk = bare_key(tmpl.key)
         if bk:
-            hit = self._bare_map.get(bk)
-            if hit and not _has_unfilled_placeholders(hit[0], tmpl):
-                return {
-                    "translation": format_key_prompts(fill_template(hit[0], tmpl)),
-                    "match_kind": "bare",
-                    "score": 0.96,
-                    "source": "db",
-                }
+            has_kanji_bk = bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", bk))
+            if len(bk) >= 3 or has_kanji_bk:
+                hit = self._bare_map.get(bk)
+                if hit and not _has_unfilled_placeholders(hit[0], tmpl):
+                    return {
+                        "translation": format_key_prompts(fill_template(hit[0], tmpl)),
+                        "match_kind": "bare",
+                        "score": 0.96,
+                        "source": "db",
+                    }
 
         # 5. Unambiguous prefix match (for typing-out dialogue lines)
         if bk and len(bk) >= 4 and self._bare_sorted_keys:
             import bisect
+
+            raw_stripped = (text or "").rstrip()
+            ends_sentence = raw_stripped.endswith(("。", "！", "？", "!", "?"))
+            if ends_sentence and len(bk) <= 12:
+                max_cand_len = len(bk) + 2
+            elif len(bk) <= 5:
+                max_cand_len = len(bk) + 3
+            elif len(bk) <= 9:
+                max_cand_len = int(len(bk) * 1.8) + 2
+            else:
+                max_cand_len = max(int(len(bk) * 3.5), len(bk) + 16)
 
             idx = bisect.bisect_left(self._bare_sorted_keys, bk)
             prefix_en = set()
@@ -1247,6 +1286,10 @@ class TranslationDBManager:
                 cand_k = self._bare_sorted_keys[idx]
                 if not cand_k.startswith(bk):
                     break
+                if len(cand_k) > max_cand_len:
+                    checked += 1
+                    idx += 1
+                    continue
                 entry = self._bare_map[cand_k]
                 if _has_unfilled_placeholders(entry[0], tmpl):
                     checked += 1
@@ -1492,7 +1535,7 @@ class TranslationDBManager:
 
     def _record_ocr_fix_locked(self, raw_text: str, match_kind: str, translation: str) -> None:
         raw_key = normalize_key(raw_text)
-        if not raw_key or len(raw_key) < 4 or not translation:
+        if not raw_key or len(raw_key) < 4 or len(bare_key(raw_key)) < 4 or not translation:
             return
         if "{n}" in translation or "{s}" in translation:
             return

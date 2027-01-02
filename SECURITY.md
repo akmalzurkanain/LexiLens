@@ -9,7 +9,7 @@ LexiLens is strictly an **external optical & display tool**:
 
 ## Windows 11 Smart App Control Design
 
-LexiLens `v1.4.6` is engineered to run cleanly with **Windows 11 Smart App Control enabled**:
+LexiLens `v1.4.7` is engineered to run cleanly with **Windows 11 Smart App Control enabled**:
 - Downloads and runs only the **official PSF-signed Python 3.12.8 embeddable runtime**.
 - Uses **pure-Python dependencies** (strips unsigned `.pyd` / `.dll` files from `site-packages` during setup) and **Microsoft-signed OS components** (`Windows.Media.Ocr`, `user32.dll`, `gdi32.dll`, `kernel32.dll`, `psapi.dll`, PowerShell WPF, Microsoft Edge `--app` window).
 - Runs its web server on **loopback only (`127.0.0.1`)**.
@@ -26,7 +26,7 @@ Only the latest release receives security and privacy fixes:
 
 | Version | Supported |
 | --- | --- |
-| `1.4.x` (latest: `1.4.6`) | Yes |
+| `1.4.x` (latest: `1.4.7`) | Yes |
 | `< 1.4.0` | No — please upgrade via `Update-LexiLens.bat` |
 
 ## Reporting a Vulnerability or Privacy Leak

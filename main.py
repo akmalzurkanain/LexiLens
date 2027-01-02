@@ -797,14 +797,15 @@ class CompanionRuntime:
         if source == "auto_watch":
             self.capture_manager.report_ocr_region_count(len(regions))
         if ocr_result.get("warning"):
-            should_warn = True
             if source == "auto_watch":
+                should_debug = False
                 with self._lock:
-                    if self._last_zero_region_warned:
-                        should_warn = False
-                    else:
+                    if not self._last_zero_region_warned:
                         self._last_zero_region_warned = True
-            if should_warn:
+                        should_debug = True
+                if should_debug:
+                    _LOG.debug("OCR (%s) warning: %s", source, ocr_result["warning"])
+            else:
                 _LOG.warning("OCR (%s) warning: %s", source, ocr_result["warning"])
         else:
             if regions:
@@ -1171,19 +1172,30 @@ class CompanionRuntime:
             and prev_dlg_cov is not None
             and (now_mono - prev_dlg_ts) <= 1.8
         ):
-            has_bottom_ocr = any(
-                (
-                    isinstance(r.get("norm_box"), dict)
-                    and float(r["norm_box"].get("y", 0.0)) >= 0.72
-                )
-                or (
-                    isinstance(r.get("box"), list)
-                    and len(r["box"]) >= 2
-                    and float(r["box"][1]) >= mon_size[1] * 0.72
-                )
-                for r in (raw_regions or [])
-            )
-            if has_bottom_ocr:
+            bottom_jp_chars = 0
+            has_bottom_ocr = False
+            for r in (raw_regions or []):
+                nb_r = r.get("norm_box")
+                b_r = r.get("box")
+                if isinstance(nb_r, dict):
+                    ry = float(nb_r.get("y", 0.0))
+                    rx = float(nb_r.get("x", 0.0))
+                    rw = float(nb_r.get("w", 0.0))
+                elif isinstance(b_r, list) and len(b_r) >= 4:
+                    rx = float(b_r[0]) / max(1.0, float(mon_size[0]))
+                    ry = float(b_r[1]) / max(1.0, float(mon_size[1]))
+                    rw = float(b_r[2]) / max(1.0, float(mon_size[0]))
+                else:
+                    continue
+                if ry < 0.72:
+                    continue
+                has_bottom_ocr = True
+                r_txt = str(r.get("text") or "").strip()
+                rcx = rx + rw / 2.0
+                if len(r_txt) <= 8 and 0.35 <= rcx <= 0.65 and ry < 0.82:
+                    continue
+                bottom_jp_chars += len(re.findall(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]", r_txt))
+            if has_bottom_ocr and bottom_jp_chars <= 5:
                 restored_dlg = _dlg_copy.copy(prev_dlg_cov)
                 covers = [
                     c
@@ -1226,7 +1238,13 @@ class CompanionRuntime:
             pre_obs_sources = [src_by_jp.get(c.source_jp, "gloss") for c in pre_nudge_covers]
             self.scene_learner.observe(game_key, pre_nudge_covers, pre_obs_sources)
 
-        if source == "auto_watch" and covers and not dialogue_settling:
+        if (
+            source == "auto_watch"
+            and covers
+            and len(pre_nudge_covers) >= 3
+            and not dialogue_settling
+            and not any(c.kind == "dialogue" for c in covers)
+        ):
             self.menu_recall.remember(image, covers, blocks, primary_idx, primary_analysis)
 
         if self.session_recorder.is_recording():

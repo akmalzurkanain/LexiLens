@@ -3592,7 +3592,7 @@ def test_v140_m3_studio_ui_assets_theme_privacy_controls_and_legacy_ids_preserve
 ) -> None:
     home = hud_client.get("/").text
     assert 'data-theme="dark"' in home
-    assert "v1.4.6" in home
+    assert "v1.4.7" in home
     for elem_id in (
         'id="themeToggleBtn"',
         'id="quickSnapshotBtn"',
@@ -3808,7 +3808,7 @@ def test_v141_menu_recall_no_unboundlocal_and_topdown_bmp_and_flight_recorder(
     )
     saved = sr.stop_and_save(
         logs_dir=tmp_path,
-        version="1.4.6",
+        version="1.4.7",
         player_name="TestPlayer",
         redact_uid=True,
         redact_player=True,
@@ -3866,7 +3866,7 @@ def test_v142_api_status_cors_and_no_cache_headers(hud_client: TestClient) -> No
         assert resp.status_code == 200
         assert resp.headers.get("access-control-allow-origin") == "*"
         assert "no-store" in (resp.headers.get("cache-control") or "").lower()
-        assert resp.json().get("version") == "1.4.6"
+        assert resp.json().get("version") == "1.4.7"
 
 
 def test_v142_win32_pid_stats_never_raises_on_ctypes_failure(
@@ -3894,14 +3894,14 @@ def test_v142_launcher_bat_parenthesized_crlf_and_splash_fallback() -> None:
     assert b"\r\n" in bat_bytes
     assert b"\n" not in bat_bytes.replace(b"\r\n", b"")
     bat_text = bat_bytes.decode("utf-8")
-    assert "v1.4.6" in bat_text
+    assert "v1.4.7" in bat_text
     assert "LEXILENS_SUPERVISED" not in bat_text
     assert ":launch_loop" not in bat_text
     assert "(\r\n    \"%PY_EXE%\" desktop_app.py --console" in bat_text
     assert "exit /b\r\n)" in bat_text
 
     splash_text = (root / "ui" / "splash.html").read_text(encoding="utf-8")
-    assert '"1.4.6"' in splash_text
+    assert '"1.4.7"' in splash_text
     assert 'mode: "no-cors"' in splash_text
     assert "redirectToApp" in splash_text
 
@@ -3932,7 +3932,7 @@ def test_v143_no_trailing_backslash_quote_in_bat_and_updater_sanitizes_root(
         captured["root"] = app_root
         return {
             "previous_version": "1.4.1",
-            "latest_version": "1.4.6",
+            "latest_version": "1.4.7",
             "updated_count": 3,
             "preserved": ["data/"],
         }
@@ -4042,11 +4042,11 @@ def test_v144_uuid_and_user_path_redaction_and_oss_docs_tally(
     for doc in ("LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "PRIVACY.md", "SECURITY.md"):
         assert doc in app_updater.ALLOWED_TOP_FILES
         assert (root / doc).is_file()
-    assert app_updater.APP_VERSION == "1.4.6"
-    assert 'version = "1.4.6"' in (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert "v1.4.6" in (root / "README.md").read_text(encoding="utf-8")
-    assert "## [1.4.6]" in (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert hud_client.get("/api/status").json()["version"] == "1.4.6"
+    assert app_updater.APP_VERSION == "1.4.7"
+    assert 'version = "1.4.7"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "v1.4.7" in (root / "README.md").read_text(encoding="utf-8")
+    assert "## [1.4.7]" in (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert hud_client.get("/api/status").json()["version"] == "1.4.7"
 
 
 def test_v145_compact_indexed_png_flight_recorder_and_shrink_endpoint_parity(
@@ -4090,7 +4090,7 @@ def test_v145_compact_indexed_png_flight_recorder_and_shrink_endpoint_parity(
     sr = logger_utils.SessionRecorder(max_keyframes=2, max_duration_sec=60.0, min_keyframe_interval_sec=0.0)
     sr.start()
     sr.record_event(image=img, source="auto_watch", raw_regions=[], overlay_covers=[], overlay_rect={"left": 0, "top": 0, "width": w, "height": h})
-    saved = sr.stop_and_save(logs_dir=rec_logs, version="1.4.6")
+    saved = sr.stop_and_save(logs_dir=rec_logs, version="1.4.7")
     with zipfile.ZipFile(io.BytesIO(Path(saved["path"]).read_bytes())) as zf:
         kf_png = zf.read("frames/frame_001.png")
         assert kf_png[25] == 3
@@ -4263,6 +4263,233 @@ def test_v146_flight_recorder_findings_and_console_ui_fixes(
 
     assert is_hud_noise(".町W当・イ第MOIMHを、|CPLI30%60℃4241", {"x": 0.25, "y": 0.01, "w": 0.3, "h": 0.02}, preset_id="azur-promilia") is True
     assert is_hud_noise("たた", {"x": 0.4, "y": 0.85, "w": 0.03, "h": 0.02}, preset_id="azur-promilia") is True
+
+
+def test_v147_session_forensics_recall_prefix_bottombar_and_recorder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import io
+    import json
+    import logging
+    import sqlite3
+    import zipfile
+    import main as app_main
+    from game_profiles import filter_and_group_regions
+    from logger_utils import SessionRecorder
+    from ocr_engine import SimpleRGBImage
+    from overlay_hud import OverlayCover
+    from overlay_stability import MenuRecallCache, is_fade_or_blank_grid
+    from translation_db import TranslationDBManager, is_valid_hud_db_query
+
+    # 1. MenuRecallCache rejects fade-to-black / whiteout and purges poisoned disk entries on reload
+    assert is_fade_or_blank_grid([5] * (32 * 18)) is True
+    assert is_fade_or_blank_grid([250] * (32 * 18)) is True
+    assert is_fade_or_blank_grid([40] * (32 * 18)) is False
+
+    w, h = 64, 36
+    img_black = SimpleRGBImage((w, h), bytes([6, 6, 6] * (w * h)))
+    img_white = SimpleRGBImage((w, h), bytes([248, 248, 248] * (w * h)))
+    img_menu = SimpleRGBImage((w, h), bytes([60, 60, 60] * (w * h)))
+    covers = [
+        OverlayCover(x=100, y=100, w=120, h=24, text="Map", source_jp="マップ", norm_x=0.05, norm_y=0.09, norm_w=0.06, norm_h=0.02),
+        OverlayCover(x=100, y=140, w=120, h=24, text="Back", source_jp="戻る", norm_x=0.05, norm_y=0.13, norm_w=0.06, norm_h=0.02),
+        OverlayCover(x=100, y=180, w=120, h=24, text="Filter", source_jp="フィルター", norm_x=0.05, norm_y=0.17, norm_w=0.06, norm_h=0.02),
+    ]
+    blocks = [
+        {"sentence": "マップ", "display_translation": "Map", "translation_source": "db"},
+        {"sentence": "戻る", "display_translation": "Back", "translation_source": "db"},
+        {"sentence": "フィルター", "display_translation": "Filter", "translation_source": "db"},
+    ]
+    cache_path = tmp_path / "menu_recall_cache.json"
+    mrc = MenuRecallCache(storage_path=cache_path)
+    assert mrc.remember(img_black, covers, blocks, 0, {}) is False
+    assert mrc.remember(img_white, covers, blocks, 0, {}) is False
+    assert mrc.remember(img_menu, covers, blocks, 0, {}) is True
+    assert mrc.recall(img_black) is None
+    assert mrc.recall(img_white) is None
+    assert mrc.recall(img_menu) is not None
+
+    # Inject a poisoned fade-to-black entry into the JSON file and verify reload purges it
+    raw_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    raw_cache["entries"].append(
+        {
+            "grid": [4] * (32 * 18),
+            "covers": [c.to_dict() for c in covers],
+            "blocks": blocks,
+            "primary_block_index": 0,
+            "primary_analysis": {},
+        }
+    )
+    cache_path.write_text(json.dumps(raw_cache), encoding="utf-8")
+    mrc_reloaded = MenuRecallCache(storage_path=cache_path)
+    assert mrc_reloaded.count() == 1
+    assert len(json.loads(cache_path.read_text(encoding="utf-8"))["entries"]) == 1
+
+    # 2. learned_memory.sqlite PRAGMA user_version v2 migration clears stale ocr_fixes, keeps user_overrides
+    db_data = tmp_path / "db_v147"
+    db_data.mkdir(parents=True)
+    lm_path = db_data / "learned_memory.sqlite"
+    with sqlite3.connect(str(lm_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE user_overrides (
+                key TEXT PRIMARY KEY, bare_key TEXT NOT NULL, source_text TEXT NOT NULL,
+                translation TEXT NOT NULL, updated_at REAL NOT NULL
+            );
+            CREATE TABLE ocr_fixes (
+                raw_key TEXT PRIMARY KEY, raw_text TEXT NOT NULL, matched_key TEXT NOT NULL,
+                translation TEXT NOT NULL, hit_count INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL
+            );
+            INSERT INTO user_overrides VALUES ('キボ', 'キホ', 'キボ', 'MyCustomKibo', 1.0);
+            INSERT INTO ocr_fixes VALUES ('キホとスターリク', 'キホとスターリク', 'trigram', 'Proof used to Star Link with a Kibo.', 5, 1.0);
+            PRAGMA user_version = 1;
+            """
+        )
+    mgr = TranslationDBManager(db_data)
+    with sqlite3.connect(str(lm_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM ocr_fixes").fetchone()[0] == 0
+        assert conn.execute("SELECT translation FROM user_overrides WHERE key='キボ'").fetchone()[0] == "MyCustomKibo"
+
+    # 3. Lookup precision, percentage suffix stripping, misread trailing '!', trivial single kanji
+    sample_db = tmp_path / "v147.sqlite"
+    with sqlite3.connect(str(sample_db)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE lines (
+                key TEXT PRIMARY KEY, source_text TEXT NOT NULL, speaker TEXT, screen_type TEXT,
+                is_template INTEGER, translation TEXT, tier TEXT, source TEXT
+            );
+            CREATE TABLE names (source TEXT PRIMARY KEY, translation TEXT NOT NULL, type TEXT, notes TEXT);
+            INSERT INTO lines VALUES ('インストールパッケージのバージョン情報が見つかりませんでした。', 'インストールパッケージのバージョン情報が見つかりませんでした。', '', '', 0, 'The installation-package version information was not found.', 'official', 'db');
+            INSERT INTO lines VALUES ('えへへ、そうですね。最近村に引きこもりがちだったので、ちょうどいい気分転換になりそうです！', 'えへへ、そうですね。最近村に引きこもりがちだったので、ちょうどいい気分転換になりそうです！', '', '', 0, 'Heh heh, you know, you are right. I have been cooped up in the village lately and needed a change of pace!', 'official', 'db');
+            INSERT INTO lines VALUES ('ガー！', 'ガー！', '', '', 0, 'Gaah!', 'official', 'db');
+            INSERT INTO lines VALUES ('この…！', 'この…！', '', '', 0, 'Why, you...!', 'official', 'db');
+            INSERT INTO lines VALUES ('第', '第', '', '', 0, 'Wave', 'official', 'db');
+            INSERT INTO lines VALUES ('現在地に戻る', '現在地に戻る', '', '', 0, 'Return to Current Location', 'official', 'db');
+            INSERT INTO lines VALUES ('このキャラクターはメインストーリーのクエスト進行中です。クエストを完了してください。', 'このキャラクターはメインストーリーのクエスト進行中です。クエストを完了してください。', '', '', 0, 'This character is in the middle of a Main Story quest. Please complete the quest.', 'official', 'db');
+            INSERT INTO lines VALUES ('ボス', 'ボス', '', '', 0, 'Boss', 'official', 'db');
+            INSERT INTO lines VALUES ('ぶるる！', 'ぶるる！', '', '', 0, 'Bruru!', 'official', 'db');
+            INSERT INTO lines VALUES ('探索度', '探索度', '', '', 0, 'Exploration', 'official', 'db');
+            """
+        )
+    mgr.load_active_db(sample_db)
+    assert is_valid_hud_db_query("第") is False
+    assert mgr.lookup("インストー") is None
+    assert mgr.lookup("えへへ、そうですね。") is None
+    assert mgr.lookup("カ一") is None
+    assert mgr.lookup("ー・・この") is None
+    assert mgr.lookup("現在地に")["translation"] == "Return to Current Location"
+    assert "Main Story quest" in mgr.lookup("・このキャラクターはメイン")["translation"]
+    assert mgr.lookup("ガー！")["translation"] == "Gaah!"
+    assert mgr.lookup("ホス、")["translation"] == "Boss"
+    assert mgr.lookup("ぶるるL")["translation"] == "Bruru!"
+    assert mgr.lookup("ぶるる一")["translation"] == "Bruru!"
+    assert mgr.lookup("探索度53%")["translation"] == "Exploration 53%"
+
+    # 4. Bottom-bar horizontal shortcut splitting & mid-line dialogue gap merging
+    split_bar = filter_and_group_regions(
+        [
+            {
+                "id": 0,
+                "text": "現在地に戻る0マカーを作成ー",
+                "box": [760, 1020, 440, 28],
+                "norm_box": {"x": 0.396, "y": 0.944, "w": 0.229, "h": 0.026},
+            }
+        ],
+        preset_id="azur-promilia",
+        scan_mode="all",
+    )
+    assert len(split_bar) == 2
+    assert split_bar[0]["text"] == "現在地に戻る"
+    assert split_bar[1]["text"] == "マカーを作成"
+    assert split_bar[0]["box"][0] < split_bar[1]["box"][0]
+
+    # Counter like "10層" must NOT be split
+    no_split_counter = filter_and_group_regions(
+        [
+            {
+                "id": 0,
+                "text": "潮汐の円環0層0戻る",
+                "box": [760, 1020, 440, 28],
+                "norm_box": {"x": 0.396, "y": 0.944, "w": 0.229, "h": 0.026},
+            }
+        ],
+        preset_id="azur-promilia",
+        scan_mode="all",
+    )
+    assert len(no_split_counter) == 1
+
+    merged_dlg = filter_and_group_regions(
+        [
+            {"id": 0, "text": "、わかりました!", "box": [660, 898, 160, 28], "norm_box": {"x": 0.344, "y": 0.831, "w": 0.083, "h": 0.026}},
+            {"id": 1, "text": "ーち", "box": [845, 898, 35, 28], "norm_box": {"x": 0.440, "y": 0.831, "w": 0.018, "h": 0.026}},
+            {"id": 2, "text": "プルル、散歩の時間たよ~!", "box": [920, 898, 320, 28], "norm_box": {"x": 0.479, "y": 0.831, "w": 0.167, "h": 0.026}},
+        ],
+        preset_id="azur-promilia",
+        scan_mode="all",
+    )
+    dlg_items = [g for g in merged_dlg if g.get("kind") == "dialogue"]
+    assert len(dlg_items) == 1
+    assert "わかりました!" in dlg_items[0]["text"]
+    assert "プルル、散歩の時間" in dlg_items[0]["text"]
+
+    # 5. SessionRecorder adaptive full-session thinning keeps <= max_keyframes & links "keyframe" in timeline.jsonl
+    import logger_utils as _lu
+
+    fake_now = [100.0]
+    monkeypatch.setattr(_lu.time, "monotonic", lambda: fake_now[0])
+    rec_logs = tmp_path / "rec_logs"
+    rec_logs.mkdir()
+    sr = SessionRecorder(max_keyframes=6, max_duration_sec=300.0, min_keyframe_interval_sec=1.0)
+    sr.start()
+    for i in range(20):
+        fake_now[0] = 100.0 + i * 15.0
+        sr.record_event(
+            image=img_menu,
+            source="auto_watch",
+            raw_regions=[{"text": f"行{i}", "box": [10, 10, 40, 20]}],
+            overlay_covers=[{"x": 10, "y": 10, "w": 40, "h": 20, "kind": "hud", "text": f"Line {i}"}],
+            overlay_rect={"left": 0, "top": 0, "width": w, "height": h},
+            ocr_ms=10.0,
+        )
+    saved = sr.stop_and_save(logs_dir=rec_logs)
+    assert 3 <= saved["keyframes"] <= 6
+    with zipfile.ZipFile(io.BytesIO(Path(saved["path"]).read_bytes())) as zf:
+        tl_events = [json.loads(line) for line in zf.read("timeline.jsonl").decode("utf-8").splitlines() if line.strip()]
+        linked = [e for e in tl_events if "keyframe" in e]
+        assert len(linked) == saved["keyframes"]
+        assert linked[0]["keyframe"] == "frames/frame_001.png"
+        assert "frames/frame_001.png" in zf.namelist()
+        # Early + late event spanned
+        assert tl_events.index(linked[-1]) > tl_events.index(linked[0])
+        assert linked[-1]["t"] >= 200.0
+
+    # 6. auto_watch 0-region frame emits no WARNING log spam (manual upload still logs WARNING)
+    monkeypatch.setattr(
+        app_main.runtime.ocr_engine,
+        "extract_regions",
+        lambda _img, allow_deep_retry=False: {
+            "language": "ja",
+            "text": "",
+            "regions": [],
+            "region_count": 0,
+            "engine": "mock-ocr",
+            "processing_ms": 5.0,
+            "warning": "No Japanese text detected automatically.",
+        },
+    )
+    monkeypatch.setattr(app_main.runtime.menu_recall, "recall", lambda _img: None)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="lexilens.server"):
+        app_main.runtime.process_image_pipeline(image=img_menu, source="auto_watch")
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING and "No Japanese text" in r.getMessage()]
+        app_main.runtime.process_image_pipeline(image=img_menu, source="upload")
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING and "No Japanese text" in r.getMessage()]
+
 
 
 

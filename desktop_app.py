@@ -195,7 +195,7 @@ def main() -> None:
     try:
         from app_updater import APP_VERSION
     except Exception:
-        APP_VERSION = "1.4.6"
+        APP_VERSION = "1.4.7"
 
     launcher_log = None
     try:

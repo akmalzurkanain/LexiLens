@@ -3,6 +3,15 @@
 All notable changes to **LexiLens** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.4.7] — 2026-12-31
+
+### Fixed
+- **Self-Healing `MenuRecallCache` Fade/Blank Rejection (`overlay_stability.py`, `main.py`):** Added `is_fade_or_blank_grid()` to reject near-black fade-to-black and whiteout flash frames during `remember()`, `recall()`, and disk reload (automatically purging poisoned fade entries from `data/menu_recall_cache.json`). Also restricted `menu_recall.remember()` to genuine multi-label HUD/menu frames (`len(pre_nudge_covers) >= 3` and no dialogue covers).
+- **Self-Healing `learned_memory.sqlite` Migration & Lookup Precision (`translation_db.py`):** Added one-time `PRAGMA user_version` v2 migration clearing stale pre-`v1.4.6` `ocr_fixes` while preserving `user_overrides` untouched; blocked short punctuation-padded bare keys (`len(bare_key) < 3` without kanji) and trivial single-kanji HUD fragments (`第`, `祠`, `祚`); bounded prefix lookup lengths so short fragments like `インストー` or finished lines like `えへへ、そうですね。` cannot expand into unrelated long strings; and added `NN%` percentage suffix stripping (`探索度53%` → `Exploration 53%`) plus misread trailing exclamation mark rescue (`ぶるるL` / `ぶるる一` → `Bruru!`).
+- **Dialogue Gap Merging, Particle Grace & Horizontal Expansion (`game_profiles.py`, `main.py`, `overlay_stability.py`):** Promoted same-row dialogue fragments and widened horizontal gap tolerance (`0.06` → `0.22`) so mid-line OCR dropouts stay merged as one dialogue block; tightened the `1.8s` particle-garble restore guard to `bottom_jp_chars <= 5` (excluding centered speaker nameplates); and added horizontal width expansion (`cov.w > sc.cover.w + 24`) in `StickyCoverTracker`.
+- **Bottom-Bar Controller Shortcut Splitting (`game_profiles.py`):** Split glued horizontal bottom-bar shortcut bars separated by misread round button icons (`0`/`O`/`◎`) into proportional sub-regions (`現在地に戻る0マカーを作成ー` → separate lookups) while avoiding false splits before counter units (`層`, `回`, `%`, etc.).
+- **Full-Session Adaptive Flight Recorder & Log Hygiene (`logger_utils.py`, `main.py`):** Spread `SessionRecorder` keyframes across the entire session by thinning older frames and doubling the interval when `max_keyframes` is reached (strictly keeping `<= 30` compact PNGs), linked surviving frames via `"keyframe": "frames/frame_NNN.png"` in `timeline.jsonl`, and quieted `auto_watch` 0-region OCR warnings to debug level (eliminating log spam).
+
 ## [1.4.6] — 2026-12-30
 
 ### Fixed
